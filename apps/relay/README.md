@@ -31,6 +31,11 @@ rules for additional internal destinations, public NAT aliases and any
 address changes during active flows.
 
 The process limits concurrent TCP connections and UDP sessions to 512 each.
+Both the accepted TCP socket and the connection to the target use
+`TCP_NODELAY`. A request or response may span several writes. Its last
+chunk can otherwise wait for an acknowledgment while the application
+waits for the complete message. This can increase the number of small packets.
+
 UDP sessions keep a replay window and up to 128 distinct destinations until
 120 seconds of client inactivity. State is in memory and resets on restart.
 

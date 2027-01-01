@@ -15,7 +15,8 @@ use std::{
 use shadowsocks::{
     ProxyListener, ProxySocket, ServerConfig,
     config::ServerType,
-    context::Context,
+    context::{Context, SharedContext},
+    net::AcceptOpts,
     relay::{socks5::Address, tcprelay::proxy_stream::ProxyServerStream},
 };
 use tokio::{
@@ -81,7 +82,7 @@ struct Relay {
 impl Relay {
     async fn bind(config: &ServerConfig) -> io::Result<Self> {
         let context = Context::new_shared(ServerType::Server);
-        let tcp = ProxyListener::bind(context.clone(), config).await?;
+        let tcp = bind_tcp(context.clone(), config).await?;
         let udp = ProxySocket::bind(context, config).await?;
         Ok(Self { tcp, udp })
     }
@@ -92,6 +93,13 @@ impl Relay {
             result = udp::run(self.udp, policy) => result,
         }
     }
+}
+
+async fn bind_tcp(context: SharedContext, config: &ServerConfig) -> io::Result<ProxyListener> {
+    // Send the final encrypted chunk without waiting for a delayed ACK on the previous one.
+    let mut opts = AcceptOpts::default();
+    opts.tcp.nodelay = true;
+    ProxyListener::bind_with_opts(context, config, opts).await
 }
 
 async fn tcp_loop(listener: ProxyListener, policy: Egress) -> io::Result<()> {
@@ -110,11 +118,18 @@ async fn tcp_loop(listener: ProxyListener, policy: Egress) -> io::Result<()> {
     }
 }
 
+async fn connect_target(addr: std::net::SocketAddr) -> io::Result<TcpStream> {
+    let stream = timeout(HANDSHAKE, TcpStream::connect(addr)).await??;
+    // A target may wait for the full request before sending any reply.
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
 async fn forward(mut stream: ProxyServerStream<TcpStream>, policy: Egress) -> io::Result<()> {
     let target = timeout(HANDSHAKE, stream.handshake()).await??;
     match target {
         Address::SocketAddress(addr) if policy.allows(addr) => {
-            let mut upstream = timeout(HANDSHAKE, TcpStream::connect(addr)).await??;
+            let mut upstream = connect_target(addr).await?;
             tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
         }
         Address::SocketAddress(PROBE_ADDR) => {

@@ -65,7 +65,7 @@ async fn fixture(method: Method) -> (Endpoint, Relay) {
         let mut config = endpoint.server_config().unwrap();
         let context = Context::new_shared(ServerType::Server);
         config.set_addr(SocketAddr::from((LOCAL, 0)));
-        let tcp = ProxyListener::bind(context.clone(), &config).await.unwrap();
+        let tcp = bind_tcp(context.clone(), &config).await.unwrap();
         config.set_addr(tcp.local_addr().unwrap());
         let udp = ProxySocket::bind(context, &config).await;
         (tcp, udp.map_err(io::Error::from))
@@ -74,6 +74,23 @@ async fn fixture(method: Method) -> (Endpoint, Relay) {
     .unwrap();
     endpoint.port = tcp.local_addr().unwrap().port();
     (endpoint, Relay { tcp, udp })
+}
+
+#[tokio::test]
+async fn accepted_relay_socket_disables_nagle() {
+    let (_, relay) = fixture(Method::default()).await;
+    let _peer = TcpStream::connect(relay.tcp.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (incoming, _) = relay.tcp.accept().await.unwrap();
+    assert!(incoming.get_ref().nodelay().unwrap());
+}
+
+#[tokio::test]
+async fn outbound_relay_socket_disables_nagle() {
+    let target = TcpListener::bind((LOCAL, 0)).await.unwrap();
+    let stream = connect_target(target.local_addr().unwrap()).await.unwrap();
+    assert!(stream.nodelay().unwrap());
 }
 
 #[tokio::test]
