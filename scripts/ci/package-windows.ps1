@@ -46,7 +46,7 @@ Copy-Item -LiteralPath 'target/relay/notices/waymesh-relay-licenses.txt', `
 Copy-Item -LiteralPath (Join-Path $inputDir.FullName 'wintun/LICENSE.txt') `
     -Destination 'target/package/notices/Wintun-LICENSE.txt'
 Confirm-Sha256 'target/package/notices/Wintun-LICENSE.txt' '183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2'
-python .github/notices.py vpn $target $notices.FullName
+python scripts/ci/notices.py vpn $target $notices.FullName
 
 # Presence of a build input alone cannot prove it was linked into the final EXE.
 @"

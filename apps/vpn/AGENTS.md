@@ -1,5 +1,6 @@
 # Console maintenance
 
+- Keep embedded assets in [ui/](ui/) and browser tests and fixtures in [tests/ui/](tests/ui/). Follow the [UI instructions](ui/AGENTS.md) when editing either directory.
 - Keep the owner API on IPv4 loopback. The optional HTTPS proxy gets the guest router only. Test both listeners with real requests.
 - The Windows double-click path uses the normal owner bootstrap and opens only the bound loopback origin. Test with an injected prompt and browser, temporary storage and ephemeral ports. Leave real browser profiles and Windows startup settings untouched.
 - Never put credentials, invitation tokens, device labels or request bodies in logs. Keep invitations in URL fragments until the explicit POST exchange.

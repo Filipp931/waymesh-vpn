@@ -22,14 +22,14 @@ before launching or authorizing elevation.
 The [workflow](../.github/workflows/ci.yml) runs Linux, macOS and Windows
 checks, browser tests and the container smoke test. The Linux image and
 [relay](../apps/relay/README.md) use the Rust 1.96.0 Bookworm image pinned
-in the [Dockerfile](../Dockerfile). Cargo fetches locked dependencies.
+in the [Dockerfile](../docker/Dockerfile). Cargo fetches locked dependencies.
 Compilation and Linux Rust tests run as UID 10001 without external networking.
 The separate Sail workspace supplies no package inputs.
 
 1. The Linux job verifies a release x86-64 ELF and transfers it with its
    notices as **waymesh-relay-linux-x86_64**, retained for one day.
    The Windows job takes the artifact ID and SHA-256 from the same run.
-2. The [packaging script](../.github/package-windows.ps1) downloads the
+2. The [packaging script](../scripts/ci/package-windows.ps1) downloads the
    [official Wintun 0.14.1 archive](https://www.wintun.net/), verifies
    the ZIP hash before extraction, then checks the AMD64 DLL size, hash,
    Authenticode status and publisher. It copies `wintun/LICENSE.txt`
@@ -40,7 +40,7 @@ The separate Sail workspace supplies no package inputs.
    relay and driver. No extra VPN core download is needed at runtime.
 4. The job checks the AMD64 PE header and verifies both exact payloads
    inside the final executable. Its only smoke command is `vpn.exe --version`.
-   [Notices](../.github/notices.py) include the Rust library, resolved Cargo
+   [Notices](../scripts/ci/notices.py) include the Rust library, resolved Cargo
    dependencies, license texts and source links. CI uploads an Actions
    artifact. It creates no GitHub Release.
 
@@ -54,10 +54,10 @@ but compiler output can vary with the Windows runner and native tools.
 Run from the root with Docker BuildKit and Linux amd64 containers.
 
 ```sh
-docker build --platform linux/amd64 --target check --output type=cacheonly --progress plain .
-docker build --platform linux/amd64 --target relay --output type=local,dest=target/relay .
-docker build --platform linux/amd64 --tag waymesh-vpn:ci .
-bash .github/smoke-docker.sh waymesh-vpn:ci
+docker build -f docker/Dockerfile --platform linux/amd64 --target check --output type=cacheonly --progress plain .
+docker build -f docker/Dockerfile --platform linux/amd64 --target relay --output type=local,dest=target/relay .
+docker build -f docker/Dockerfile --platform linux/amd64 --tag waymesh-vpn:ci .
+bash tests/smoke/smoke-docker.sh waymesh-vpn:ci
 ```
 
 The `check` target runs rustfmt, Clippy and the full root workspace tests.

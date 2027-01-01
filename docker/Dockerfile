@@ -24,6 +24,8 @@ RUN cargo fetch --locked --target x86_64-unknown-linux-gnu
 
 FROM deps AS check
 USER root
+# OpenSSH's ssh-keygen resolves its caller by uid, including in offline tests.
+RUN useradd --uid 10001 --no-user-group --no-create-home --home-dir /home/build waymesh-check
 RUN rustup component add clippy rustfmt
 USER 10001:10001
 ENV CARGO_PROFILE_DEV_DEBUG=0
@@ -44,8 +46,8 @@ RUN --network=none cargo build --frozen --release -p waymesh-relay \
     && test -x target/release/waymesh-relay
 
 FROM relay-build AS relay-notices
-COPY .github/notices.py .github/
-RUN --network=none python3 .github/notices.py waymesh-relay x86_64-unknown-linux-gnu notices
+COPY scripts/ci/notices.py scripts/ci/
+RUN --network=none python3 scripts/ci/notices.py waymesh-relay x86_64-unknown-linux-gnu notices
 
 FROM scratch AS relay
 COPY --from=relay-build /src/target/release/waymesh-relay /waymesh-relay

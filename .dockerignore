@@ -2,7 +2,7 @@
 **
 !Cargo.toml
 !Cargo.lock
-!.github/notices.py
+!scripts/ci/notices.py
 !apps/relay/Cargo.toml
 !apps/relay/src/egress.rs
 !apps/relay/src/main.rs

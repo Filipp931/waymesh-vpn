@@ -41,7 +41,7 @@ jobs:
           persist-credentials: false
       - name: Format, lint and test offline in Docker
         if: runner.os == 'Linux'
-        run: docker build --platform linux/amd64 --target check --output type=cacheonly --progress plain .
+        run: docker build -f docker/Dockerfile --platform linux/amd64 --target check --output type=cacheonly --progress plain .
       - name: Install Rust
         if: runner.os != 'Linux'
         run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --component clippy --no-self-update
@@ -77,7 +77,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build the console with the Linux relay
-        run: docker build --platform linux/amd64 --target console --output type=local,dest=target/release .
+        run: docker build -f docker/Dockerfile --platform linux/amd64 --target console --output type=local,dest=target/release .
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
@@ -89,7 +89,7 @@ jobs:
       - name: Exercise the UI against the local binary
         env:
           WAYMESH_BIN: ${{ github.workspace }}/target/release/vpn
-        run: node --test apps/vpn/ui/*.browser.cjs apps/vpn/ui/*.test.cjs
+        run: node --test apps/vpn/tests/ui/*.browser.cjs apps/vpn/tests/ui/*.test.cjs
 
   docker:
     name: Linux image
@@ -103,14 +103,14 @@ jobs:
         with:
           persist-credentials: false
       - name: Build the release image
-        run: docker build --platform linux/amd64 --tag waymesh-vpn:ci .
+        run: docker build -f docker/Dockerfile --platform linux/amd64 --tag waymesh-vpn:ci .
       - name: Test the console on isolated loopback
-        run: bash .github/smoke-docker.sh waymesh-vpn:ci
+        run: bash tests/smoke/smoke-docker.sh waymesh-vpn:ci
       - name: Export the verified Linux relay and notices
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         id: relay
         run: |
-          docker build --platform linux/amd64 --target relay --output type=local,dest=target/relay .
+          docker build -f docker/Dockerfile --platform linux/amd64 --target relay --output type=local,dest=target/relay .
           echo "sha256=$(sha256sum target/relay/waymesh-relay | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Transfer the relay within this run
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -144,7 +144,7 @@ jobs:
         shell: pwsh
         env:
           RELAY_SHA256: ${{ needs.docker.outputs.relay-sha256 }}
-        run: ./.github/package-windows.ps1 -RelaySha256 $env:RELAY_SHA256
+        run: ./scripts/ci/package-windows.ps1 -RelaySha256 $env:RELAY_SHA256
       - name: Upload the single executable with its notices and checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

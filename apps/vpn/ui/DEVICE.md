@@ -13,4 +13,4 @@ The owner approves a pending request in the local console. **Device details** re
 
 ## Browser test
 
-Build with `cargo build -p vpn`. With Node.js 24, Playwright and Chromium available, run `node --test apps/vpn/ui/invite.test.cjs`. Set `WAYMESH_BROWSER` for another installed Chromium channel or `WAYMESH_BIN` to select the binary. The test starts an isolated temporary database and an ephemeral loopback listener.
+Build with `cargo build -p vpn --locked`. With Node.js 24, Playwright and Chromium available, run `node --test apps/vpn/tests/ui/invite.test.cjs` from the workspace root. Set `WAYMESH_BROWSER` for another installed Chromium channel or `WAYMESH_BIN` to select the binary. The test starts an isolated temporary database and an ephemeral loopback listener.

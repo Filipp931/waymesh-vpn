@@ -13,4 +13,4 @@
 - Cover partial batches, same-host port conflicts, cancellation and paging in both locales with intercepted VPS requests.
 - Only an explicit Connect pool action may submit 2–6 distinct verified desktop channels in the owner's chosen order. Keep the selection in memory. Show the worker's active path from pool.active_id and use the stable top-level active_id for disconnect, including startup and outages.
 - Test failover, recovery, stale status and interrupted startup with intercepted owner requests. Preserve single-channel controls, both locales, themes and narrow layouts. Never imply that rotation distributes individual connections or migrates existing flows.
-- After building the vpn binary, run `node --test apps/vpn/ui/*.browser.cjs apps/vpn/ui/invite.test.cjs` with Playwright and Chromium in isolated Linux Docker. Set WAYMESH_BIN for a packaged build. Mock all VPS actions.
+- After building the vpn binary, run `node --test apps/vpn/tests/ui/*.browser.cjs apps/vpn/tests/ui/*.test.cjs` from the workspace root with Playwright and Chromium in isolated Linux Docker. Set WAYMESH_BIN for a packaged build. Mock all VPS actions.

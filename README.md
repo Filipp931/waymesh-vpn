@@ -215,6 +215,19 @@ directory outside the checkout for both.
 
 ## Workspace
 
+The packaged app runs without Docker or Node.js.
+
+- [apps/](apps/) contains the console and relay. The console embeds [ui/](apps/vpn/ui/)
+  and keeps its Playwright tests in [tests/ui/](apps/vpn/tests/ui/).
+- [crates/](crates/) contains shared Rust libraries. Each package keeps unit tests
+  under `src/` and integration tests and fixtures under `tests/`.
+- [engines/sail/](engines/sail/) and [mobile/core/](mobile/core/) have their own
+  Cargo workspaces. Native tests stay with the [Android](mobile/android/) and
+  [Apple](mobile/apple/) apps.
+- [docker/](docker/) holds the Linux build for the root workspace.
+  [scripts/ci/](scripts/ci/) contains packaging and license tools.
+  [tests/smoke/](tests/smoke/) checks the built image.
+
 | Component | Responsibility |
 | --- | --- |
 | [Console](apps/vpn/README.md) | Local CLI, embedded UI, HTTP API and [browser enrollment](apps/vpn/ui/DEVICE.md) |
@@ -248,7 +261,7 @@ and npm installed, rebuild the binary after changing UI assets.
 cargo build -p vpn --locked
 npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund playwright@1.62.1
 npx playwright install chromium
-node --test apps/vpn/ui/*.browser.cjs apps/vpn/ui/*.test.cjs
+node --test apps/vpn/tests/ui/*.browser.cjs apps/vpn/tests/ui/*.test.cjs
 ```
 
 On a fresh Linux runner use `npx playwright install --with-deps chromium` to
@@ -279,8 +292,8 @@ before considering redistribution.
 With Docker in Linux container mode and Bash, run the same check as CI.
 
 ```sh
-docker build -t waymesh-vpn:local .
-bash .github/smoke-docker.sh waymesh-vpn:local
+docker build -f docker/Dockerfile -t waymesh-vpn:local .
+bash tests/smoke/smoke-docker.sh waymesh-vpn:local
 ```
 
 The image runs as UID 10001 and exposes no ports. The check initializes

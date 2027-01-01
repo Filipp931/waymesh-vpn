@@ -6,4 +6,4 @@
 - Use only synthetic fixtures. The packaged executable may run with `--version` only. Never invoke UAC, load a driver, configure networking, contact a VPS, publish a release or upload any credentials. Keep the executable, checksums and dependency notices together.
 - Check the [Sail workspace](../engines/sail/README.md) separately on Linux amd64. Keep its Docker context allowlisted, fetch locked dependencies before compilation, and run builds and tests as a non-root user with external networking disabled. Check both library and test features.
 - Keep Sail out of console builds. Do not publish images, binaries or build caches from the Sail job. Redistribution requires a separate license and provenance review.
-- Validate workflow edits with `actionlint`. Run the smoke test from the repository root as documented in [README.md](../README.md).
+- Keep workflows here, packaging and license helpers in [scripts/ci/](../scripts/ci/) and the Linux image smoke test in [tests/smoke/](../tests/smoke/). Validate workflow edits with `actionlint`. Run the smoke test from the repository root as documented in [README.md](../README.md#docker-smoke-test).

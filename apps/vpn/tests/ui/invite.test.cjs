@@ -23,7 +23,7 @@ test('device enrollment, signed retries and profile refresh against the embedded
   }
   rmSync(work, {force:true, recursive:true});
  });
- copyFileSync(process.env.WAYMESH_BIN || resolve(__dirname, '../../../target/debug/vpn' + suffix), bin);
+ copyFileSync(process.env.WAYMESH_BIN || resolve(__dirname, '../../../../target/debug/vpn' + suffix), bin);
  execFileSync(bin, ['init','--stdin','--data-dir',dir], {input:password, windowsHide:true});
  server = spawn(bin, ['serve','--port','0','--data-dir',dir], {windowsHide:true});
  const lines = createInterface({input:server.stdout});

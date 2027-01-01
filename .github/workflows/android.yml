@@ -8,7 +8,7 @@ on:
       - mobile/core/**
       - crates/link/**
       - Cargo.toml
-      - .github/notices.py
+      - scripts/ci/notices.py
       - .github/workflows/android.yml
   pull_request:
     paths:
@@ -16,7 +16,7 @@ on:
       - mobile/core/**
       - crates/link/**
       - Cargo.toml
-      - .github/notices.py
+      - scripts/ci/notices.py
       - .github/workflows/android.yml
   workflow_dispatch:
 
@@ -102,7 +102,7 @@ jobs:
           "$tools/zipalign" -c -P 16 4 "$apk"
           test "$(unzip -Z1 "$apk" 'lib/*/*.so')" = 'lib/arm64-v8a/libwaymesh_mobile.so'
           cp build/android-licenses.txt dist/
-          (cd ../core && python3 ../../.github/notices.py waymesh-mobile aarch64-linux-android ../android/dist)
+          (cd ../core && python3 ../../scripts/ci/notices.py waymesh-mobile aarch64-linux-android ../android/dist)
           (cd dist && sha256sum ./*.apk ./*.txt ./*.html > SHA256SUMS)
 
       - name: Exercise JNI and Android Keystore on a clean emulator without VPN consent
