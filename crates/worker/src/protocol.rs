@@ -7,11 +7,11 @@ use tokio::{
     sync::oneshot,
     time::{sleep, timeout},
 };
-use waymesh_link::Endpoint;
+use waymesh_link::{Endpoint, Method};
 use zeroize::Zeroizing;
 
-const MAGIC: &[u8; 4] = b"WMW1";
-const SIZE: usize = 4 + 4 + 2 + 44;
+const MAGIC: &[u8; 4] = b"WMW2";
+const HEADER: usize = 4 + 4 + 2 + 1;
 const READY: u8 = 1;
 const STOP: u8 = 2;
 const DONE: u8 = 3;
@@ -33,28 +33,41 @@ const FAILURES: [Error; 13] = [
 const FIRST_FAILURE: u8 = 4;
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
-fn encode(endpoint: &Endpoint) -> Result<Zeroizing<[u8; SIZE]>, Error> {
-    Endpoint::new(endpoint.server, endpoint.port, endpoint.key.clone()).map_err(|_| Error::Pipe)?;
-    let mut bytes = Zeroizing::new([0; SIZE]);
+fn encode(endpoint: &Endpoint) -> Result<Zeroizing<Vec<u8>>, Error> {
+    endpoint.validate().map_err(|_| Error::Pipe)?;
+    let key = endpoint.key.expose_secret().as_bytes();
+    let mut bytes = Zeroizing::new(vec![0; HEADER + key.len()]);
     bytes[..4].copy_from_slice(MAGIC);
     bytes[4..8].copy_from_slice(&endpoint.server.octets());
     bytes[8..10].copy_from_slice(&endpoint.port.to_be_bytes());
-    bytes[10..].copy_from_slice(endpoint.key.expose_secret().as_bytes());
+    bytes[10] = match endpoint.method {
+        Method::Aes256Gcm => 1,
+        Method::Aes128Gcm => 2,
+        Method::ChaCha20Poly1305 => 3,
+    };
+    bytes[HEADER..].copy_from_slice(key);
     Ok(bytes)
 }
 
 async fn receive(pipe: &mut (impl AsyncRead + Unpin)) -> Result<Endpoint, Error> {
-    let mut bytes = Zeroizing::new([0; SIZE]);
-    pipe.read_exact(&mut *bytes)
-        .await
-        .map_err(|_| Error::Pipe)?;
+    let mut bytes = [0; HEADER];
+    pipe.read_exact(&mut bytes).await.map_err(|_| Error::Pipe)?;
     if &bytes[..4] != MAGIC {
         return Err(Error::Pipe);
     }
     let ip = Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]);
     let port = u16::from_be_bytes([bytes[8], bytes[9]]);
-    let key = str::from_utf8(&bytes[10..]).map_err(|_| Error::Pipe)?;
-    Endpoint::new(ip, port, key.into()).map_err(|_| Error::Pipe)
+    let method = match bytes[10] {
+        1 => Method::Aes256Gcm,
+        2 => Method::Aes128Gcm,
+        3 => Method::ChaCha20Poly1305,
+        _ => return Err(Error::Pipe),
+    };
+    // The method determines the exact padded base64 size. No peer-supplied length.
+    let mut key = Zeroizing::new(vec![0; method.encoded_key_len()]);
+    pipe.read_exact(&mut key).await.map_err(|_| Error::Pipe)?;
+    let key = str::from_utf8(&key).map_err(|_| Error::Pipe)?;
+    Endpoint::with_method(ip, port, key.into(), method).map_err(|_| Error::Pipe)
 }
 
 async fn send(pipe: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<(), Error> {
@@ -74,7 +87,7 @@ pub(super) async fn control(
     tokio::select! {
         biased;
         _ = &mut shutdown => return Ok(()),
-        result = async { send(&mut pipe, &*encode(&endpoint)?).await } => result?,
+        result = async { send(&mut pipe, &encode(&endpoint)?).await } => result?,
     }
     drop(endpoint);
     let mut ready = Some(ready);
@@ -177,22 +190,50 @@ mod tests {
         Endpoint::new(
             Ipv4Addr::new(192, 0, 2, 10),
             12345,
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into(),
         )
         .unwrap()
     }
 
     #[tokio::test]
+    async fn versioned_frame_requires_exact_key_for_each_method() {
+        for (method, tag, len) in [
+            (Method::Aes256Gcm, 1, 44),
+            (Method::Aes128Gcm, 2, 24),
+            (Method::ChaCha20Poly1305, 3, 44),
+        ] {
+            let mut endpoint =
+                Endpoint::generate_with_method(Ipv4Addr::LOCALHOST, 12345, method).unwrap();
+            let wire = encode(&endpoint).unwrap();
+            assert_eq!(wire.len(), HEADER + len);
+            assert_eq!(wire[10], tag);
+            let decoded = receive(&mut &wire[..]).await.unwrap();
+            assert_eq!(decoded.method, method);
+            assert!(decoded.key.expose_secret() == endpoint.key.expose_secret());
+            for n in 0..wire.len() {
+                assert!(receive(&mut &wire[..n]).await.is_err());
+            }
+            endpoint.method = if len == 24 {
+                Method::Aes256Gcm
+            } else {
+                Method::Aes128Gcm
+            };
+            assert!(encode(&endpoint).is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn malformed_or_incomplete_request_never_starts() {
         let wire = encode(&fixture()).unwrap();
-        for n in 0..SIZE {
-            assert!(receive(&mut &wire[..n]).await.is_err());
-        }
-        for index in [0, 3, 8, 10, SIZE - 1] {
+        for index in [0, 3, 8, 10, HEADER, wire.len() - 1] {
             let mut bad = wire.clone();
             bad[index] = if index == 8 { 0 } else { 255 };
             assert!(receive(&mut &bad[..]).await.is_err());
         }
+        let mut old = wire.clone();
+        old[..4].copy_from_slice(b"WMW1");
+        old.remove(10);
+        assert!(receive(&mut &old[..]).await.is_err());
         let (mut owner, peer) = duplex(128);
         owner.write_all(b"wrong").await.unwrap();
         drop(owner);
@@ -206,10 +247,7 @@ mod tests {
     async fn stale_or_surplus_input_does_not_launch() {
         for extra in [None, Some(99)] {
             let (mut owner, peer) = duplex(128);
-            owner
-                .write_all(&*encode(&fixture()).unwrap())
-                .await
-                .unwrap();
+            owner.write_all(&encode(&fixture()).unwrap()).await.unwrap();
             if let Some(byte) = extra {
                 owner.write_u8(byte).await.unwrap();
             }
@@ -280,10 +318,7 @@ mod tests {
                 Ok(())
             });
             let (result, ()) = tokio::join!(worker, async move {
-                owner
-                    .write_all(&*encode(&fixture()).unwrap())
-                    .await
-                    .unwrap();
+                owner.write_all(&encode(&fixture()).unwrap()).await.unwrap();
                 assert_eq!(owner.read_u8().await.unwrap(), READY);
                 if let Some(byte) = command {
                     owner.write_u8(byte).await.unwrap();

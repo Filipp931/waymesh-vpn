@@ -8,7 +8,7 @@ use std::{
 
 use base64::prelude::*;
 use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use shadowsocks::{
     ProxyClientStream, ProxySocket, ServerConfig,
     config::ServerType,
@@ -23,9 +23,57 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
-const CIPHER: CipherKind = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
-const KEY_LEN: usize = 32;
+const MAX_KEY_LEN: usize = 32;
 pub const PROBE_LEN: usize = 32;
+
+/// Supported single-user Shadowsocks 2022 methods. Never negotiate a fallback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Method {
+    #[default]
+    Aes256Gcm,
+    Aes128Gcm,
+    ChaCha20Poly1305,
+}
+
+impl Method {
+    pub const ALL: [Self; 3] = [Self::Aes256Gcm, Self::Aes128Gcm, Self::ChaCha20Poly1305];
+
+    fn cipher(self) -> CipherKind {
+        match self {
+            Self::Aes256Gcm => CipherKind::AEAD2022_BLAKE3_AES_256_GCM,
+            Self::Aes128Gcm => CipherKind::AEAD2022_BLAKE3_AES_128_GCM,
+            Self::ChaCha20Poly1305 => CipherKind::AEAD2022_BLAKE3_CHACHA20_POLY1305,
+        }
+    }
+
+    pub fn key_len(self) -> usize {
+        self.cipher().key_len()
+    }
+
+    pub fn encoded_key_len(self) -> usize {
+        self.key_len().div_ceil(3) * 4
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Serialize for Method {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.cipher())
+    }
+}
+
+impl<'de> Deserialize<'de> for Method {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Self::ALL
+            .into_iter()
+            .find(|method| method.cipher().to_string() == name)
+            .ok_or_else(|| serde::de::Error::custom("unsupported Shadowsocks 2022 method"))
+    }
+}
 
 /// A protocol-local challenge handled by the relay. Never perform a DNS lookup.
 pub const PROBE_ADDR: SocketAddr =
@@ -84,6 +132,7 @@ pub struct Endpoint {
     pub server: Ipv4Addr,
     pub port: u16,
     pub key: SecretString,
+    pub method: Method,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,14 +140,19 @@ pub struct Endpoint {
 struct Settings<'a> {
     port: u16,
     key: &'a str,
+    // Preserve the exact bytes hashed by the installer for the original method.
+    #[serde(default, skip_serializing_if = "Method::is_default")]
+    method: Method,
 }
 
 impl Settings<'_> {
     fn validate(&self) -> Result<(), Error> {
-        let mut bytes = Zeroizing::new([0; KEY_LEN]);
+        let mut bytes = Zeroizing::new([0; MAX_KEY_LEN]);
+        let len = self.method.key_len();
         if self.port < 1024
-            || self.key.len() != 44
-            || BASE64_STANDARD.decode_slice(self.key, &mut bytes[..]).ok() != Some(KEY_LEN)
+            || self.key.len() != self.method.encoded_key_len()
+            || BASE64_STANDARD.decode_slice(self.key, &mut bytes[..]).ok() != Some(len)
+            || bytes[..len].iter().all(|&byte| byte == 0)
         {
             return Err(Error::Config);
         }
@@ -107,13 +161,21 @@ impl Settings<'_> {
 
     fn config(&self, ip: Ipv4Addr) -> Result<ServerConfig, Error> {
         self.validate()?;
-        ServerConfig::new(SocketAddr::from((ip, self.port)), self.key, CIPHER)
-            .map_err(|_| Error::Config)
+        ServerConfig::new(
+            SocketAddr::from((ip, self.port)),
+            self.key,
+            self.method.cipher(),
+        )
+        .map_err(|_| Error::Config)
     }
 }
 
-/// Parse the only accepted relay file format. No hostnames, plugins or cipher overrides.
+/// Parse the shared relay file format. No hostnames or plugins.
 pub fn relay_config(input: &[u8]) -> Result<ServerConfig, Error> {
+    // Serde also accepts positional arrays for structs. Require named fields.
+    if !input.trim_ascii_start().starts_with(b"{") {
+        return Err(Error::Config);
+    }
     serde_json::from_slice::<Settings<'_>>(input)
         .map_err(|_| Error::Config)?
         .config(Ipv4Addr::UNSPECIFIED)
@@ -121,15 +183,38 @@ pub fn relay_config(input: &[u8]) -> Result<ServerConfig, Error> {
 
 impl Endpoint {
     pub fn new(server: Ipv4Addr, port: u16, key: SecretString) -> Result<Self, Error> {
-        let endpoint = Self { server, port, key };
-        endpoint.settings()?;
+        Self::with_method(server, port, key, Method::default())
+    }
+
+    pub fn with_method(
+        server: Ipv4Addr,
+        port: u16,
+        key: SecretString,
+        method: Method,
+    ) -> Result<Self, Error> {
+        let endpoint = Self {
+            server,
+            port,
+            key,
+            method,
+        };
+        endpoint.validate()?;
         Ok(endpoint)
     }
 
     pub fn generate(server: Ipv4Addr, port: u16) -> Result<Self, Error> {
-        let mut key = Zeroizing::new([0; KEY_LEN]);
-        getrandom::fill(&mut key[..]).map_err(|_| Error::Random)?;
-        Self::new(server, port, BASE64_STANDARD.encode(&key[..]).into())
+        Self::generate_with_method(server, port, Method::default())
+    }
+
+    pub fn generate_with_method(
+        server: Ipv4Addr,
+        port: u16,
+        method: Method,
+    ) -> Result<Self, Error> {
+        let mut key = Zeroizing::new([0; MAX_KEY_LEN]);
+        let bytes = &mut key[..method.key_len()];
+        getrandom::fill(bytes).map_err(|_| Error::Random)?;
+        Self::with_method(server, port, BASE64_STANDARD.encode(bytes).into(), method)
     }
 
     fn settings(&self) -> Result<Settings<'_>, Error> {
@@ -140,9 +225,14 @@ impl Endpoint {
         let settings = Settings {
             port: self.port,
             key: self.key.expose_secret(),
+            method: self.method,
         };
         settings.validate()?;
         Ok(settings)
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        self.settings().map(|_| ())
     }
 
     pub fn config_json(&self) -> Result<SecretString, Error> {
@@ -224,13 +314,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn canonical_methods_and_exact_installation_bytes() {
+        for (method, name, len) in [
+            (Method::Aes256Gcm, "2022-blake3-aes-256-gcm", 32),
+            (Method::Aes128Gcm, "2022-blake3-aes-128-gcm", 16),
+            (
+                Method::ChaCha20Poly1305,
+                "2022-blake3-chacha20-poly1305",
+                32,
+            ),
+        ] {
+            assert_eq!(method.key_len(), len);
+            assert_eq!(serde_json::to_value(method).unwrap(), name);
+            let endpoint =
+                Endpoint::generate_with_method(Ipv4Addr::LOCALHOST, 65535, method).unwrap();
+            let key = endpoint.key.expose_secret();
+            let json = endpoint.config_json().unwrap();
+            let explicit = format!(r#"{{"port":65535,"key":"{key}","method":"{name}"}}"#);
+            if method == Method::Aes256Gcm {
+                assert!(json.expose_secret() == format!(r#"{{"port":65535,"key":"{key}"}}"#));
+            } else {
+                assert!(json.expose_secret() == explicit);
+            }
+            for input in [json.expose_secret(), &explicit] {
+                let config = relay_config(input.as_bytes()).unwrap();
+                assert_eq!(config.key().len(), len);
+                assert_eq!(config.method(), method.cipher());
+                assert!(config.key() == endpoint.server_config().unwrap().key());
+            }
+            for invalid in [
+                BASE64_STANDARD.encode(vec![0; len]),
+                BASE64_STANDARD.encode(vec![1; len - 1]),
+                BASE64_STANDARD.encode(vec![1; len + 1]),
+                key.trim_end_matches('=').to_string(),
+            ] {
+                assert!(relay_config(explicit.replace(key, &invalid).as_bytes()).is_err());
+                assert!(
+                    Endpoint::with_method(endpoint.server, endpoint.port, invalid.into(), method)
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn configuration_round_trip_and_redaction() {
         let endpoint = Endpoint::generate(Ipv4Addr::LOCALHOST, 12345).unwrap();
         let json = endpoint.config_json().unwrap();
         let relay = relay_config(json.expose_secret().as_bytes()).unwrap();
         let local = endpoint.server_config().unwrap();
-        assert_eq!(local.key(), relay.key());
-        assert_eq!(local.method(), CIPHER);
+        assert!(local.key() == relay.key());
+        assert_eq!(local.method(), Method::default().cipher());
         assert_eq!(local.addr().to_string(), "127.0.0.1:12345");
         assert_eq!(relay.addr().to_string(), "0.0.0.0:12345");
         assert!(relay.mode().enable_udp() && relay.mode().enable_tcp());
@@ -242,6 +376,7 @@ mod tests {
     fn config_is_strict_even_after_mutation() {
         let mut endpoint = Endpoint::generate(Ipv4Addr::LOCALHOST, 12345).unwrap();
         let key = endpoint.key.expose_secret();
+        assert!(relay_config(format!(r#"[1024,"{key}"]"#).as_bytes()).is_err());
         for bad in [
             key.trim_end_matches('=').to_string(),
             format!("{key}:{key}"),
@@ -255,6 +390,11 @@ mod tests {
             r#","host":"localhost"}"#,
             r#","port":2048}"#,
             r#","key":"leak"}"#,
+            r#","method":null}"#,
+            r#","method":"aes-256-gcm"}"#,
+            r#","method":"2022-blake3-aes-128-gcm"}"#,
+            r#","method":{"2022-blake3-aes-256-gcm":null}}"#,
+            r#","method":"2022-blake3-aes-256-gcm","method":"2022-blake3-chacha20-poly1305"}"#,
             "} null",
         ] {
             let input = format!(r#"{{"port":1024,"key":"{key}"{suffix}"#);

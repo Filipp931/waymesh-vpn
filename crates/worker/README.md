@@ -41,8 +41,10 @@ not predict UAC approval, driver availability or route compatibility.
    process image and matching SHA-256. Remote connections are disabled and
    clients request anonymous impersonation level. Local Administrators and
    the original console process are trusted.
-4. The only request is a fixed 54-byte frame containing a version tag,
-   numeric IPv4 address, port and validated key. Credentials stay off the
+4. The request starts with an 11-byte header containing the `WMW2` version
+   tag, numeric IPv4 address, port and method code. The method determines
+   the exact key length of 24 or 44 padded base64 characters. Unknown
+   versions and method codes fail closed. Credentials stay off the
    command line, environment, disk configuration and logs. Status and stop
    messages use fixed one-byte codes. The controller forwards readiness
    only after the tunnel's TCP and UDP checks.

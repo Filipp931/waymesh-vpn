@@ -12,6 +12,7 @@ use russh::{
     server::{self, Auth, Session},
 };
 use tokio::net::TcpListener;
+use waymesh_link::{Endpoint, Method};
 
 use super::*;
 
@@ -23,8 +24,10 @@ pub(super) fn binary() -> Vec<u8> {
 }
 
 pub(super) fn configuration(port: u16) -> SecretString {
-    let key = STANDARD.encode(rand::random::<[u8; 32]>());
-    format!(r#"{{"port":{port},"key":"{key}"}}"#).into()
+    Endpoint::generate(std::net::Ipv4Addr::LOCALHOST, port)
+        .unwrap()
+        .config_json()
+        .unwrap()
 }
 
 #[test]
@@ -53,8 +56,27 @@ fn rejects_bad_inputs_before_ssh() {
     for invalid in [
         r#"{"port":9001,"key":"$(whoami)"}"#,
         r#"{"port":9001,"key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#,
+        r#"{"port":9001,"key":"AQEBAQEBAQEBAQEBAQEBAQ==","method":"2022-blake3-chacha20-poly1305"}"#,
+        r#"{"port":9001,"key":"AQEBAQEBAQEBAQEBAQEBAQ==","method":"unknown"}"#,
+        r#"{"port":9001,"key":"AAAAAAAAAAAAAAAAAAAAAA==","method":"2022-blake3-aes-128-gcm"}"#,
     ] {
         assert!(Request::install(id, 22, 9001, &invalid.into(), &image).is_err());
+    }
+}
+
+#[test]
+fn variable_key_sizes_preserve_static_command_and_exact_config() {
+    let image = binary();
+    for method in Method::ALL {
+        let endpoint =
+            Endpoint::generate_with_method(std::net::Ipv4Addr::LOCALHOST, 9001, method).unwrap();
+        let config = endpoint.config_json().unwrap();
+        let req = Request::install(Uuid::new_v4(), 22, 9001, &config, &image).unwrap();
+        assert!(req.config == config.expose_secret().as_bytes());
+        assert!(!ssh::command().contains(endpoint.key.expose_secret()));
+        assert!(!req.header.contains(endpoint.key.expose_secret()));
+        let oversized = format!("{:1025}", config.expose_secret()).into();
+        assert!(Request::install(Uuid::new_v4(), 22, 9001, &oversized, &image).is_err());
     }
 }
 

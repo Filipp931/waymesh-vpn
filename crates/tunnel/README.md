@@ -3,7 +3,7 @@
 `waymesh_tunnel::run(endpoint, shutdown, ready)` owns one Wintun adapter, one
 Shadowsocks 2022 relay and the temporary routing and filtering state. TCP and
 UDP use the Rust `shadowsocks-service` 1.25.0 TUN engine and
-`2022-blake3-aes-256-gcm`. The process starts no third-party VPN executable.
+the [method selected for the endpoint](../link/README.md). The process starts no third-party VPN executable.
 Other operating systems return `Error::Unsupported`.
 
 ## Worker and driver

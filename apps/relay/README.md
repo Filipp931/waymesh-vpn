@@ -10,17 +10,19 @@ waymesh-relay --config /run/credentials/waymesh-relay.service/config.json
 ```
 
 Generate the private JSON file with [Waymesh link](../../crates/link/README.md).
-Its only fields are `port` (1024–65535) and `key` (standard padded base64
-of 32 random bytes). Keep it outside the checkout. Use a dedicated unprivileged
-systemd user and `LoadCredential`. The process needs IPv4 and access to
+Set `port` (1024–65535), `key` (standard padded base64) and optionally
+`method` as listed in the link guide. Keep the file outside the checkout.
+Use a dedicated unprivileged systemd user and `LoadCredential`.
+The process needs IPv4 and access to
 interface enumeration via netlink. Keep both machines' clocks synchronized.
 
 `--check` validates the file without binding. `--config` binds TCP and UDP
 on the same IPv4 wildcard port. Restrict ingress at the VPS firewall. Anyone
 with the key can use this relay. Rotate the key and restart to revoke it.
 
-The relay uses [Shadowsocks 2022](https://shadowsocks.org/doc/sip022.html)
-with `2022-blake3-aes-256-gcm`. It accepts numeric IPv4 destinations only.
+Each relay uses one [Shadowsocks 2022](https://shadowsocks.org/doc/sip022.html)
+method for both transports. Omitting `method` selects `2022-blake3-aes-256-gcm`.
+It accepts numeric IPv4 destinations only.
 It rejects [special-purpose ranges](https://www.iana.org/assignments/iana-ipv4-special-registry),
 multicast, the Azure platform address and local interface addresses when
 opening a flow. There is no DNS lookup on the relay. The private readiness

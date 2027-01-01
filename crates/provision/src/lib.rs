@@ -5,9 +5,7 @@ mod ssh;
 
 use std::net::{IpAddr, SocketAddr};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -111,13 +109,6 @@ fn validate_address(address: SocketAddr) -> Result<(), Error> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RelayConfig<'a> {
-    port: u16,
-    key: &'a str,
-}
-
 // The complete request travels over SSH stdin. Never interpolate caller data
 // into the shell command, including the installation identifier.
 struct Request<'a> {
@@ -145,12 +136,8 @@ impl<'a> Request<'a> {
         {
             return Err(Error::Input);
         }
-        let parsed: RelayConfig = serde_json::from_slice(config).map_err(|_| Error::Input)?;
-        let mut key = Zeroizing::new([0u8; 32]);
-        let len = STANDARD
-            .decode_slice(parsed.key, key.as_mut())
-            .map_err(|_| Error::Input)?;
-        if parsed.port != port || len != 32 || key.iter().all(|byte| *byte == 0) {
+        let parsed = waymesh_link::relay_config(config).map_err(|_| Error::Input)?;
+        if parsed.addr().port() != port {
             return Err(Error::Input);
         }
         let header = Zeroizing::new(format!(

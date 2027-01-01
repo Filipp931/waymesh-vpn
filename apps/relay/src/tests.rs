@@ -2,42 +2,62 @@ use super::*;
 use shadowsocks::{ProxyClientStream, relay::udprelay::options::UdpSocketControlData};
 use std::net::{Ipv4Addr, SocketAddr};
 use tokio::net::{TcpListener, UdpSocket};
-use waymesh_link::Endpoint;
+use waymesh_link::{Endpoint, Method};
 
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
-async fn fixture() -> (Endpoint, Relay) {
-    let mut endpoint = Endpoint::generate(LOCAL, 1024).unwrap();
+async fn fixture(method: Method) -> (Endpoint, Relay) {
+    let mut endpoint = Endpoint::generate_with_method(LOCAL, 1024, method).unwrap();
     let mut config = endpoint.server_config().unwrap();
     config.set_addr(SocketAddr::from((LOCAL, 0)));
     let context = Context::new_shared(ServerType::Server);
     let tcp = ProxyListener::bind(context.clone(), &config).await.unwrap();
     endpoint.port = tcp.local_addr().unwrap().port();
-    let udp = ProxySocket::bind(context, &endpoint.server_config().unwrap())
-        .await
-        .unwrap();
+    config.set_addr(SocketAddr::from((LOCAL, endpoint.port)));
+    let udp = ProxySocket::bind(context, &config).await.unwrap();
     (endpoint, Relay { tcp, udp })
 }
 
 #[tokio::test]
 async fn authenticated_probe_requires_both_protocols() {
-    let (endpoint, relay) = fixture().await;
+    let mut probes = JoinSet::new();
+    for method in Method::ALL {
+        probes.spawn(probe_method(method));
+    }
+    while let Some(result) = probes.join_next().await {
+        result.unwrap();
+    }
+}
+
+async fn probe_method(method: Method) {
+    let (endpoint, relay) = fixture(method).await;
     let task = tokio::spawn(relay.serve(Egress::default()));
     endpoint.probe().await.unwrap();
 
-    let wrong = Endpoint::generate(LOCAL, endpoint.port).unwrap();
+    let wrong = Endpoint::generate_with_method(LOCAL, endpoint.port, method).unwrap();
     assert!(matches!(wrong.probe().await, Err(waymesh_link::Error::Tcp)));
+    if method == Method::Aes256Gcm {
+        let mut mismatch = endpoint.clone();
+        mismatch.method = Method::ChaCha20Poly1305;
+        assert!(mismatch.probe().await.is_err());
+    }
     endpoint.probe().await.unwrap();
     task.abort();
 }
 
 #[tokio::test]
 async fn egress_only_to_exact_fixture() {
+    for method in Method::ALL {
+        egress_method(method).await;
+    }
+}
+
+async fn egress_method(method: Method) {
     timeout(Duration::from_secs(5), async {
         let tcp = TcpListener::bind((LOCAL, 0)).await.unwrap();
         let target = tcp.local_addr().unwrap();
         let udp = UdpSocket::bind(target).await.unwrap();
-        let (endpoint, relay) = fixture().await;
+        let (endpoint, relay) = fixture(method).await;
         let task = tokio::spawn(relay.serve(Egress {
             fixture: Some(target),
         }));
@@ -82,7 +102,7 @@ async fn egress_only_to_exact_fixture() {
 #[tokio::test]
 async fn denies_loopback_and_names_after_handshake() {
     timeout(Duration::from_secs(5), async {
-        let (endpoint, relay) = fixture().await;
+        let (endpoint, relay) = fixture(Method::default()).await;
         let cfg = endpoint.server_config().unwrap();
         let client = Context::new_shared(ServerType::Local);
         for address in [

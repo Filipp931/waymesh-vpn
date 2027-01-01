@@ -10,6 +10,7 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
 };
+use waymesh_link::{Endpoint, Method};
 
 struct Tree(PathBuf);
 
@@ -87,6 +88,36 @@ impl Drop for Tree {
 }
 
 #[test]
+fn each_method_uses_a_separate_service_and_retries_identically() {
+    let tree = Tree::new();
+    let image = binary();
+    let mut ids = Vec::new();
+    for (port, method) in (9001..).zip(Method::ALL) {
+        let id = Uuid::new_v4();
+        let mut endpoint =
+            Endpoint::generate_with_method(std::net::Ipv4Addr::LOCALHOST, port, method).unwrap();
+        let config = endpoint.config_json().unwrap();
+        let request = Request::install(id, 22, port, &config, &image).unwrap();
+        assert_eq!(tree.send(&request, 0), "created\n");
+        assert_eq!(tree.send(&request, 0), "unchanged\n");
+        if method == Method::Aes256Gcm {
+            endpoint.method = Method::ChaCha20Poly1305;
+            let changed = endpoint.config_json().unwrap();
+            tree.send(
+                &Request::install(id, 22, port, &changed, &image).unwrap(),
+                42,
+            );
+            assert_eq!(tree.send(&request, 0), "unchanged\n");
+        }
+        ids.push(id);
+    }
+    for id in ids {
+        tree.send(&Request::remove(id).unwrap(), 0);
+    }
+    tree.empty();
+}
+
+#[test]
 fn separate_ports_preserve_existing_services_and_detect_drift() {
     let tree = Tree::new();
     let first = Uuid::new_v4();
@@ -106,7 +137,7 @@ fn separate_ports_preserve_existing_services_and_detect_drift() {
         43,
     );
     tree.send(&Request::remove(second).unwrap(), 0);
-    assert_eq!(fs::read(dir.join("config.json")).unwrap(), req.config);
+    assert!(fs::read(dir.join("config.json")).unwrap() == req.config);
     tree.send(
         &Request::install(second, 22, 9002, &configuration(9002), &image).unwrap(),
         0,
