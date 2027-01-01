@@ -3923,16 +3923,23 @@ dependencies = [
 name = "waymesh-replication"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek 2.2.0",
  "protobuf",
+ "rcgen",
  "rmqtt-raft-core",
  "rusqlite",
+ "rustls",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "slog",
  "tempfile",
  "thiserror 2.0.30",
+ "tokio",
+ "tokio-rustls",
  "uuid",
+ "waymesh-access",
  "waymesh-policy",
 ]
 

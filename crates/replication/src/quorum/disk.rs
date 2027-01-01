@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use crate::{Configuration, Error, validate_entry};
 use protobuf::{CodedInputStream, Message as _};
 use raft::{
     eraftpb::{Entry, EntryType, HardState},
@@ -15,9 +16,6 @@ use raft::{
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
-
-use crate::{Command, Error};
 
 /// Last independently witnessed durable batch for one specific voter.
 /// Store outside the member's rollback domain. This is not a signature.
@@ -41,8 +39,13 @@ impl MemberCheckpoint {
     }
 }
 
-fn identity(network: Uuid, local: u64, voters: &BTreeSet<u64>) -> Result<Vec<u8>, Error> {
-    serde_json::to_vec(&("waymesh-raft-v1", network, local, voters)).map_err(|_| Error::Encoding)
+fn identity(state: &Configuration, local: u64, voters: &BTreeSet<u64>) -> Result<Vec<u8>, Error> {
+    let network = state.network_id();
+    match state.owner_key() {
+        Some(key) => serde_json::to_vec(&("waymesh-raft-signed-v1", network, local, voters, key)),
+        None => serde_json::to_vec(&("waymesh-raft-v1", network, local, voters)),
+    }
+    .map_err(|_| Error::Encoding)
 }
 
 impl From<rusqlite::Error> for Error {
@@ -77,6 +80,10 @@ fn journal_path(path: &Path) -> Result<PathBuf, Error> {
 }
 
 fn lock(path: &Path) -> Result<Connection, Error> {
+    // Not all SQLite VFS implementations enforce NOFOLLOW (notably Win32).
+    if !path.symlink_metadata().is_ok_and(|info| info.is_file()) {
+        return Err(Error::Store);
+    }
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -105,11 +112,14 @@ pub(super) struct Journal {
 impl Journal {
     pub(super) fn create(
         path: &Path,
-        network: Uuid,
+        state: &Configuration,
         local: u64,
         voters: &BTreeSet<u64>,
     ) -> Result<Self, Error> {
         let path = journal_path(path)?;
+        if !crate::database_slot(&path, None, true) {
+            return Err(Error::Store);
+        }
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -127,7 +137,7 @@ impl Journal {
             digest BLOB NOT NULL CHECK(length(digest) = 32)
         ) STRICT;",
         )?;
-        let header = identity(network, local, voters)?;
+        let header = identity(state, local, voters)?;
         let head = insert(&tx, EMPTY, &header)?;
         tx.commit()?;
         Ok(Self { db, head })
@@ -135,7 +145,7 @@ impl Journal {
 
     pub(super) fn reopen(
         path: &Path,
-        network: Uuid,
+        state: &Configuration,
         local: u64,
         voters: &BTreeSet<u64>,
         trusted: MemberCheckpoint,
@@ -147,7 +157,7 @@ impl Journal {
         let mut replay = Replay::default();
         let mut head = EMPTY;
         let mut witnessed = false;
-        let header = identity(network, local, voters)?;
+        let header = identity(state, local, voters)?;
         {
             let mut query = tx.prepare("SELECT seq, body, digest FROM batches ORDER BY seq")?;
             let mut rows = query.query([])?;
@@ -165,7 +175,7 @@ impl Journal {
                         return Err(Error::Membership);
                     }
                 } else {
-                    replay.push(&body, network, voters)?;
+                    replay.push(&body, state, voters)?;
                 }
             }
         }
@@ -224,7 +234,12 @@ struct Replay {
 }
 
 impl Replay {
-    fn push(&mut self, body: &[u8], network: Uuid, voters: &BTreeSet<u64>) -> Result<(), Error> {
+    fn push(
+        &mut self,
+        body: &[u8],
+        state: &Configuration,
+        voters: &BTreeSet<u64>,
+    ) -> Result<(), Error> {
         let mut input = CodedInputStream::from_bytes(body);
         let hard: HardState = input.read_message().map_err(|_| Error::Store)?;
         if hard.term < self.hard.term
@@ -254,11 +269,7 @@ impl Replay {
                 return Err(Error::Store);
             }
             if !entry.data.is_empty() {
-                let command: Command =
-                    serde_json::from_slice(&entry.data).map_err(|_| Error::Store)?;
-                if command.network_id != network {
-                    return Err(Error::WrongNetwork);
-                }
+                validate_entry(state.network_id(), state.owner_key(), &entry.data)?;
             }
             self.log.push(entry);
         }

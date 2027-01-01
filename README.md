@@ -134,7 +134,7 @@ directory outside the checkout for both.
 | [Policy](crates/policy/src/route.rs) | Deterministic path selection within an authorized group |
 | [Distribution](crates/distribution/README.md) | Signed server directories, HTTPS mirror selection and local freshness checks |
 | [Migration](crates/migration/README.md) | Per-device verification, session tracking, retirement and rollback decisions |
-| [Replication](crates/replication/README.md) | Separate library for fenced writers and Raft replication. The console runs on a single local store. |
+| [Replication](crates/replication/README.md) | [Owner-signed snapshot delivery](crates/replication/OWNER.md), fenced writers and Raft. The console uses a single local store. |
 | [Sail](engines/sail/README.md) | Independent Rust workspace for outbound TCP. Its caller supplies trusted policy, health and channel keys. |
 
 ## Development checks

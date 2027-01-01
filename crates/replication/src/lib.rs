@@ -1,10 +1,17 @@
 #![forbid(unsafe_code)]
 #![doc = include_str!("../README.md")]
 
+pub mod availability;
+pub mod delivery;
+pub mod owner;
 mod primary;
 pub mod quorum;
+pub mod signed;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 pub use primary::{Checkpoint, ExternalFence, PrimaryGroup, Writer};
 use serde::{Deserialize, Serialize};
@@ -63,10 +70,29 @@ pub enum Error {
     Store,
     #[error("invalid encoding")]
     Encoding,
+    #[error("operation unavailable in this replication mode")]
+    Mode,
+    #[error("invalid owner key or signature")]
+    Signature,
+    #[error("record exceeds the size limit")]
+    TooLarge,
 }
 
-// Only this private DTO can be deserialized. A public Configuration is always
-// obtained from a state machine or an independently checked recovery image.
+// Check the whole SQLite namespace before creating a file. Reopening must
+// preserve any recovery journals, but a paired database must never alias one.
+fn database_slot(path: &Path, paired: Option<&Path>, create: bool) -> bool {
+    ["", "-journal", "-wal", "-shm"].iter().all(|suffix| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        if paired.is_some_and(|p| name.eq_ignore_ascii_case(p.as_os_str())) {
+            return false;
+        }
+        !create
+            || matches!(std::fs::symlink_metadata(name), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+// The public-policy snapshot DTO stays independent of the signed record format.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Data {
@@ -77,10 +103,13 @@ struct Data {
 }
 
 /// A local view of applied decisions. This does not certify freshness.
+/// In signed mode only the network, version, owner key and signed snapshot
+/// are meaningful. Public policy getters cannot authorize any access.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Configuration {
     network_id: Uuid,
     data: Data,
+    signed: Option<Box<signed::Authority>>,
 }
 
 impl Configuration {
@@ -91,6 +120,7 @@ impl Configuration {
         Ok(Self {
             network_id,
             data: Data::default(),
+            signed: None,
         })
     }
 
@@ -119,6 +149,9 @@ impl Configuration {
     }
 
     fn check(&self, command: &Command) -> Result<(), Error> {
+        if self.signed.is_some() {
+            return Err(Error::Mode);
+        }
         if command.network_id != self.network_id {
             return Err(Error::WrongNetwork);
         }
@@ -156,8 +189,7 @@ impl Configuration {
         Ok(())
     }
 
-    // Both authority models enter through this method. No counters advance
-    // and no state changes until all checks have succeeded.
+    // Both primary and Raft public-policy writes enter through this method.
     fn apply(&mut self, command: Command) -> Result<u64, Error> {
         self.check(&command)?;
         let version = self.next_version()?;
@@ -177,6 +209,24 @@ impl Configuration {
         self.data.version = version;
         Ok(version)
     }
+}
+
+// A historical entry can be well formed even when it loses a concurrent CAS.
+// Check the version and link only when applying the committed prefix.
+fn validate_entry(
+    network_id: Uuid,
+    owner_key: Option<[u8; 32]>,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    if let Some(key) = owner_key {
+        signed::SignedSnapshot::from_bytes(network_id, key, bytes)?;
+    } else {
+        let command: Command = serde_json::from_slice(bytes).map_err(|_| Error::Store)?;
+        if command.network_id != network_id {
+            return Err(Error::WrongNetwork);
+        }
+    }
+    Ok(())
 }
 
 fn has_group(policy: &Policy, id: &str) -> bool {

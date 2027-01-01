@@ -505,6 +505,23 @@ fn durable_members_allow_a_directory_alias_but_refuse_a_symlink_to_the_database(
 }
 
 #[test]
+fn a_new_journal_cannot_consume_existing_sqlite_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("voter");
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let sidecar = dir.path().join(format!("voter{suffix}"));
+        std::fs::write(&sidecar, b"prior").unwrap();
+        assert!(matches!(
+            Replica::create(&db, NETWORK, 1, VOTERS),
+            Err(Error::Store)
+        ));
+        assert!(!db.exists());
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"prior");
+        std::fs::remove_file(sidecar).unwrap();
+    }
+}
+
+#[test]
 fn failed_storage_suppresses_events_and_stops_the_member() {
     let dir = tempfile::tempdir().unwrap();
     let mut group = durable(dir.path());

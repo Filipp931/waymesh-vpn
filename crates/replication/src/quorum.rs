@@ -1,25 +1,30 @@
-//! In-process Raft adapter with a fixed set of three or more voters.
+//! Raft adapter with a fixed set of three or more voters.
 //! Call [Replica::drain] after each event. Deliver or drop the resulting opaque
 //! messages. Only [Applied] with a successful result acknowledges a write.
 
 mod disk;
+pub mod transport;
 
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 pub use disk::MemberCheckpoint;
 use raft::{
     Config, RawNode, StateRole,
-    eraftpb::{Entry, EntryType, Message},
+    eraftpb::{Entry, EntryType, Message, MessageType},
     storage::MemStorage,
 };
 use uuid::Uuid;
 
-use crate::{Command, Configuration, Error};
+use crate::{Command, Configuration, Error, signed::SignedSnapshot};
 
-/// Opaque, in-process message. A production transport would also need
-/// peer authentication and channel binding to this exact network and voter set.
+pub(crate) const MAX_ENTRY_BYTES: usize = 256 * 1024;
+
+/// Opaque message. Once bound to a [transport::Endpoint], a replica only
+/// accepts messages received through that generation's authenticated channels.
 pub struct Envelope {
     network_id: Uuid,
+    owner_key: Option<[u8; 32]>,
+    route: transport::Route,
     voters: Arc<BTreeSet<u64>>,
     inner: Message,
 }
@@ -58,15 +63,20 @@ pub struct Replica {
     voters: Arc<BTreeSet<u64>>,
     state: Configuration,
     disk: Option<disk::Journal>,
+    binding: Option<transport::Binding>,
     failed: Option<Error>,
 }
 
 impl Replica {
     /// Bootstrap a volatile member. Every peer must start with the same voter set.
     pub fn new(network_id: Uuid, local: u64, voters: &[u64]) -> Result<Self, Error> {
+        Self::bootstrap(Configuration::new(network_id)?, local, voters)
+    }
+
+    fn bootstrap(state: Configuration, local: u64, voters: &[u64]) -> Result<Self, Error> {
         let ids = Self::membership(local, voters)?;
         let storage = MemStorage::new_with_conf_state((ids.iter().copied(), vec![]));
-        Self::open(network_id, local, ids, storage, None)
+        Self::open(state, local, ids, storage, None)
     }
 
     fn membership(local: u64, voters: &[u64]) -> Result<Arc<BTreeSet<u64>>, Error> {
@@ -84,10 +94,36 @@ impl Replica {
         local: u64,
         voters: &[u64],
     ) -> Result<Self, Error> {
-        let mut member = Self::new(network_id, local, voters)?;
-        member.disk = Some(disk::Journal::create(
+        Self::create_member(
             path.as_ref(),
-            network_id,
+            Configuration::new(network_id)?,
+            local,
+            voters,
+        )
+    }
+
+    /// Create a durable member accepting only snapshots signed by this owner.
+    pub fn create_signed(
+        path: impl AsRef<Path>,
+        network_id: Uuid,
+        local: u64,
+        voters: &[u64],
+        owner: [u8; 32],
+    ) -> Result<Self, Error> {
+        let state = Configuration::bootstrap(network_id, Some(owner))?;
+        Self::create_member(path.as_ref(), state, local, voters)
+    }
+
+    fn create_member(
+        path: &Path,
+        state: Configuration,
+        local: u64,
+        voters: &[u64],
+    ) -> Result<Self, Error> {
+        let mut member = Self::bootstrap(state, local, voters)?;
+        member.disk = Some(disk::Journal::create(
+            path,
+            &member.state,
             local,
             &member.voters,
         )?);
@@ -103,10 +139,38 @@ impl Replica {
         voters: &[u64],
         trusted: MemberCheckpoint,
     ) -> Result<Self, Error> {
+        Self::recover_member(
+            path.as_ref(),
+            Configuration::new(network_id)?,
+            local,
+            voters,
+            trusted,
+        )
+    }
+
+    /// Re-pin the owner independently of the journal and member checkpoint.
+    pub fn reopen_signed(
+        path: impl AsRef<Path>,
+        network_id: Uuid,
+        local: u64,
+        voters: &[u64],
+        owner: [u8; 32],
+        trusted: MemberCheckpoint,
+    ) -> Result<Self, Error> {
+        let state = Configuration::bootstrap(network_id, Some(owner))?;
+        Self::recover_member(path.as_ref(), state, local, voters, trusted)
+    }
+
+    fn recover_member(
+        path: &Path,
+        state: Configuration,
+        local: u64,
+        voters: &[u64],
+        trusted: MemberCheckpoint,
+    ) -> Result<Self, Error> {
         let ids = Self::membership(local, voters)?;
-        let (disk, storage) =
-            disk::Journal::reopen(path.as_ref(), network_id, local, &ids, trusted)?;
-        Self::open(network_id, local, ids, storage, Some(disk))
+        let (disk, storage) = disk::Journal::reopen(path, &state, local, &ids, trusted)?;
+        Self::open(state, local, ids, storage, Some(disk))
     }
 
     /// Persist this independently before forwarding any drained events.
@@ -116,19 +180,21 @@ impl Replica {
     }
 
     fn open(
-        network_id: Uuid,
+        state: Configuration,
         local: u64,
         voters: Arc<BTreeSet<u64>>,
         storage: MemStorage,
         disk: Option<disk::Journal>,
     ) -> Result<Self, Error> {
-        let state = Configuration::new(network_id)?;
         let config = Config {
             id: local,
             election_tick: 10,
             heartbeat_tick: 1,
             check_quorum: true,
             pre_vote: true,
+            // At most one entry per append, including during catch-up.
+            max_size_per_msg: 0,
+            batch_append: false,
             ..Default::default()
         };
         let logger = slog::Logger::root(slog::Discard, slog::o!());
@@ -138,6 +204,7 @@ impl Replica {
             voters,
             state,
             disk,
+            binding: None,
             failed: None,
         };
         let replay = replica.drain()?;
@@ -149,13 +216,15 @@ impl Replica {
     /// For recovery across process exits use [Self::reopen].
     pub fn restart(self) -> Result<Self, Error> {
         self.healthy()?;
-        Self::open(
-            self.state.network_id(),
+        let mut replica = Self::open(
+            Configuration::bootstrap(self.state.network_id(), self.state.owner_key())?,
             self.node.raft.id,
             self.voters,
             self.node.store().clone(),
             self.disk,
-        )
+        )?;
+        replica.binding = self.binding;
+        Ok(replica)
     }
 
     pub fn configuration(&self) -> &Configuration {
@@ -179,24 +248,60 @@ impl Replica {
         if self.state.network_id() != message.network_id {
             return Err(Error::WrongNetwork);
         }
-        if self.voters != message.voters
+        if self.state.owner_key() != message.owner_key
+            || message.route != transport::Route::inbound(self.binding)
+            || self.voters != message.voters
             || message.to() != self.node.raft.id
             || !self.voters.contains(&message.from())
             || message.from() == message.to()
         {
             return Err(Error::Membership);
         }
+        // Raft assumes a heartbeat never commits beyond this member's log,
+        // and a leader can only receive acknowledgements of its own prefix.
+        let m = &message.inner;
+        let last = self.node.raft.raft_log.last_index();
+        if (m.msg_type() == MessageType::MsgHeartbeat && m.commit > last)
+            || (self.is_leader()
+                && m.term == self.node.raft.term
+                && m.msg_type() == MessageType::MsgAppendResponse
+                && m.index > last)
+        {
+            return Err(Error::Raft);
+        }
         self.node.step(message.inner).map_err(|_| Error::Raft)
     }
 
     /// Enqueue a proposal. Wait for the matching [Applied] before reporting success.
     pub fn propose(&mut self, command: Command) -> Result<Proposal, Error> {
+        self.require_leader()?;
+        self.state.check(&command)?;
+        let bytes = serde_json::to_vec(&command).map_err(|_| Error::Encoding)?;
+        self.enqueue(bytes)
+    }
+
+    /// Verify the owner's signature and current head before enqueueing.
+    /// Concurrent proposals still race at commitment.
+    pub fn propose_signed(&mut self, record: SignedSnapshot) -> Result<Proposal, Error> {
+        self.require_leader()?;
+        self.state.check_signed(&record)?;
+        self.enqueue(record.to_bytes())
+    }
+
+    fn require_leader(&self) -> Result<(), Error> {
         self.healthy()?;
         if !self.is_leader() {
             return Err(Error::NotLeader);
         }
-        self.state.check(&command)?;
-        let bytes = serde_json::to_vec(&command).map_err(|_| Error::Encoding)?;
+        Ok(())
+    }
+
+    fn enqueue(&mut self, bytes: Vec<u8>) -> Result<Proposal, Error> {
+        // Keep the historical in-process public-policy API compatible.
+        // Signed records have a stricter format limit in either transport.
+        if self.binding.is_some() && bytes.len() > MAX_ENTRY_BYTES {
+            return Err(Error::TooLarge);
+        }
         self.node.propose(vec![], bytes).map_err(|_| Error::Raft)?;
         Ok(Proposal {
             term: self.node.raft.term,
@@ -266,6 +371,8 @@ impl Replica {
     fn envelope(&self, inner: Message) -> Envelope {
         Envelope {
             network_id: self.state.network_id(),
+            owner_key: self.state.owner_key(),
+            route: transport::Route::outbound(self.binding),
             voters: self.voters.clone(),
             inner,
         }
@@ -280,18 +387,35 @@ impl Replica {
             if entry.data.is_empty() {
                 continue;
             }
-            let command = serde_json::from_slice(&entry.data).map_err(|_| Error::Encoding)?;
+            let result = if let Some(key) = self.state.owner_key() {
+                let record = SignedSnapshot::from_bytes(self.state.network_id(), key, &entry.data)?;
+                if record.expected_version() < self.state.version() {
+                    // A concurrent proposal won its CAS. This outcome replays too.
+                    Err(Error::Conflict)
+                } else {
+                    // A jump or an impossible parent is never a legitimate race.
+                    self.state
+                        .check_link(&record)
+                        .map_err(|_| Error::Rollback)?;
+                    self.state.set_verified(record)
+                }
+            } else {
+                let command = serde_json::from_slice(&entry.data).map_err(|_| Error::Encoding)?;
+                self.state.apply(command)
+            };
             events.applied.push(Applied {
                 proposal: Proposal {
                     term: entry.term,
                     index: entry.index,
                 },
-                result: self.state.apply(command),
+                result,
             });
         }
         Ok(())
     }
 }
 
+#[cfg(test)]
+mod cluster_tls;
 #[cfg(test)]
 mod tests;

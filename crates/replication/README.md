@@ -1,8 +1,11 @@
 # waymesh-replication
 
-This library applies changes to a network's routing policy, device assignments
-and permanent revocations. It has no sockets, timers or credentials. Raft
-members can optionally keep their journals in separate local SQLite files.
+This library can replicate public routing policy and revocations or
+[owner-signed encrypted snapshots](SIGNED.md). Choose the replication model
+by the number of independent writers and voters. A relay that only carries
+traffic need not be a voter. The console does not run this library.
+
+## Public policy mode
 
 The network UUID and expected configuration version must match exactly.
 Each successful change increments the configuration version once. Policy
@@ -43,8 +46,9 @@ assert!(restored.configuration().is_revoked(device));
 ```
 
 A host must durably save the exact snapshot and independently advance a
-rollback-resistant checkpoint before acknowledging the change. Serialization
-is versioned JSON. The checkpoint binds the network, version and SHA-256
+rollback-resistant checkpoint before acknowledging the change. Public policy
+images use versioned JSON. [Signed images](SIGNED.md) use a separate binary
+format with sequential updates. The checkpoint binds the network, version and SHA-256
 digest of those bytes. Restoring an old checkpoint alongside its old image
 defeats rollback detection. If the latest checkpoint is lost, keep access
 disabled until an authoritative copy can be obtained. A running replica
@@ -76,16 +80,59 @@ A proposal is pending until an applied result with its exact term and index
 arrives. Match both inside the same network. A concurrent change can still
 fail compare-and-set at commit. A minority may retain a stale view and must
 never authorize access from that view alone. The driver has no linearizable
-read interface, authenticated transport, membership changes or log compaction.
+read interface, membership changes or log compaction.
 `Replica::new` is volatile. `restart` tests replay from retained memory.
 The primary snapshot format cannot restore Raft hard state.
+
+### Authenticated voter channels
+
+Use [quorum::transport::Endpoint] on each voter before exchanging events.
+The host provides a private CA root, a nonzero generation, an exact list of
+`(voter ID, leaf certificate DER)` pins including itself, its certificate
+chain (leaf first) and its matching private key. Use distinct keys for the CA,
+the owner and every voter. Use voter certificates valid for both TLS roles
+and independently trusted server names. Keep the CA
+signing key off the voters. Never learn pins from an incoming connection.
+
+1. Call `Endpoint::new(&mut replica, generation, root, pins, chain, key)`.
+   The caller supplies connected Tokio streams and a runtime with timers.
+   Call `connect(stream, peer_id, server_name)` on the initiator and
+   `accept(stream)` on the other end. Check `peer()` before routing a channel.
+2. Save the member checkpoint after each drain as described below. Forward
+   each envelope with `send(&envelope)` to its destination. Pass each
+   `recv()` result to `Replica::receive` and drain again. Only verified
+   inbound envelopes can reach a bound replica. Use separate connections
+   for independent read and write loops. Limit concurrent connections and
+   queues in the host.
+3. Each handshake and frame I/O operation has a ten-second deadline. Errors
+   or cancellation after polling close that channel. Reconnect and let Raft
+   retry. Delivery does not acknowledge a proposal.
+
+TLS 1.3 requires client and server certificates, ALPN `waymesh-raft/1` and
+fresh handshakes without resumption or early data. The peers check the
+network UUID, owner key or public mode, generation, root and complete ordered
+pin set inside TLS. A four-byte big-endian length bounds each protobuf frame
+to 256 KiB plus 256 bytes. Voters send only elections, heartbeats, appends
+and their responses. Each append holds at most one entry. Binding an endpoint
+limits new public policy proposals to 256 KiB after encoding. Larger legacy
+entries can still replay locally. Migrate such logs before enabling transport.
+
+On key or certificate replacement, stop and fence the old instances, discard
+old channels and queued traffic, and distribute the new roster at a higher
+generation. Before changing the binding on a running replica, drain pending
+events, save its checkpoint and discard outgoing messages. The replica refuses
+to relabel pending work and rejects old bindings across `restart`.
+After `reopen`, restore the latest independently protected generation and
+pins before traffic. The journal does not store them. Changing voter IDs is
+unsupported. Raft assumes trusted voters that can crash or disconnect. A
+compromised voter can still lie about the log or its votes.
 
 ### Durable members and offline migration
 
 Use one local file per voter in a directory restricted to the service
 account. Protect the parent and its journal files with host permissions
 (including Windows ACLs). On Unix, `create` requests mode `0600` for the
-database. It refuses existing files.
+database. Creation refuses existing files or SQLite sidecars.
 `reopen` requires the original network UUID, voter ID, fixed voter set and
 the latest independently protected [quorum::MemberCheckpoint] for that voter.
 
@@ -132,14 +179,13 @@ checkpoint. Recovery accepts a valid extension of the witnessed prefix.
 The SHA-256 chain detects corruption and rollback behind that prefix.
 It cannot authenticate new batches or detect rollback of the checkpoint
 alongside the database. Only reopen trusted files. A recovered member can
-still lag the quorum. These local checks provide no production transport,
-freshness proof or high availability on a single host. The console uses a
-separate access database.
+still lag the quorum. These local checks provide no freshness proof or high
+availability on a single host.
 
 The policy schema accepts public routing metadata. Keep all secrets, tokens,
 private keys and connection URLs outside the schema, including its names
-and labels. This library neither authenticates callers nor terminates live
-tunnels on revocation.
+and labels. The host must authenticate admin requests and enforce revocations
+on live tunnels.
 
 ## Verification
 
@@ -154,5 +200,14 @@ from a checked snapshot. The new leader also refuses reassignment of the
 revoked device. Disk tests also close all three voters, copy their stores
 to fresh directories, replace an orphaned proposal and verify revocation
 after a second recovery. Other tests cover locking, missing and stale files,
-corruption and failed writes. On non-Windows build hosts the
+corruption and failed writes. In-memory TLS tests use ephemeral certificates
+and a paused clock for timeouts. Linux tests exercise three and five durable
+voters over loopback TLS during partitions, restart and catch-up. On non-Windows build hosts the
 protobuf build dependency compiles bundled C++ sources using autotools.
+
+## One owner PC with any number of relays
+
+Use [the single-owner workflow](OWNER.md) when one trusted PC signs updates.
+It can commit locally with every relay offline. Mirrors become eligible for
+traffic only after the current head, application and health are confirmed.
+Raft remains optional for a separate group of management voters.
