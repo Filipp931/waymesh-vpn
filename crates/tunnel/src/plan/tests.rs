@@ -387,7 +387,7 @@ async fn cancellation_during_extended_relay_outage_releases_all_leases_and_filte
     tokio::select! {
         result = pool.supervise(
             async || [None; crate::MAX_ENDPOINTS],
-            initial, ready, status, || session.maintain(), async |_| true,
+            initial, ready, status, || session.maintain(), async |_, _| true,
         ) => panic!("unexpected end: {result:?}"),
         () = outage => (),
     }

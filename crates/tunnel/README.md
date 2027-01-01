@@ -67,10 +67,10 @@ full license before redistribution. This crate contains no driver binary.
    protocols such as DNS-over-HTTPS or traffic forwarded for other machines.
 4. Insert one `/32` per relay IP via the original gateway, then `0.0.0.0/1`
    and `128.0.0.0/1` on Wintun. Verify the selected paths. Use a fresh TCP
-   socket and the channel's reserved UDP socket bound to the TUN address.
+   socket and one of the channel's UDP sockets reserved before route insertion.
    Verify separate random echoes from the relay's synthetic `192.0.2.1:1`
-   endpoint. Try another authenticated
-   candidate if either echo fails. Recheck routes, publish the first status
+   endpoint. Retry once with a spare UDP source before moving to another
+   authenticated candidate. Recheck routes, publish the first status
    and send `ready`. If all candidates fail during startup, roll back.
    No third-party connectivity check runs. The pinned single-server balancer
    skips initial and periodic external probes. Readiness covers the tunnel
@@ -99,9 +99,14 @@ installed driver package.
 
 The [selector](src/pool.rs) waits ten seconds between healthy rounds.
 Each `Endpoint::probe` has a five-second deadline for both encrypted echoes.
-The preferred path also gets a fresh TCP and UDP check through Wintun
-with an eight-second deadline. Try the next candidate as soon as the pair
-finishes unsuccessfully or its deadline expires.
+Each selected candidate has one eight-second deadline for selection and
+verification through Wintun. Normally the first attempt has up to four
+seconds. On error or timeout, try a spare UDP source from the same channel
+with the remaining time. After a failed TUN round, or with only one usable
+source, give one attempt the full deadline. This limits socket consumption
+during a prolonged outage. Each attempt opens a new TCP connection and
+requires both TCP and UDP to echo their own new random challenges. Late
+replies cannot confirm a later attempt.
 When every channel fails **after readiness**, the worker retains the adapter,
 filters, routes and a nonempty proxy configuration. It retries after 2, 4,
 8, 16 and then 30 seconds between rounds. Recovery needs no new consent.
@@ -123,11 +128,27 @@ TUN check they can already receive new flows.
 
 The pinned engine caches UDP associations by source address and port for
 up to five idle minutes. Rebinding a previously used port could test a
-different relay. Before activating routes the worker binds one UDP probe
-socket per channel and holds all of them until teardown. Returning to a
-channel may reuse its own UDP association. Every round still uses fresh
-random challenges and independent direct TCP and UDP probes. Late replies
-to older challenges are ignored within the same eight-second deadline.
+different relay. Before activating routes the worker binds 13 UDP probe
+sockets per channel to the TUN address and holds them until teardown
+(78 sockets at six channels). A partial reservation aborts setup.
+Keep the successful socket for the next round. If a direct probe fails,
+skip TUN verification for that channel and remember to advance its socket
+on the next selection, even if it spends several rounds on standby.
+
+An entry relay can still be pinned to the previous exit session for 120
+seconds after the last valid response. Twelve spares cover one change per
+ten-second healthy round over that interval. Rotation affects only health
+probes. It cannot repair an application's existing UDP association.
+
+With multiple channels a UDP packet queued near a timeout can be dispatched
+after a switch and bind the old source to the new relay. Quarantine each
+unconfirmed source for 310 seconds, including ten seconds of margin beyond
+the 300-second idle cache in `shadowsocks-service` 1.25.0. Recheck
+`DEFAULT_UDP_EXPIRY_DURATION` and `src/local/net/udp/association.rs` on
+dependency upgrades. Rapid failures may exhaust a channel's reserve. Skip
+that candidate without changing the balancer until a source becomes usable.
+If none qualify, report no active channel and continue normal backoff after
+readiness. A single-channel tunnel has no cross-channel dispatch risk.
 
 The encrypted TCP connection from the TUN engine to each selected relay
 uses `TCP_NODELAY`, including after a switch. This lets the engine send

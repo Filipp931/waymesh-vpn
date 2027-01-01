@@ -48,22 +48,13 @@ pub(super) async fn run(
     let data = tun.run();
     tokio::pin!(data);
     let mut session = Session::arm(routes::System::new(), plan, luid)?;
-    let probes = &probes;
     let control = pool.supervise(
         || pool::measure(&endpoints),
         initial,
         ready,
         status,
         || session.maintain(),
-        |index| async move {
-            let Ok(socket) = probes.select(index).await else {
-                return false;
-            };
-            matches!(
-                timeout(Duration::from_secs(8), echo(socket)).await,
-                Ok(Ok(()))
-            )
-        },
+        |index, retry| probes.verify(index, retry, echo),
     );
     let result = pool::drive(shutdown, control, &mut data).await;
     session.close()?;

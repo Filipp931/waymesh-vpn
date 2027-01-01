@@ -47,7 +47,7 @@ fn samples(ms: [u16; 3]) -> Samples {
 }
 
 async fn observe(pool: &mut Pool, ms: [u16; 3]) -> PoolStatus {
-    pool.confirm(samples(ms), async |_| true).await
+    pool.confirm(samples(ms), async |_, _| true).await
 }
 
 #[tokio::test]
@@ -92,7 +92,7 @@ async fn priority_returns_only_after_three_successes_and_retries_current_on_fail
     }
     let mut tried = Vec::new();
     let status = pool
-        .confirm(samples(all), |i| {
+        .confirm(samples(all), |i, _| {
             tried.push(i);
             std::future::ready(i != 0)
         })
@@ -133,16 +133,16 @@ async fn failed_checks_do_not_shorten_a_new_channels_rotation() {
     let mut pool = Pool::new(PoolMode::RoundRobin);
     let all = [Some(1); MAX_ENDPOINTS];
     let first = pool
-        .confirm(all, async |i| {
+        .confirm(all, async |i, _| {
             tokio::time::advance(Duration::from_secs(8)).await;
             i == MAX_ENDPOINTS - 1
         })
         .await;
     assert_eq!(first.active, Some(5));
     tokio::time::advance(Duration::from_secs(59)).await;
-    assert_eq!(pool.confirm(all, async |_| true).await.active, Some(5));
+    assert_eq!(pool.confirm(all, async |_, _| true).await.active, Some(5));
     tokio::time::advance(Duration::from_secs(1)).await;
-    assert_eq!(pool.confirm(all, async |_| true).await.active, Some(0));
+    assert_eq!(pool.confirm(all, async |_, _| true).await.active, Some(0));
 }
 
 #[tokio::test]
@@ -150,11 +150,11 @@ async fn complete_loss_backs_off_until_a_verified_path_recovers() {
     let mut pool = Pool::new(PoolMode::Priority);
     let mut batch = [Some(1); MAX_ENDPOINTS];
     let last = MAX_ENDPOINTS - 1;
-    let status = pool.confirm(batch, async |i| i == last).await;
+    let status = pool.confirm(batch, async |i, _| i == last).await;
     assert_eq!(status.active, Some(last as u8));
     assert_eq!(status.healthy_mask, 1 << last);
     for secs in [2, 4, 8, 16, 30, 30] {
-        let status = pool.confirm(batch, async |_| false).await;
+        let status = pool.confirm(batch, async |_, _| false).await;
         assert_eq!(
             status,
             PoolStatus {
@@ -168,7 +168,7 @@ async fn complete_loss_backs_off_until_a_verified_path_recovers() {
         assert_eq!(pool.delay().as_secs(), secs);
     }
     batch[last] = Some(25);
-    let recovered = pool.confirm(batch, async |_| true).await;
+    let recovered = pool.confirm(batch, async |_, _| true).await;
     assert_eq!(recovered.switches, 0);
     assert_eq!(pool.delay().as_secs(), 10);
     observe(&mut pool, [0, 0, 0]).await;
@@ -187,7 +187,7 @@ async fn readiness_requires_tun_echo_and_a_verified_route_table() {
                 ready,
                 updates,
                 || Err(Error::Filtering),
-                async |_| expected == Error::Filtering,
+                async |_, _| expected == Error::Filtering,
             )
             .await;
         assert_eq!(result, Err(expected));
@@ -220,7 +220,7 @@ async fn fallback_readiness_then_recovery_maintains_leases_during_backoff() {
             renewals.set(renewals.get() + 1);
             Ok(())
         },
-        async |i| i != 0,
+        async |i, _| i != 0,
     );
     let check = async {
         signal.await.unwrap();
@@ -252,7 +252,7 @@ async fn maintenance_failure_cancels_even_a_pending_echo() {
             ready,
             updates,
             || Err(Error::Routing),
-            async |_| std::future::pending().await,
+            async |_, _| std::future::pending().await,
         )
         .await;
     assert_eq!(result, Err(Error::Routing));

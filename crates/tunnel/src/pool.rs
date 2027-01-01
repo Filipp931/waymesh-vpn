@@ -56,6 +56,9 @@ pub(crate) struct Pool {
     challenger: Option<(usize, u8)>,
     switches: u32,
     outages: u8,
+    // A missed direct probe can hide an exit restart even on a standby.
+    // Keep this hint until the channel is actually checked through the TUN.
+    retry: [bool; MAX_ENDPOINTS],
 }
 
 impl Pool {
@@ -67,6 +70,7 @@ impl Pool {
             challenger: None,
             switches: 0,
             outages: 0,
+            retry: [false; MAX_ENDPOINTS],
         }
     }
 
@@ -90,7 +94,7 @@ impl Pool {
         ready: oneshot::Sender<()>,
         status: watch::Sender<Option<PoolStatus>>,
         mut maintain: impl FnMut() -> Result<(), Error>,
-        mut verify: impl FnMut(usize) -> V,
+        mut verify: impl FnMut(usize, bool) -> V,
     ) -> Result<(), Error> {
         let period = Duration::from_secs(10);
         let mut upkeep = interval_at(Instant::now() + period, period);
@@ -174,8 +178,11 @@ impl Pool {
     pub async fn confirm<V: Future<Output = bool>>(
         &mut self,
         mut samples: Samples,
-        mut verify: impl FnMut(usize) -> V,
+        mut verify: impl FnMut(usize, bool) -> V,
     ) -> PoolStatus {
+        for (retry, sample) in self.retry.iter_mut().zip(samples) {
+            *retry |= sample.is_none();
+        }
         let mut order = self.candidates(&samples);
         if self.outages == 0
             && let Some(current) = self.last
@@ -194,7 +201,9 @@ impl Pool {
 
         let mut active = None;
         for index in order {
-            if verify(index).await {
+            let confirmed = verify(index, self.retry[index]).await;
+            self.retry[index] = !confirmed;
+            if confirmed {
                 active = Some(index);
                 break;
             }

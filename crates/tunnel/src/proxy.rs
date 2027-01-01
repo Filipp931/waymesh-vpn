@@ -9,8 +9,21 @@ use shadowsocks_service::{
     },
     shadowsocks::config::{Mode, ServerAddr, ServerSource},
 };
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    sync::Mutex,
+    time::{Instant, timeout_at},
+};
 use waymesh_link::Endpoint;
+
+// One current source plus a spare per ten-second healthy round over the
+// relay's 120-second exit pin. At most 78 sockets, held until teardown.
+const SOURCES_PER_CHANNEL: usize = 13;
+const VERIFY: Duration = Duration::from_secs(8);
+// shadowsocks-service 1.25.0 dispatches queued UDP with a shared balancer.
+// Allow its five-minute idle cache plus ten seconds for delayed dispatch.
+// Recheck association.rs and DEFAULT_UDP_EXPIRY_DURATION on upgrades.
+const QUARANTINE: Duration = Duration::from_secs(310);
 
 fn server(endpoint: &Endpoint) -> Result<ServerInstanceConfig, Error> {
     let mut config = endpoint.server_config().map_err(|_| Error::Relay)?;
@@ -29,7 +42,34 @@ pub(crate) struct Proxy<'a> {
 /// a probe socket to another candidate (or back to the OS during a session).
 pub(crate) struct Probes<'a, T> {
     proxy: Proxy<'a>,
-    sources: Vec<T>,
+    sources: Vec<Bank<T>>,
+}
+
+struct Bank<T> {
+    sockets: Vec<T>,
+    cursor: Mutex<Cursor>,
+}
+
+#[derive(Default)]
+struct Cursor {
+    current: usize,
+    failed: bool,
+    blocked_until: [Option<Instant>; SOURCES_PER_CHANNEL],
+}
+
+impl Cursor {
+    fn choices(&self, retry: bool) -> Option<(usize, Option<usize>)> {
+        let now = Instant::now();
+        let start = self.current + usize::from(retry || self.failed);
+        let mut available = (start..start + SOURCES_PER_CHANNEL)
+            .map(|i| i % SOURCES_PER_CHANNEL)
+            .filter(|&i| self.blocked_until[i].is_none_or(|until| now >= until));
+        let first = available.next()?;
+        // After a complete failure use one fresh source for the full budget.
+        // Otherwise a prolonged outage could consume two sources per round.
+        let spare = if self.failed { None } else { available.next() };
+        Some((first, spare))
+    }
 }
 
 impl<'a> Proxy<'a> {
@@ -58,7 +98,14 @@ impl<'a> Proxy<'a> {
     ) -> Result<Probes<'a, T>, Error> {
         let mut sources = Vec::with_capacity(self.endpoints.len());
         for _ in self.endpoints {
-            sources.push(bind().await.map_err(|_| Error::Interface)?);
+            let mut sockets = Vec::with_capacity(SOURCES_PER_CHANNEL);
+            for _ in 0..SOURCES_PER_CHANNEL {
+                sockets.push(bind().await.map_err(|_| Error::Interface)?);
+            }
+            sources.push(Bank {
+                sockets,
+                cursor: Mutex::default(),
+            });
         }
         Ok(Probes {
             proxy: self,
@@ -68,7 +115,7 @@ impl<'a> Proxy<'a> {
 }
 
 impl<T> Probes<'_, T> {
-    pub async fn select(&self, index: usize) -> Result<&T, Error> {
+    async fn select(&self, index: usize) -> Result<(), Error> {
         let endpoint = &self.proxy.endpoints[index];
         let balancer = &self.proxy.balancer;
         // The validated request is immutable and contains no duplicate pairs.
@@ -81,79 +128,68 @@ impl<T> Probes<'_, T> {
                 .await
                 .map_err(|_| Error::Relay)?;
         }
-        Ok(&self.sources[index])
+        Ok(())
+    }
+
+    /// Keep a successful tuple. After a known outage skip the old association.
+    /// A restart between healthy rounds can also leave only TUN UDP stale.
+    /// Each attempt must authenticate both fresh challenges on this selection.
+    pub async fn verify(
+        &self,
+        index: usize,
+        retry: bool,
+        mut echo: impl AsyncFnMut(&T) -> io::Result<()>,
+    ) -> bool {
+        let start = Instant::now();
+        let deadline = start + VERIFY;
+        let bank = &self.sources[index];
+        // The supervisor runs sequentially. Never wait for a busy bank or
+        // change the shared selection for an untestable candidate.
+        let Ok(mut cursor) = bank.cursor.try_lock() else {
+            return false;
+        };
+        let Some((first, spare)) = cursor.choices(retry) else {
+            return false;
+        };
+        let Ok(Ok(())) = timeout_at(deadline, self.select(index)).await else {
+            return false;
+        };
+        let first_until = if spare.is_some() {
+            start + VERIFY / 2
+        } else {
+            deadline
+        };
+        for (source, until) in [(Some(first), first_until), (spare, deadline)] {
+            let Some(current) = source else { break };
+            if Instant::now() >= until {
+                continue;
+            }
+            cursor.current = current;
+            cursor.failed = true;
+            // A pending datagram can bind this source to the next server
+            // after a switch. Mark it before awaiting, including cancellation.
+            // With a single server a cross-channel association is impossible.
+            if self.sources.len() > 1 {
+                cursor.blocked_until[current] = Some(until + QUARANTINE);
+            }
+            // Tokio may poll a ready future even after its timer expires.
+            if matches!(
+                timeout_at(until, echo(&bank.sockets[current])).await,
+                Ok(Ok(()))
+            ) && Instant::now() < until
+            {
+                cursor.failed = false;
+                cursor.blocked_until[current] = None;
+                return true;
+            }
+            if self.sources.len() > 1 {
+                // A suspended worker may resume well after the deadline.
+                cursor.blocked_until[current] = Some(Instant::now() + QUARANTINE);
+            }
+        }
+        false
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::Ipv4Addr;
-    use waymesh_link::Method;
-
-    #[tokio::test]
-    async fn partial_probe_reservation_releases_all_earlier_sockets() {
-        let ip = Ipv4Addr::new(203, 0, 113, 9);
-        let endpoints = [
-            Endpoint::generate(ip, 4000).unwrap(),
-            Endpoint::generate(ip, 4001).unwrap(),
-        ];
-        let proxy = Proxy::new(&endpoints, 0).await.unwrap();
-        let source = Arc::new(());
-        let failed = proxy
-            .bind_probes(async || {
-                if Arc::strong_count(&source) > 1 {
-                    return Err(io::Error::from(io::ErrorKind::AddrNotAvailable));
-                }
-                Ok(source.clone())
-            })
-            .await;
-        assert!(matches!(failed, Err(Error::Interface)));
-        assert_eq!(Arc::strong_count(&source), 1);
-    }
-
-    #[tokio::test]
-    async fn both_tun_handles_switch_together_and_existing_references_survive() {
-        let ip = Ipv4Addr::new(203, 0, 113, 9);
-        let endpoints = [
-            Endpoint::generate(ip, 4000).unwrap(),
-            Endpoint::generate_with_method(ip, 4001, Method::Aes128Gcm).unwrap(),
-            Endpoint::generate(Ipv4Addr::new(203, 0, 113, 10), 4000).unwrap(),
-        ];
-        let proxy = Proxy::new(&endpoints, 0).await.unwrap();
-        let tcp = proxy.handle();
-        let udp = tcp.clone();
-        let previous = tcp.best_tcp_server();
-        let mut next = 0;
-        let probes = proxy
-            .bind_probes(async || {
-                next += 1;
-                Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, 50000 + next)))
-            })
-            .await
-            .unwrap();
-        let mut associations = std::collections::HashMap::new();
-        for index in [0, 1, 0, 2, 1, 1, 0] {
-            let source = *probes.select(index).await.unwrap();
-            // Model the dependency's source-only cache. The first server
-            // remains pinned to this tuple when another channel is selected.
-            let cached = associations
-                .entry(source)
-                .or_insert_with(|| udp.best_udp_server());
-            let expected = endpoints[index].server_config().unwrap();
-            assert!(!tcp.is_empty());
-            assert_eq!(udp.servers().count(), 1);
-            for handle in [tcp.best_tcp_server(), udp.best_udp_server(), cached.clone()] {
-                assert!(handle.connect_opts_ref().tcp.nodelay);
-                let actual = handle.server_config();
-                assert!(actual.addr() == expected.addr());
-                assert!(actual.key() == expected.key());
-                assert_eq!(actual.method(), expected.method());
-                assert_eq!(actual.source(), ServerSource::Default);
-                assert!(actual.mode().enable_tcp() && actual.mode().enable_udp());
-            }
-            assert!(previous.server_config().key() == endpoints[0].server_config().unwrap().key());
-        }
-        assert_eq!(associations.len(), endpoints.len());
-    }
-}
+mod tests;
