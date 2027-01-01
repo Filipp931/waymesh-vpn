@@ -110,10 +110,40 @@ async fn login(target: &Target) -> Result<client::Handle<HostKey>, Error> {
     Ok(session)
 }
 
-pub(super) async fn run(target: &Target, request: Request<'_>) -> Result<InstallStatus, Error> {
-    let session = timeout(HANDSHAKE, login(target))
+async fn authenticate(target: &Target) -> Result<client::Handle<HostKey>, Error> {
+    timeout(HANDSHAKE, login(target))
         .await
-        .map_err(|_| Error::Timeout)??;
+        .map_err(|_| Error::Timeout)?
+}
+
+/// A pinned, authenticated session for one removal. Dropping it before
+/// execution leaves the VPS intact if the local intent cannot be saved.
+pub struct Removal {
+    session: client::Handle<HostKey>,
+    request: Request<'static>,
+}
+
+impl Removal {
+    pub async fn prepare(target: &Target, installation_id: uuid::Uuid) -> Result<Self, Error> {
+        crate::validate_address(target.address)?;
+        let request = Request::remove(installation_id)?;
+        let session = authenticate(target).await?;
+        Ok(Self { session, request })
+    }
+
+    pub async fn execute(self) -> Result<(), Error> {
+        transact(self.session, self.request).await.map(|_| ())
+    }
+}
+
+pub(super) async fn run(target: &Target, request: Request<'_>) -> Result<InstallStatus, Error> {
+    transact(authenticate(target).await?, request).await
+}
+
+async fn transact(
+    session: client::Handle<HostKey>,
+    request: Request<'_>,
+) -> Result<InstallStatus, Error> {
     timeout(TRANSACTION, async {
         let result = execute(&session, request).await;
         let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
@@ -189,9 +219,12 @@ async fn execute(
             _ => {}
         }
     }
+    // An identical installation can be recognized from the header before
+    // the upload finishes. Removal has no binary and can never create a unit.
+    let install = !request.binary.is_empty();
     match (status, output.as_slice()) {
-        (Some(0), b"created\n") if sent == Some(true) => Ok(InstallStatus::Created),
-        (Some(0), b"unchanged\n") => Ok(InstallStatus::Unchanged),
+        (Some(0), b"created\n") if install && sent == Some(true) => Ok(InstallStatus::Created),
+        (Some(0), b"unchanged\n") if install || sent == Some(true) => Ok(InstallStatus::Unchanged),
         (Some(40), _) => Err(Error::Platform),
         (Some(41), _) => Err(Error::Busy),
         (Some(42), _) => Err(Error::Conflict),

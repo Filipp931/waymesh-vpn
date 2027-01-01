@@ -3,6 +3,8 @@
 
 mod ssh;
 
+pub use ssh::Removal;
+
 use std::net::{IpAddr, SocketAddr};
 
 use secrecy::{ExposeSecret, SecretString};
@@ -89,9 +91,10 @@ pub async fn install(
 
 /// Remove only an intact, matching installation. An absent installation is OK.
 pub async fn uninstall(target: &Target, installation_id: Uuid) -> Result<(), Error> {
-    validate_address(target.address)?;
-    let request = Request::remove(installation_id)?;
-    ssh::run(target, request).await.map(|_| ())
+    Removal::prepare(target, installation_id)
+        .await?
+        .execute()
+        .await
 }
 
 fn validate_address(address: SocketAddr) -> Result<(), Error> {

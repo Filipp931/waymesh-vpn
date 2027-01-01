@@ -44,6 +44,12 @@ repair. `uninstall` requires the original UUID, manifest, links and intact
 service definition. Missing installations are harmless. Never remove an
 unrelated or modified unit to make a retry succeed.
 
+For a saved installation, `Removal::prepare` verifies the host key and logs
+in. Persist a pending removal before calling `Removal::execute`. If that
+write fails, drop the prepared session. Keep the UUID and encrypted key
+until removal is confirmed. A missing SSH exit status leaves the result
+unknown even if the command printed its expected reply.
+
 ## Checks
 
 Run from the workspace root in a disposable Linux container.
