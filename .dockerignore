@@ -28,3 +28,7 @@
 # Cargo reads the workspace member manifest and discovers the library target.
 !crates/replication/Cargo.toml
 !crates/replication/src/lib.rs
+!crates/distribution/Cargo.toml
+!crates/distribution/src/lib.rs
+!crates/migration/Cargo.toml
+!crates/migration/src/lib.rs

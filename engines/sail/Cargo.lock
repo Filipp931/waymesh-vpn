@@ -1825,6 +1825,7 @@ checksum = "d565c3f46bc4b62bdbff868a5e8625e36af4ec6e6f1d95e4a0a224166335fdb7"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 
@@ -1891,6 +1892,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "waymesh-migration"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.30",
+ "uuid",
+ "waymesh-policy",
+]
+
+[[package]]
 name = "waymesh-policy"
 version = "0.1.0"
 dependencies = [
@@ -1911,6 +1921,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.30",
  "tokio",
+ "waymesh-migration",
  "waymesh-policy",
  "zeroize",
 ]

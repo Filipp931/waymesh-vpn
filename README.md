@@ -8,15 +8,26 @@ revoke devices from a browser.
 servers and makes no changes to system routes or DNS. Channel health and
 traffic distribution in the console come from simulated inputs.
 
-The separate [Sail library](engines/sail/README.md) can open a TCP stream
-through a policy-selected chain of Shadowsocks 2022 servers. The console
-and its Docker image do not include it. Verification covers Linux amd64
-loopback with temporary keys and local servers.
+The [VPS replacement guide](docs/replacement.md) shows how a device can
+discover a replacement over HTTPS and switch new connections after checking
+the new path. Separate libraries implement signed directories, migration
+decisions and [Sail TCP streams](engines/sail/README.md) through policy-selected
+Shadowsocks 2022 servers. The console does not run this workflow. Sail tests
+use Linux amd64 loopback, temporary keys and local servers.
 
 ## Run locally
 
-Use Rust 1.96.0 and a native C toolchain for bundled SQLite. The Rust binary
-embeds the UI. Run these commands from the workspace root.
+Use Rust 1.96.0 and a native C toolchain for bundled SQLite. The binary
+embeds the UI. Run build commands from the workspace root. On Windows,
+use the x64 Native Tools Command Prompt for Visual Studio with MSVC installed.
+
+**Windows desktop.** Build with `cargo build --release --locked -p vpn`,
+then double-click `target\release\vpn.exe`. The default launch asks you to
+set an owner password on first use and opens the local sign-in page in your
+browser. Keep the console window open. [Windows setup](apps/vpn/README.md#windows-desktop)
+covers restarting and optional launch at sign-in.
+
+**Command line.** For a new installation, run both commands below.
 
 ```sh
 cargo run --release --locked -p vpn -- init
@@ -59,6 +70,8 @@ directory outside the checkout for both.
 | [Console](apps/vpn/README.md) | Local CLI, embedded UI, HTTP API and [browser enrollment](apps/vpn/ui/DEVICE.md) |
 | [Access](crates/access/README.md) | Owner authentication, groups, device proofs, revocation and backups |
 | [Policy](crates/policy/src/route.rs) | Deterministic path selection within an authorized group |
+| [Distribution](crates/distribution/README.md) | Signed server directories, HTTPS mirror selection and local freshness checks |
+| [Migration](crates/migration/README.md) | Per-device verification, session tracking, retirement and rollback decisions |
 | [Replication](crates/replication/README.md) | Separate library for fenced writers and Raft replication. The console runs on a single local store. |
 | [Sail](engines/sail/README.md) | Independent Rust workspace for outbound TCP. Its caller supplies trusted policy, health and channel keys. |
 
@@ -101,7 +114,8 @@ Debian Bookworm and fetches dependencies with the library's own lockfile.
 CI checks the resolved Sail features for the library and tests separately.
 Compilation and tests run as an unprivileged user with only loopback
 available. The suite sends a TCP echo through two local hops and checks
-that a failed hop or wrong key blocks delivery.
+that a failed hop or wrong key blocks delivery. Separate tests keep a stream
+open during replacement and exercise graceful and forced shutdown.
 
 CI publishes no binaries. See the [dependency review](engines/sail/README.md#dependency-and-release-review)
 before considering redistribution.

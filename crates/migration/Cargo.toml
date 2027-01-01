@@ -1,0 +1,11 @@
+[package]
+name = "waymesh-migration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+uuid.workspace = true
+waymesh-policy = { path = "../policy" }

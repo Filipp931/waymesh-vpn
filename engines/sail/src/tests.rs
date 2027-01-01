@@ -8,6 +8,8 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 use waymesh_policy::{Channel, Edge, Group, Health, Member, Policy, Stage, Strategy};
 
+mod handover;
+
 const LIMIT: Duration = Duration::from_secs(5);
 
 fn key() -> SecretString {
@@ -293,26 +295,36 @@ async fn server_rejects_well_formed_but_incorrect_key() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = listener.local_addr().unwrap();
         let (server, mut auth) = start_hop(&mut credentials.endpoints[0], target).await;
-        credentials.endpoints[0].key = key();
-        let mut connection = compile(&request, &credentials)
-            .unwrap()
-            .dial_tcp(target, LIMIT)
-            .await
-            .unwrap();
-        connection.stream().write_all(b"reject this").await.unwrap();
-        // Sail drains a refused connection before it reports the outcome.
-        // On this version SS2022 reports a failed AEAD open as IoError(Other).
-        connection.stream().shutdown().await.unwrap();
-        tokio::select! {
-            result = auth.recv() => assert_eq!(result, Some(HandshakeOutcome::IoError(std::io::ErrorKind::Other))),
-            _ = listener.accept() => panic!("a failed handshake reached the destination"),
-        }
-        connection.close().await.unwrap();
+        reject_wrong_key(&request, &mut credentials, &listener, &mut auth).await;
         server.stop().await.unwrap();
         assert_no_pending_connection(listener);
     })
     .await
     .expect("authentication test exceeded its deadline");
+}
+
+async fn reject_wrong_key(
+    request: &Request,
+    credentials: &mut Credentials,
+    listener: &TcpListener,
+    auth: &mut mpsc::Receiver<HandshakeOutcome>,
+) {
+    let correct = std::mem::replace(&mut credentials.endpoints[0].key, key());
+    let mut connection = compile(request, credentials)
+        .unwrap()
+        .dial_tcp(listener.local_addr().unwrap(), LIMIT)
+        .await
+        .unwrap();
+    credentials.endpoints[0].key = correct;
+    connection.stream().write_all(b"reject this").await.unwrap();
+    // Sail drains a refused connection before it reports the outcome.
+    // On this version SS2022 reports a failed AEAD open as IoError(Other).
+    connection.stream().shutdown().await.unwrap();
+    tokio::select! {
+        result = auth.recv() => assert_eq!(result, Some(HandshakeOutcome::IoError(std::io::ErrorKind::Other))),
+        _ = listener.accept() => panic!("a failed handshake reached the destination"),
+    }
+    connection.close().await.unwrap();
 }
 
 // All potential diallers have stopped. The listener is nonblocking, so

@@ -12,9 +12,12 @@ WORKDIR /work
 COPY Cargo.toml ./
 COPY crates/policy/Cargo.toml crates/policy/
 COPY crates/policy/src/ crates/policy/src/
+COPY --chown=10001:10001 crates/migration/Cargo.toml crates/migration/
 WORKDIR /work/engines/sail
 COPY engines/sail/Cargo.toml engines/sail/Cargo.lock ./
-RUN mkdir -p src && touch src/lib.rs && cargo fetch --locked --target x86_64-unknown-linux-gnu
+RUN mkdir -p src ../../crates/migration/src \
+    && touch src/lib.rs ../../crates/migration/src/lib.rs \
+    && cargo fetch --locked --target x86_64-unknown-linux-gnu
 # Check resolved features, including any enabled through other dependencies.
 # The two server features belong only to the loopback fixtures.
 RUN --network=none <<'CHECK'
@@ -28,9 +31,12 @@ check_features() {
 check_features normal,build 'aead,base64,blake3,btls,hkdf,md-5,outbound-shadowsocks,percent-encoding,sha-1,tokio-util'
 check_features normal,build,dev 'aead,base64,blake3,btls,hkdf,inbound-shadowsocks,md-5,outbound-direct,outbound-shadowsocks,percent-encoding,sha-1,tokio-util'
 CHECK
+COPY engines/sail/src/lib.rs src/
+RUN --network=none cargo build --frozen --lib
+COPY crates/migration/README.md /work/crates/migration/
+COPY crates/migration/src/ /work/crates/migration/src/
 COPY engines/sail/src/ src/
 RUN --network=none cargo fmt --check \
-    && cargo build --frozen --lib \
     && cargo test --frozen \
     && cargo clippy --frozen --all-targets -- -D warnings
 

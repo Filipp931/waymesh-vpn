@@ -36,6 +36,16 @@ cargo tree --frozen -e features,no-dev -i sail
 
 The suite checks one-, two- and three-hop configurations, group and revision mismatches, blocked edges, forged bindings and invalid credentials. A 65,537-byte TCP echo passes through two local encrypted hops. The test verifies both inbound handshakes and the next destination seen at each hop. Separate failure cases cover a stopped entry, a stopped exit and an incorrect key. After each failure the destination listener must have no queued connection.
 
+### Replacing a server with open TCP connections
+
+The [handover tests](src/tests/handover.rs) use [waymesh-migration](../../crates/migration/README.md) as a development dependency. A test host supplies profile events in memory and maps two synthetic node identities to separate loopback ports and independent keys for one logical channel. Sail carries real application bytes in both directions.
+
+1. Keep a TCP connection through A open. Try B with a wrong key. Check that the existing stream and a fresh connection both work through A.
+2. Retry delivery and reject the late acknowledgement from the failed attempt. Verify B only after its own handshake observer reports success and the application echoes the probe. Open a new connection through B and exchange more bytes on the original connection through A.
+3. Check that graceful retirement is blocked until the last connection through A closes. In a separate run, force retirement and stop A with that connection open. Its client observes a broken stream and must reconnect. In both runs, the existing connection through B and a fresh one keep working after A stops.
+
+The host must authenticate node identities, deliver updates, track open connections and actually stop the retiring server. The tests exercise these decisions in one process. They do not demonstrate remote rollout, transparent TCP migration or automatic recovery in the console.
+
 ## Dependency and release review
 
 Sail declares Apache-2.0 in its [manifest](https://github.com/peakpassvpn/sail/blob/2aa6b8adc80b75f126764710d99eb61ae703a4e9/sail/Cargo.toml). Release review must cover provenance, transitive licenses, notices and native components including the patched BoringSSL bindings. Proprietary redistribution has not been cleared. VLESS and Sail defaults remain disabled.

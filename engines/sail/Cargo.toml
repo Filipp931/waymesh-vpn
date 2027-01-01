@@ -22,6 +22,7 @@ thiserror = "2"
 sail = { workspace = true, features = ["outbound-shadowsocks"] }
 
 [dev-dependencies]
+waymesh-migration = { path = "../../crates/migration" }
 getrandom = "0.4"
 sail = { workspace = true, features = ["inbound-shadowsocks", "outbound-direct"] }
 tokio = { version = "1", features = ["net", "rt", "io-util", "sync", "time", "macros"] }
