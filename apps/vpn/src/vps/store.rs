@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use waymesh_access::{Error, Result, Session};
-use waymesh_link::Endpoint;
+use waymesh_link::{Endpoint, Method};
 use zeroize::Zeroizing;
 
 type Key = Zeroizing<[u8; 32]>;
@@ -30,16 +30,46 @@ pub(super) struct Identity {
     pub port: u16,
     pub fingerprint: String,
     pub device: bool,
+    // The original AES-256 descriptors are also the exact AEAD associated
+    // data. Changing even their field order would lock existing owners out.
+    #[serde(default = "legacy_method", skip_serializing_if = "is_legacy")]
+    pub method: Method,
 }
 
-#[derive(Serialize)]
+fn legacy_method() -> Method {
+    Method::Aes256Gcm
+}
+
+fn is_legacy(method: &Method) -> bool {
+    *method == legacy_method()
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Measurement {
+    pub ms: u32,
+    pub at: i64,
+}
+
 pub(super) struct Record {
-    #[serde(flatten)]
     pub identity: Identity,
     pub status: String,
     pub error: Option<String>,
-    #[serde(skip)]
+    pub confirmed: bool,
+    pub probe_ms: Option<u32>,
+    pub probed_at: Option<i64>,
     sealed: Vec<u8>,
+}
+
+impl Record {
+    pub fn public(&self) -> serde_json::Value {
+        let mut data = serde_json::json!(&self.identity);
+        data["method"] = serde_json::json!(self.identity.method);
+        data["status"] = serde_json::json!(self.status);
+        data["error"] = serde_json::json!(self.error);
+        data["probe_ms"] = serde_json::json!(self.probe_ms);
+        data["probed_at"] = serde_json::json!(self.probed_at);
+        data
+    }
 }
 
 fn associated(identity: &Identity) -> Result<Vec<u8>> {
@@ -55,11 +85,25 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
     {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    let status: String = row.get(1)?;
+    let error: Option<String> = row.get(2)?;
+    let deployment_error: Option<String> = row.get(9)?;
+    let confirmed = status != "pending" && deployment_error.is_none();
+    let error = match (deployment_error, error) {
+        (Some(previous), Some(latest)) if previous != latest => {
+            Some(format!("{previous} Last attempt: {latest}"))
+        }
+        (Some(previous), _) => Some(previous),
+        (_, latest) => latest,
+    };
     Ok(Record {
         identity,
-        status: row.get(1)?,
-        error: row.get(2)?,
+        status,
+        error,
+        confirmed,
         sealed: row.get(3)?,
+        probe_ms: row.get(7)?,
+        probed_at: row.get(8)?,
     })
 }
 
@@ -75,17 +119,17 @@ fn write(
     Ok(())
 }
 
-pub(super) fn list(db: &Connection) -> Result<Vec<Record>> {
+pub(super) fn list(db: &Connection) -> Result<Vec<serde_json::Value>> {
     let mut statement =
-        db.prepare("SELECT descriptor,status,error,sealed,id,server,port FROM vps ORDER BY rowid")?;
+        db.prepare("SELECT descriptor,status,error,sealed,id,server,port,probe_ms,probed_at,deployment_error FROM vps ORDER BY rowid")?;
     Ok(statement
-        .query_map([], row)?
+        .query_map([], |r| Ok(row(r)?.public()))?
         .collect::<rusqlite::Result<_>>()?)
 }
 
 pub(super) fn get(db: &Connection, id: Uuid) -> Result<Record> {
     db.query_row(
-        "SELECT descriptor,status,error,sealed,id,server,port FROM vps WHERE id=?1",
+        "SELECT descriptor,status,error,sealed,id,server,port,probe_ms,probed_at,deployment_error FROM vps WHERE id=?1",
         [id.to_string()],
         row,
     )
@@ -93,12 +137,58 @@ pub(super) fn get(db: &Connection, id: Uuid) -> Result<Record> {
     .ok_or(Error::NotFound)
 }
 
-pub(super) fn finish(db: &mut Connection, id: Uuid, error: Option<String>) -> Result<()> {
+pub(super) fn finish(db: &mut Connection, id: Uuid, outcome: super::Deployment) -> Result<()> {
+    use super::DeploymentStatus::{Installed, Rollback};
+    if outcome.status != Installed && outcome.error.is_none() {
+        return Err(Error::Invalid);
+    }
+    let status = if outcome.error.is_none() {
+        "ready"
+    } else {
+        "failed"
+    };
+    // A new rollback replaces an earlier warning. Refused retries retain
+    // the last rollback result alongside the most recent attempt.
+    write(db, |tx| {
+        tx.execute(
+            "UPDATE vps SET status=?2,error=?3,probe_ms=?4,probed_at=?5,
+             deployment_error=CASE WHEN ?6 THEN NULL WHEN ?7 THEN ?3 ELSE coalesce(deployment_error,?3) END
+             WHERE id=?1 AND status='pending'",
+            params![
+                id.to_string(),
+                status,
+                outcome.error,
+                outcome.probe.map(|p| p.ms),
+                outcome.probe.map(|p| p.at),
+                outcome.status == Installed,
+                outcome.status == Rollback
+            ],
+        )
+    })
+}
+
+// A response proves possession of a relay key, not which service is running
+// or whether an interrupted SSH transaction ever completed.
+pub(super) fn record_probe(
+    db: &mut Connection,
+    id: Uuid,
+    error: Option<String>,
+    probe: Option<Measurement>,
+) -> Result<()> {
     let status = if error.is_none() { "ready" } else { "failed" };
     write(db, |tx| {
         tx.execute(
-            "UPDATE vps SET status=?2,error=?3 WHERE id=?1",
-            params![id.to_string(), status, error],
+            "UPDATE vps SET probe_ms=?4,probed_at=?5,
+             status=CASE WHEN status='pending' OR deployment_error IS NOT NULL THEN status ELSE ?2 END,
+             error=CASE WHEN status='pending' OR deployment_error IS NOT NULL THEN error ELSE ?3 END
+             WHERE id=?1",
+            params![
+                id.to_string(),
+                status,
+                error,
+                probe.map(|p| p.ms),
+                probe.map(|p| p.at)
+            ],
         )
     })
 }
@@ -111,14 +201,35 @@ pub(super) fn forget(db: &mut Connection, id: Uuid) -> Result<()> {
 
 impl Vault {
     pub fn open(db: &Connection) -> Result<Self> {
-        db.execute_batch(
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS vps(
             id TEXT PRIMARY KEY, server TEXT NOT NULL, port INTEGER NOT NULL,
             descriptor BLOB NOT NULL, sealed BLOB NOT NULL,
             status TEXT NOT NULL CHECK(status IN ('pending','ready','failed')),
-            error TEXT, UNIQUE(server,port)
+            error TEXT, probe_ms INTEGER, probed_at INTEGER, deployment_error TEXT, UNIQUE(server,port)
         ) STRICT;",
         )?;
+        for column in ["probe_ms", "probed_at"] {
+            if !tx.column_exists(None, "vps", column)? {
+                tx.execute_batch(&format!("ALTER TABLE vps ADD COLUMN {column} INTEGER"))?;
+            }
+        }
+        if !tx.column_exists(None, "vps", "deployment_error")? {
+            // Before this migration one field held both kinds of errors.
+            // Only known probe messages and explicitly retained installations
+            // can recover without a new SSH confirmation.
+            tx.execute_batch(
+                "ALTER TABLE vps ADD COLUMN deployment_error TEXT;
+                 UPDATE vps SET deployment_error=coalesce(error,'Installation unconfirmed.')
+                 WHERE status='failed' AND (error IS NULL OR (
+                   error NOT IN ('authenticated TCP probe failed','authenticated UDP probe failed',
+                     'relay probe timed out','invalid relay configuration','secure randomness unavailable')
+                   AND error NOT LIKE '%. Existing installation retained. Check inbound TCP and UDP.'
+                 ));",
+            )?;
+        }
+        tx.commit()?;
         Ok(Self {
             sessions: HashMap::new(),
         })
@@ -172,7 +283,33 @@ impl Vault {
             )
             .map_err(|_| Error::Crypto)?;
         let key = String::from_utf8(key).map_err(|_| Error::Crypto)?;
-        Endpoint::new(identity.server, identity.port, key.into()).map_err(|_| Error::Crypto)
+        Endpoint::with_method(identity.server, identity.port, key.into(), identity.method)
+            .map_err(|_| Error::Crypto)
+    }
+
+    // Check *all* requested destinations before any SSH or local mutations.
+    pub(super) fn existing(
+        &self,
+        db: &Connection,
+        token: &str,
+        identity: &mut Identity,
+    ) -> Result<Option<Endpoint>> {
+        let existing = db
+            .query_row(
+                "SELECT descriptor,status,error,sealed,id,server,port,probe_ms,probed_at,deployment_error FROM vps
+                 WHERE server=?1 AND port=?2",
+                params![identity.server.to_string(), identity.port],
+                row,
+            )
+            .optional()?;
+        if let Some(record) = existing {
+            identity.id = record.identity.id;
+            if *identity != record.identity {
+                return Err(Error::Conflict);
+            }
+            return self.endpoint(token, &record).map(Some);
+        }
+        Ok(None)
     }
 
     pub(super) fn prepare(
@@ -181,30 +318,18 @@ impl Vault {
         token: &str,
         mut identity: Identity,
     ) -> Result<(Uuid, Endpoint)> {
-        let existing = db
-            .query_row(
-                "SELECT descriptor,status,error,sealed,id,server,port FROM vps
-                 WHERE server=?1 AND port=?2",
-                params![identity.server.to_string(), identity.port],
-                row,
-            )
-            .optional()?;
-        if let Some(record) = existing {
-            identity.id = record.identity.id;
-            if identity != record.identity {
-                return Err(Error::Conflict);
-            }
-            let endpoint = self.endpoint(token, &record)?;
+        if let Some(endpoint) = self.existing(db, token, &mut identity)? {
             write(db, |tx| {
                 tx.execute(
-                    "UPDATE vps SET status='pending',error=NULL WHERE id=?1",
+                    "UPDATE vps SET status='pending',error=NULL,probe_ms=NULL,probed_at=NULL WHERE id=?1",
                     [identity.id.to_string()],
                 )
             })?;
             return Ok((identity.id, endpoint));
         }
         let endpoint =
-            Endpoint::generate(identity.server, identity.port).map_err(|_| Error::Crypto)?;
+            Endpoint::generate_with_method(identity.server, identity.port, identity.method)
+                .map_err(|_| Error::Crypto)?;
         let descriptor = associated(&identity)?;
         let mut nonce = [0u8; 24];
         OsRng

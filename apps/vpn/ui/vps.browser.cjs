@@ -203,3 +203,270 @@ test('no relay payload opens the route simulator and disables deployment',async 
  assert.equal(await find('[name=server]').count(),0);
  assert.deepEqual(calls,[]);
 });
+
+const methods=['2022-blake3-aes-256-gcm','2022-blake3-aes-128-gcm','2022-blake3-chacha20-poly1305'];
+const many=()=>Array.from({length:25},(_,i)=>({
+ ...saved,id:crypto.randomUUID(),port:saved.port+i,server:'198.51.100.'+(10+Math.floor(i/10)),
+ device:i===3,method:methods[i%3],probe_ms:85+i,probed_at:1798808400+i,
+ ...i%7===2?{status:'failed',error:'UDP timeout'}:{}
+}));
+
+test('large channel list, filtering, sequential checks across pages and chosen tunnel only',async t=>{
+ const state=vpn({installations:many()});
+ const target=state.installations.at(-1),probed=[];
+ const {p,find,click,until,fits,calls,errors}=await open(t,state,async(name,input)=>{
+  if(name==='probe'){
+   const channel=state.installations[probed.length];
+   assert.deepEqual(input,{id:channel.id});
+   probed.push(input.id);
+   return channel.error?{error:channel.error}:{ok:true};
+  }
+  assert.equal(name,'connect');
+  assert.deepEqual(input,{id:target.id});
+  Object.assign(state,{active_id:target.id,connection:'connected'});
+  return {ok:true};
+ });
+ await until('1–8 of 25');
+ await until('ChaCha20-Poly1305');
+ assert.equal(await find('[data-relay]').count(),8);
+ assert.equal(await find('[data-action=vpn-connect]').count(),6);
+ assert.match(await find('[data-relay]').first().textContent(),/85 ms/);
+ await click('theme');
+ await click('language');
+ await until('1–8 из 25');
+ await fits();
+ if(process.env.WAYMESH_CHANNELS_PREVIEW)
+  await p.screenshot({path:process.env.WAYMESH_CHANNELS_PREVIEW,fullPage:true});
+ await p.setViewportSize({width:360,height:800});
+ await fits();
+ await click('language');
+ await click('vpn-page','8');
+ await until('9–16 of 25');
+ await find('#vpn-filter').selectOption('failed');
+ await until('1–4 of 4');
+ assert.equal(await find('[data-action=vpn-connect]').count(),0);
+ await find('#vpn-search').fill('chacha20');
+ await until('1–2 of 2');
+ await find('#vpn-filter').selectOption('all');
+ await find('#vpn-search').fill(target.server+':'+target.port);
+ await until('1–1 of 1');
+ await click('vpn-all');
+ await until('Checked 25/25 · Failed 4');
+ assert.deepEqual(probed,state.installations.map(r=>r.id));
+ await click('vpn-connect',target.id);
+ await until('VPN connected');
+ assert.ok(await find('[data-action=vpn-all]').isDisabled());
+ assert.ok(await find('[data-action=vpn-another]').isDisabled());
+ assert.equal(calls.length,26);
+ await fits();
+ assert.deepEqual(errors,[]);
+});
+
+test('one SSH confirmation per batch, no automatic connection, no hidden duplicate ports',async t=>{
+ const state=vpn({installations:[saved]}),secret=crypto.randomUUID();
+ const {p,find,click,submit,until,fits,calls,errors}=await open(t,state,async(name,input)=>{
+  if(name==='discover'){
+   assert.deepEqual(input,{server,ssh_port:22});
+   return {fingerprint};
+  }
+  assert.equal(name,'batch');
+  assert.ok(input.private_key===secret&&!input.password&&!input.device);
+  assert.equal(input.fingerprint,fingerprint);
+  assert.deepEqual(input.channels,methods.map((method,i)=>({port:24466+i,method})));
+  const results=input.channels.map((c,i)=>({...c,id:crypto.randomUUID(),status:i?'ready':'failed',
+   probe_ms:i+30,probed_at:1798808400,error:i?null:'<em>timeout</em>'}));
+  state.installations.push(...results.map(r=>({...saved,...r})));
+  return {results};
+ });
+ await click('vpn-another',saved.id);
+ assert.equal(await find('[name=server]').inputValue(),server);
+ assert.equal(await find('[name=port]').inputValue(),'24466');
+ await click('vpn-preset','12');
+ for(let i=12;i<16;i++)await click('vpn-append');
+ assert.ok(await find('[data-action=vpn-append]').isDisabled());
+ assert.equal(await find('[data-plan]').count(),16);
+ await click('vpn-drop','15');
+ assert.equal(await find('[data-plan]').count(),15);
+ await click('vpn-preset','3');
+ if(process.env.WAYMESH_SETUP_PREVIEW){
+  await click('language');
+  await p.screenshot({path:process.env.WAYMESH_SETUP_PREVIEW,fullPage:true});
+  await click('language');
+ }
+ const ports=find('[data-plan] [name=port]');
+ await ports.nth(1).fill('24466');
+ await submit();
+ await until('Choose distinct, unused VPN ports different from SSH.');
+ await ports.nth(1).fill('24465');
+ await submit();
+ assert.deepEqual(calls,[]);
+ await ports.nth(1).fill('24467');
+ await p.setViewportSize({width:360,height:800});
+ await click('language');
+ await fits();
+ await click('language');
+ await submit();
+ await until(fingerprint);
+ await until('Services to install · 3');
+ assert.equal(await find('#vps-secret').count(),0);
+ await fits();
+ await submit();
+ await click('vpn-method','key');
+ assert.ok(!(await find('[name=connectFirst]').isChecked()));
+ await find('#vps-secret').fill(secret);
+ await submit();
+ await until('Verified 2 / 3');
+ await until('<em>timeout</em>');
+ assert.equal(await find('em').count(),0);
+ assert.equal(await find('.outcomes > div').count(),3);
+ assert.equal(await find('[data-relay]').count(),4);
+ assert.deepEqual(calls,['discover','batch']);
+ assert.ok(!(await p.content()).includes(secret));
+ assert.ok(await p.evaluate(()=>!localStorage.length&&!sessionStorage.length));
+ await fits();
+ assert.deepEqual(errors,[]);
+});
+
+test('explicit batch connection skips failed channels and honors edited method',async t=>{
+ const state=vpn();
+ const {find,click,submit,until,calls,errors}=await open(t,state,async(name,input)=>{
+  if(name==='discover')return {fingerprint};
+  if(name==='batch'){
+   assert.deepEqual(input.channels,[{port:24465,method:methods[2]},{port:31000,method:methods[1]}]);
+   const results=input.channels.map((c,i)=>({...c,id:crypto.randomUUID(),status:i?'ready':'failed'}));
+   state.installations=results.map(r=>({...saved,...r}));
+   return {results};
+  }
+  assert.equal(name,'connect');
+  assert.deepEqual(input,{id:state.installations[1].id});
+  Object.assign(state,{active_id:input.id,connection:'connected'});
+  return {ok:true};
+ });
+ await find('[name=server]').fill(server);
+ await click('vpn-mode','advanced');
+ await find('[name=cipher]').selectOption(methods[2]);
+ await click('vpn-append');
+ await find('[name=port]').nth(1).fill('31000');
+ await submit();
+ await until(fingerprint);
+ await submit();
+ await find('[name=connectFirst]').check();
+ await find('#vps-secret').fill(crypto.randomUUID());
+ await submit();
+ await until('VPN connected');
+ assert.deepEqual(calls,['discover','batch','connect']);
+ assert.deepEqual(errors,[]);
+});
+
+test('stopping a multi-channel check waits for the current response and skips the rest',async t=>{
+ const state=vpn({installations:many()});
+ const release=Promise.withResolvers();
+ const {find,click,until,calls,errors}=await open(t,state,async name=>{
+  assert.equal(name,'probe');
+  await release.promise;
+  return {ok:true};
+ });
+ try{
+  await click('vpn-all');
+  await until('Stop after this check');
+  await click('vpn-stop');
+  assert.ok(await find('[data-action=vpn-all]').isDisabled());
+ }finally{release.resolve()}
+ await find('[data-action=vpn-all]:enabled').waitFor();
+ assert.deepEqual(calls,['probe']);
+ assert.deepEqual(errors,[]);
+});
+
+test('advanced device setup uses one v2 profile, rejects mismatched methods and key lengths',async t=>{
+ const state=vpn({installations:[saved]});
+ const device={...saved,id:crypto.randomUUID(),port:24466,method:methods[1],device:true};
+ const profile={format:'waymesh-client/v2',server,port:device.port,method:methods[1],key:Buffer.alloc(16,7).toString('base64')};
+ let payload={...profile,method:methods[2]};
+ const {p,find,click,submit,until,calls,errors}=await open(t,state,async(name,input)=>{
+  if(name==='discover')return {fingerprint};
+  if(name==='install'){
+   assert.ok(input.device&&input.port===device.port&&input.method===methods[1]&&!input.channels);
+   state.installations.push(device);
+   return {id:device.id};
+  }
+  assert.equal(name,'export');
+  assert.deepEqual(input,{id:device.id});
+  return payload;
+ });
+ await click('vpn-add');
+ await click('vpn-mode','advanced');
+ assert.equal(await find('[data-action=vpn-preset]').count(),0);
+ const selector=find('[name=deviceCipher]');
+ assert.equal(await selector.inputValue(),methods[0]);
+ await selector.selectOption(methods[1]);
+ await submit();
+ await until(fingerprint);
+ await submit();
+ await find('#vps-secret').fill(crypto.randomUUID());
+ await submit();
+ await until('Get profile');
+ const downloads=[];
+ p.on('download',download=>downloads.push(download));
+ const invalid=[{method:methods[2]},{key:Buffer.alloc(32,7).toString('base64')},
+  {key:Buffer.alloc(16).toString('base64')},{extra:'unknown'}];
+ for(const bad of invalid){
+  payload={...profile,...bad};
+  await click('vpn-profile');
+  await click('vpn-download');
+  await until('Cannot prepare this private profile.');
+ }
+ assert.equal(downloads.length,0);
+ payload=profile;
+ const next=p.waitForEvent('download');
+ await click('vpn-profile');
+ await click('vpn-download');
+ const data=await readFile(await (await next).path(),'utf8');
+ assert.ok(data===JSON.stringify(profile));
+ assert.ok(!(await p.content()).includes(profile.key));
+ assert.deepEqual(calls,['discover','install',...invalid.map(()=>'export'),'export']);
+ assert.deepEqual(errors,[]);
+});
+
+test('ChaCha20 device profile requires the same v2 method and 32 key bytes',async t=>{
+ const device={...saved,device:true,method:methods[2]};
+ const payload={format:'waymesh-client/v2',server,port:device.port,method:device.method,key:Buffer.alloc(32,3).toString('base64')};
+ const {p,click,until,calls,errors}=await open(t,vpn({installations:[device]}),async name=>{
+  assert.equal(name,'export');
+  return payload;
+ });
+ await until('ChaCha20-Poly1305');
+ await click('vpn-profile');
+ const next=p.waitForEvent('download');
+ await click('vpn-download');
+ assert.ok(await readFile(await (await next).path(),'utf8')===JSON.stringify(payload));
+ assert.ok(!(await p.content()).includes(payload.key));
+ assert.deepEqual(calls,['export']);
+ assert.deepEqual(errors,[]);
+});
+
+test('a skipped batch result has no installed channel and cannot trigger auto-connect',async t=>{
+ const state=vpn();
+ const {find,click,submit,until,calls,errors}=await open(t,state,async(name,input)=>{
+  if(name==='discover')return {fingerprint};
+  assert.equal(name,'batch');
+  assert.equal(input.channels.length,3);
+  const results=input.channels.map((c,i)=>({...c,id:i?null:saved.id,status:'failed',error:i?'Skipped':'Host key changed'}));
+  state.installations=[{...saved,...results[0]}];
+  return {results};
+ });
+ await find('[name=server]').fill(server);
+ await click('vpn-mode','advanced');
+ await click('vpn-preset','3');
+ await submit();
+ await until(fingerprint);
+ await submit();
+ await find('[name=connectFirst]').check();
+ await find('#vps-secret').fill(crypto.randomUUID());
+ await submit();
+ await until('Verified 0 / 3');
+ await until('Skipped');
+ assert.equal(await find('[data-relay]').count(),1);
+ assert.equal(await find('[data-action=vpn-connect]').count(),0);
+ assert.deepEqual(calls,['discover','batch']);
+ assert.deepEqual(errors,[]);
+});

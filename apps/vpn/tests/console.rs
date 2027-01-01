@@ -242,6 +242,7 @@ fn rejects_weak_setup_and_untrusted_origins() {
     );
     local.call("/api/backup", Some(json!({})), 401);
     local.call("/api/vps", None, 401);
+    local.call("/api/vps/batch", Some(json!({})), 401);
     local.call("/api/vps/export", Some(json!({"id":Uuid::new_v4()})), 401);
     local.call(
         "/api/vps/discover",
@@ -280,6 +281,7 @@ fn enrollment_is_group_scoped_and_proofs_are_one_use() {
     for action in [
         "discover",
         "install",
+        "batch",
         "connect",
         "disconnect",
         "probe",
@@ -292,6 +294,16 @@ fn enrollment_is_group_scoped_and_proofs_are_one_use() {
     let malformed = local.send(
         "/api/vps/discover",
         Some(&json!({"server":"192.0.2.1","ssh_port":22,"password":password})),
+        "",
+    );
+    assert_eq!(malformed.status, 422);
+    assert!(!malformed.body.contains(&password));
+    let malformed = local.send(
+        "/api/vps/batch",
+        Some(&json!({
+            "server":"192.0.2.17","ssh_port":22,"device":false,"fingerprint":"invalid",
+            "password":password,"channels":[{"port":18000,"method":password}]
+        })),
         "",
     );
     assert_eq!(malformed.status, 422);

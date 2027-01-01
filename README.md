@@ -35,6 +35,15 @@ use Linux amd64 loopback, temporary keys and local servers.
    changing installations or closing the console. Disconnect leaves the VPS
    running. **Remove** requires fresh SSH credentials.
 
+For [multiple channels](apps/vpn/README.md#multiple-channels), open **Advanced
+settings** under **This PC**. Choose a preset of 1, 3, 6 or 12 channels or
+customize a batch of up to 16 on one VPS. Each needs its own TCP and UDP port
+and uses one Shadowsocks 2022 cipher (AES-256-GCM, AES-128-GCM or
+ChaCha20-Poly1305). You can keep many channels installed and connect one
+Windows tunnel at a time. For **Phone or Mac**, AES-256-GCM keeps the v1
+profile. The other ciphers require a native app that supports
+[v2 profiles](mobile/core/README.md#device-profiles).
+
 The [Windows tunnel](crates/tunnel/README.md) requires Windows 10 version
 2004 or later and one physical Wi-Fi or Ethernet IPv4 default route.
 It carries IPv4 TCP and UDP, preserves local routes and blocks external IPv6

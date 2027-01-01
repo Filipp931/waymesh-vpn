@@ -7,7 +7,7 @@ mod worker;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -29,7 +29,7 @@ use tokio::{
 };
 use uuid::Uuid;
 use waymesh_access::Error;
-use waymesh_link::Endpoint;
+use waymesh_link::{Endpoint, Method};
 use waymesh_provision::{Credential, InstallStatus, Target};
 
 use crate::{
@@ -37,8 +37,8 @@ use crate::{
     control::Control,
     http::App,
 };
-use store::Identity;
 pub use store::Vault;
+use store::{Identity, Measurement};
 
 const RELAY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/relay.bin"));
 type Reply = Result<Json<Value>, Failure>;
@@ -54,6 +54,7 @@ pub fn router() -> Router<App> {
         .route("/vps", get(state))
         .route("/vps/discover", post(discover))
         .route("/vps/install", post(install))
+        .route("/vps/batch", post(batch))
         .route("/vps/remove", post(remove))
         .route("/vps/probe", post(probe))
         .route("/vps/connect", post(connect))
@@ -75,8 +76,15 @@ async fn limit(request: Request, next: Next) -> Result<Response, Failure> {
                 "Invalid or oversized request.",
             )
         })?;
+    // Five minutes to begin the last channel, plus that channel's own
+    // bounded install, probe and rollback. Never interrupt cleanup.
+    let seconds = if parts.uri.path().ends_with("/vps/batch") {
+        670
+    } else {
+        390
+    };
     timeout(
-        Duration::from_secs(390),
+        Duration::from_secs(seconds),
         next.run(Request::from_parts(parts, Body::from(bytes))),
     )
     .await
@@ -134,7 +142,7 @@ async fn state(State(app): State<App>, owner: Bearer) -> Reply {
     let worker = app.vps.worker.0.lock().await;
     let mut snapshot = json!(&*worker);
     snapshot["busy"] = json!(app.vps.operation.try_lock().is_err());
-    snapshot["installations"] = json!(installations);
+    snapshot["installations"] = Value::Array(installations);
     snapshot["relay_available"] = json!(!RELAY.is_empty());
     snapshot["worker_available"] = json!(waymesh_worker::available());
     Ok(Json(snapshot))
@@ -174,16 +182,85 @@ async fn discover(State(app): State<App>, owner: Bearer, Json(input): Json<Addre
     Ok(Json(json!({"fingerprint":fingerprint})))
 }
 
+// Serde's default struct visitor also accepts positional arrays. Give the
+// derived decoder only map input, retaining duplicate and unknown key checks.
+macro_rules! object_only {
+    ($input:ty) => {
+        impl<'de> Deserialize<'de> for $input {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct Object;
+                impl<'de> serde::de::Visitor<'de> for Object {
+                    type Value = $input;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a JSON object")
+                    }
+
+                    fn visit_map<M: serde::de::MapAccess<'de>>(
+                        self,
+                        map: M,
+                    ) -> Result<$input, M::Error> {
+                        <$input>::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    }
+                }
+                d.deserialize_map(Object)
+            }
+        }
+    };
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 struct Install {
     server: Ipv4Addr,
     ssh_port: u16,
     port: u16,
+    #[serde(default)]
+    method: Method,
     fingerprint: String,
     device: bool,
     password: Option<String>,
     private_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct Channel {
+    port: u16,
+    method: Method,
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct Batch {
+    server: Ipv4Addr,
+    ssh_port: u16,
+    fingerprint: String,
+    device: bool,
+    password: Option<String>,
+    private_key: Option<String>,
+    channels: Vec<Channel>,
+}
+
+object_only!(Install);
+object_only!(Batch);
+object_only!(Channel);
+
+impl From<Install> for Batch {
+    fn from(input: Install) -> Self {
+        Self {
+            server: input.server,
+            ssh_port: input.ssh_port,
+            fingerprint: input.fingerprint,
+            device: input.device,
+            password: input.password,
+            private_key: input.private_key,
+            channels: vec![Channel {
+                port: input.port,
+                method: input.method,
+            }],
+        }
+    }
 }
 
 fn credential(password: Option<String>, key: Option<String>) -> Result<Credential, Failure> {
@@ -204,13 +281,18 @@ fn credential(password: Option<String>, key: Option<String>) -> Result<Credentia
     }
 }
 
-impl Install {
-    fn split(self) -> Result<(Identity, Target), Failure> {
-        check_server(self.server)?;
+impl Batch {
+    fn split(self, batch: bool) -> Result<(Vec<Identity>, Target), Failure> {
         let credential = credential(self.password, self.private_key)?;
-        if self.port < 1024
-            || self.ssh_port == 0
-            || self.port == self.ssh_port
+        check_server(self.server)?;
+        let mut ports = std::collections::HashSet::new();
+        if self.ssh_port == 0
+            || (batch && self.device)
+            || !(1..=16).contains(&self.channels.len())
+            || self
+                .channels
+                .iter()
+                .any(|c| c.port < 1024 || c.port == self.ssh_port || !ports.insert(c.port))
             || self.fingerprint.len() != 50
             || !self
                 .fingerprint
@@ -225,14 +307,18 @@ impl Install {
             credential,
         };
         Ok((
-            Identity {
-                id: Uuid::new_v4(),
-                server: self.server,
-                ssh_port: self.ssh_port,
-                port: self.port,
-                fingerprint: self.fingerprint,
-                device: self.device,
-            },
+            self.channels
+                .into_iter()
+                .map(|channel| Identity {
+                    id: Uuid::new_v4(),
+                    server: self.server,
+                    ssh_port: self.ssh_port,
+                    port: channel.port,
+                    method: channel.method,
+                    fingerprint: self.fingerprint.clone(),
+                    device: self.device,
+                })
+                .collect(),
             target,
         ))
     }
@@ -245,22 +331,32 @@ async fn detached(operation: impl Future<Output = Reply> + Send + 'static) -> Re
 }
 
 async fn install(State(app): State<App>, owner: Bearer, Json(input): Json<Install>) -> Reply {
-    let owner = app
-        .run(move |ctl, now| {
-            ctl.access.list_groups(owner.token(), now)?;
-            Ok(owner)
-        })
-        .await?
-        .0;
+    setup(app, owner, input.into(), false).await
+}
+
+async fn batch(State(app): State<App>, owner: Bearer, Json(input): Json<Batch>) -> Reply {
+    setup(app, owner, input, true).await
+}
+
+async fn setup(app: App, owner: Bearer, input: Batch, batch: bool) -> Reply {
+    let deadline = batch.then(|| Instant::now() + Duration::from_secs(300));
+    let (guard, token) = app
+        .exclusive(owner, |_, token| Ok(SecretString::from(token.to_owned())))
+        .await?;
+    app.vps.worker.idle().await?;
     if RELAY.is_empty() {
         return Err(Failure::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "This build has no Linux relay payload.",
         ));
     }
-    let (identity, target) = input.split()?;
-    let guard = app.reserve()?;
-    app.vps.worker.idle().await?;
+    let (mut identities, target) = input.split(batch)?;
+    let (identities, token) = app
+        .complete(move |ctl| {
+            preflight(ctl, token.expose_secret(), &mut identities)?;
+            Ok((identities, token))
+        })
+        .await?;
     // Check an input typo before reserving this address. The authenticated
     // SSH connection independently pins this exact fingerprint again.
     if waymesh_provision::discover(target.address)
@@ -272,50 +368,177 @@ async fn install(State(app): State<App>, owner: Bearer, Json(input): Json<Instal
     }
     detached(async move {
         let _guard = guard;
-        let (id, endpoint) = app
-            .owner(owner, move |ctl, token| {
-                Ok(ctl.vault.prepare(&mut ctl.db, token, identity)?)
-            })
-            .await?;
-        let result = deploy(&target, id, &endpoint).await;
-        let error = result.as_ref().err().cloned();
-        app.complete(move |ctl| store::finish(&mut ctl.db, id, error))
-            .await?;
-        result.map_err(remote)?;
-        Ok(Json(json!({"id":id})))
+        run_channels(&app, token, identities, target, deadline, deploy).await
     })
     .await
 }
 
-async fn deploy(target: &Target, id: Uuid, endpoint: &Endpoint) -> Result<(), String> {
-    let config = endpoint.config_json().map_err(|e| e.to_string())?;
-    let installation = waymesh_provision::install(target, id, endpoint.port, &config, RELAY)
-        .await
-        .map_err(|e| e.to_string())?;
-    verify(installation, endpoint.probe().await, || {
+fn preflight(
+    ctl: &Control,
+    token: &str,
+    identities: &mut [Identity],
+) -> waymesh_access::Result<()> {
+    for identity in identities {
+        ctl.vault.existing(&ctl.db, token, identity)?;
+    }
+    Ok(())
+}
+
+// Keep each completed result durable even if a later deployment fails. Never
+// reserve a fresh port or change a saved status for a skipped channel.
+async fn run_channels(
+    app: &App,
+    token: SecretString,
+    identities: Vec<Identity>,
+    target: Target,
+    deadline: Option<Instant>,
+    mut deploy: impl AsyncFnMut(&Target, Uuid, &Endpoint) -> Deployment,
+) -> Reply {
+    let mut results = Vec::new();
+    let mut stop = None;
+    for identity in identities {
+        let (port, method) = (identity.port, identity.method);
+        let prepared = if stop.is_some() {
+            None
+        } else {
+            let session = token.clone();
+            app.complete(move |ctl| {
+                // Include any time spent waiting for the database in the
+                // budget. Reserve only a channel we are about to attempt.
+                let token = session.expose_secret();
+                ctl.access.list_groups(token, crate::control::now()?)?;
+                if deadline.is_some_and(|until| Instant::now() >= until) {
+                    return Ok(None);
+                }
+                ctl.vault.prepare(&mut ctl.db, token, identity).map(Some)
+            })
+            .await?
+        };
+        let Some((id, endpoint)) = prepared else {
+            let message = *stop.get_or_insert("Skipped after the five-minute setup window.");
+            results.push(json!({"id":null,"port":port,"method":method,
+                "status":"failed","error":message,
+                "probe_ms":null,"probed_at":null}));
+            continue;
+        };
+        let outcome = deploy(&target, id, &endpoint).await;
+        if outcome.halt {
+            stop = Some("Skipped after a host or cleanup failure.");
+        }
+        let record = app
+            .complete(move |ctl| {
+                store::finish(&mut ctl.db, id, outcome)?;
+                store::get(&ctl.db, id)
+            })
+            .await?;
+        if deadline.is_none() {
+            if let Some(message) = record.error {
+                return Err(remote(message));
+            }
+            return Ok(Json(json!({"id":id})));
+        }
+        results.push(record.public());
+    }
+    Ok(Json(json!({"results":results})))
+}
+
+#[derive(PartialEq)]
+enum DeploymentStatus {
+    Installed,
+    Rollback,
+    Refused,
+}
+
+struct Deployment {
+    error: Option<String>,
+    probe: Option<Measurement>,
+    halt: bool,
+    status: DeploymentStatus,
+}
+
+impl Deployment {
+    fn installed() -> Self {
+        Self {
+            error: None,
+            probe: None,
+            halt: false,
+            status: DeploymentStatus::Installed,
+        }
+    }
+
+    fn refused(error: waymesh_provision::Error) -> Self {
+        use waymesh_provision::Error::{Cleanup, Port, Service};
+        // Never repeat rejected credentials or continue across a possible
+        // host change, ambiguous remote state or incomplete cleanup.
+        Self {
+            error: Some(error.to_string()),
+            probe: None,
+            halt: !matches!(error, Port | Service),
+            status: if error == Cleanup {
+                DeploymentStatus::Rollback
+            } else {
+                DeploymentStatus::Refused
+            },
+        }
+    }
+}
+
+async fn measure(endpoint: &Endpoint) -> (Result<(), waymesh_link::Error>, Option<Measurement>) {
+    let start = Instant::now();
+    let result = endpoint.probe().await;
+    let ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+    (
+        result,
+        crate::control::now().ok().map(|at| Measurement { ms, at }),
+    )
+}
+
+async fn deploy(target: &Target, id: Uuid, endpoint: &Endpoint) -> Deployment {
+    let Ok(config) = endpoint.config_json() else {
+        return Deployment::refused(waymesh_provision::Error::Input);
+    };
+    let installation =
+        match waymesh_provision::install(target, id, endpoint.port, &config, RELAY).await {
+            Ok(status) => status,
+            Err(error) => return Deployment::refused(error),
+        };
+    let (result, probe) = measure(endpoint).await;
+    let mut outcome = verify(installation, result, || {
         waymesh_provision::uninstall(target, id)
     })
-    .await
+    .await;
+    outcome.probe = probe;
+    outcome
 }
 
 async fn verify<F: Future<Output = Result<(), waymesh_provision::Error>>>(
     installation: InstallStatus,
     probe: Result<(), waymesh_link::Error>,
     rollback: impl FnOnce() -> F,
-) -> Result<(), String> {
+) -> Deployment {
+    let mut outcome = Deployment::installed();
     let Err(error) = probe else {
-        return Ok(());
+        return outcome;
     };
     let action = match installation {
         InstallStatus::Unchanged => {
             "Existing installation retained. Check inbound TCP and UDP.".into()
         }
-        InstallStatus::Created => match rollback().await {
-            Ok(()) => "New installation removed. Check inbound TCP and UDP before retrying.".into(),
-            Err(reason) => format!("Removal unconfirmed. {reason}"),
-        },
+        InstallStatus::Created => {
+            outcome.status = DeploymentStatus::Rollback;
+            match rollback().await {
+                Ok(()) => {
+                    "New installation removed. Check inbound TCP and UDP before retrying.".into()
+                }
+                Err(reason) => {
+                    outcome.halt = true;
+                    format!("Removal unconfirmed. {reason}")
+                }
+            }
+        }
     };
-    Err(format!("{error}. {action}"))
+    outcome.error = Some(format!("{error}. {action}"));
+    outcome
 }
 
 #[derive(Deserialize)]
@@ -374,12 +597,16 @@ async fn probe(State(app): State<App>, owner: Bearer, Json(Id { id }): Json<Id>)
     // A tunnel changes the path to every relay and can block other ports
     // on its own VPS. Never persist such a check as direct reachability.
     app.vps.worker.idle().await?;
-    let result = endpoint.probe().await;
-    let error = result.as_ref().err().map(ToString::to_string);
-    app.complete(move |ctl| store::finish(&mut ctl.db, id, error))
-        .await?;
-    result.map_err(remote)?;
+    check_relay(&app, id, &endpoint).await?;
     ok()
+}
+
+async fn check_relay(app: &App, id: Uuid, endpoint: &Endpoint) -> Result<(), Failure> {
+    let (result, probe) = measure(endpoint).await;
+    let error = result.as_ref().err().map(ToString::to_string);
+    app.complete(move |ctl| store::record_probe(&mut ctl.db, id, error, probe))
+        .await?;
+    result.map_err(remote)
 }
 
 fn ready(ctl: &Control, token: &str, id: Uuid, device: bool) -> Result<Endpoint, Failure> {
@@ -387,7 +614,7 @@ fn ready(ctl: &Control, token: &str, id: Uuid, device: bool) -> Result<Endpoint,
     if record.identity.device != device {
         return Err(Error::Denied.into());
     }
-    if record.status != "ready" {
+    if record.status != "ready" || !record.confirmed {
         return Err(Failure::new(
             StatusCode::CONFLICT,
             "Verify the relay before using it.",
@@ -407,12 +634,7 @@ async fn connect(State(app): State<App>, owner: Bearer, Json(Id { id }): Json<Id
         ));
     }
     app.vps.worker.idle().await?;
-    if let Err(reason) = endpoint.probe().await {
-        let error = reason.to_string();
-        app.complete(move |ctl| store::finish(&mut ctl.db, id, Some(error)))
-            .await?;
-        return Err(remote(reason));
-    }
+    check_relay(&app, id, &endpoint).await?;
     app.vps
         .worker
         .start(id, move |shutdown, ready| {
@@ -432,7 +654,10 @@ async fn export(State(app): State<App>, owner: Bearer, Json(Id { id }): Json<Id>
     let (_guard, endpoint) = app
         .exclusive(owner, move |ctl, token| ready(ctl, token, id, true))
         .await?;
-    Ok(Json(
-        json!({"format":"waymesh-client/v1","server":endpoint.server,"port":endpoint.port,"key":endpoint.key.expose_secret()}),
-    ))
+    let mut profile = json!({"format":"waymesh-client/v1","server":endpoint.server,"port":endpoint.port,"key":endpoint.key.expose_secret()});
+    if endpoint.method != Method::Aes256Gcm {
+        profile["format"] = json!("waymesh-client/v2");
+        profile["method"] = json!(endpoint.method);
+    }
+    Ok(Json(profile))
 }

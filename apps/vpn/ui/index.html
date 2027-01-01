@@ -145,9 +145,38 @@ body:has(dialog[open]){overflow:hidden}
 .vpn .pin{display:block;background:var(--panel);user-select:all;word-break:break-all}
 .vpn .work{padding:12px 16px;border-radius:12px;background:var(--tint);color:var(--accent)}
 .vpn .work svg{animation:vpn-turn 1.6s linear infinite}
+.vpn:has(.relays){width:min(100%,1170px)}
+.vpn .relays{font-variant-numeric:tabular-nums}
+.vpn .toolbar{display:grid;grid-template-columns:1fr minmax(155px,22%);gap:10px}
+.vpn .relay{display:grid;grid-template-columns:1.05fr 1fr 1.4fr 380px;gap:14px;align-items:center;padding:17px 20px}
+.vpn .relay+.relay,.vpn .pager,.vpn .relay:first-child{border-top:1px solid var(--border)}
+.vpn .relay.current{background:var(--tint)}
+.vpn .relay .badge{justify-self:start}
+.vpn .relay .error{font-size:13px}
+.vpn .relay .row{gap:5px}
+.vpn .relay .actions{justify-content:end}
+.vpn .relay button{font-size:13px;padding:8px}
+.vpn .relay .more{padding:0;border:0;color:var(--accent);font-size:12px;justify-self:start;background:none;text-align:left}
+.vpn .pager{padding:10px 20px}
+.vpn .plan{background:var(--panel);gap:10px}
+.vpn .plan-line{display:grid;gap:8px;grid-template-columns:minmax(85px,1fr) minmax(130px,1.9fr) auto;align-items:end}
+.vpn .plan-line :is(input,select){padding-inline:7px}
+.vpn .plan-line button{margin-bottom:3px}
+.vpn .plan label{font-size:13px}
+.vpn .plan .switch button{padding-inline:4px}
+.vpn .outcomes{max-height:230px;overflow:auto}
+@media(max-width:1110px){
+ .vpn .relay{grid-template-columns:1fr 1fr 1.3fr}
+ .vpn .relay .actions{grid-column:1/-1;justify-content:start}
+}
 @keyframes vpn-turn{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){.vpn .work svg{animation:none}}
 @media(max-width:720px){
+ .vpn .relay,.vpn .toolbar{grid-template-columns:minmax(0,1fr)}
+ .vpn .relay{padding:15px;gap:10px}
+ .vpn .plan{padding:10px}
+ .vpn .plan-line{gap:5px;grid-template-columns:75px minmax(0,1fr) 32px}
+ .vpn .plan-line :is(input,select){font-size:12px;padding-inline:3px}
  .vpn .setup{grid-template-columns:minmax(0,1fr)}
  .vpn .steps{display:flex;flex-wrap:wrap;font-size:12px;gap:9px;margin:0}
  .vpn .steps li{gap:4px}
@@ -271,7 +300,7 @@ async function api(path,body,token=session){
  const epoch=ownerEpoch;
  const headers={'Content-Type':'application/json'};
  if(token&&!['claim','preview','profile','login'].includes(path))headers.Authorization='Bearer '+token;
- const deadline=path.startsWith('vps/')?400000:path==='vps'?8000:30000;
+ const deadline=path==='vps/batch'?700000:path.startsWith('vps/')?400000:path==='vps'?8000:30000;
  const res=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers,body:JSON.stringify(body),cache:'no-store',redirect:'error',credentials:'omit',signal:AbortSignal.timeout(deadline)});
  const data=await res.json().catch(()=>({}));
  if(epoch!==ownerEpoch||token!==session){

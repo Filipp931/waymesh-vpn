@@ -37,7 +37,19 @@ The local owner API reports available features in `GET /api/vps`. For deployment
 4. Choose **Install & connect** for a new desktop or **Connect** for a verified one. Confirm the Windows elevation prompt. The connection is reported as active only after the worker signals readiness. Keep the console running. Closing the browser tab or signing out leaves the tunnel running. Disconnect and wait for confirmation before exiting the console, checking any relay or changing installations. While a worker is active, discovery and direct probes return HTTP 409 and leave saved results intact. Starting the console never automatically activates the worker.
 5. To add a mobile device, install another relay on its own port with `device` set to true. Export that profile and transfer it privately to the intended client. The exported JSON contains a bearer secret. Keep it out of shared folders, backups without encryption, messages and URLs. Remove temporary copies after import. A copied key grants the same access until the corresponding service is removed.
 
-**Recovery and removal.** If the browser loses contact, sign back in and inspect status before retrying. An interrupted operation can leave a pending record. Probe it, or retry with the same address, ports, verified fingerprint and device choice to reuse the existing UUID and key. Changes to a pinned identity require separate review. Disconnect leaves the VPS intact. Remove requires a fresh SSH login and the original fingerprint. It targets the selected installation UUID and forgets the local key after confirmed removal. If cleanup is unconfirmed, check the [scoped service and files](../../crates/provision/README.md#ownership-and-recovery) before retrying.
+### Multiple channels
+
+Open **Advanced setup** to select up to 16 desktop channels per operation on one VPS. Choose a separate free TCP and UDP port for each. Repeat setup for more ports or another host. Each channel has an independent service, UUID, key and check result. The three options are Shadowsocks 2022 cipher choices. Channels on one host share its network and availability. Only one desktop tunnel can be active.
+
+The default method is `2022-blake3-aes-256-gcm`. The other methods are `2022-blake3-aes-128-gcm` and `2022-blake3-chacha20-poly1305`. For a separate device, use a single installation and select a method supported by that client. Older clients that accept only v1 profiles require the default method.
+
+Verify the fingerprint once and supply the SSH credential once. The console checks all requested ports and saved identities before deployment. Each installation uses its own pinned SSH connection. A failed relay check triggers cleanup of that newly created service only. Other successful channels remain available. A rejected SSH login, changed host key or uncertain cleanup stops further attempts. After five minutes no new channel starts. An active installation can still finish verification and cleanup. Signing out blocks subsequent starts. Closing the tab alone leaves an accepted operation running.
+
+Use **Check all** to check saved channels one at a time after disconnecting. The duration measures one combined authenticated TCP and UDP check from this computer, including setup time. A failed check can end early. These values do not measure throughput or predict application latency.
+
+**Recovery and removal.** If the browser loses contact, sign back in and inspect status before retrying. A new check can recover a verified installation after a network failure. For a pending or unconfirmed installation, checks update timing only. They cannot clear a deployment warning or enable connection or profile export. If cleanup is unconfirmed, inspect the [scoped service and files](../../crates/provision/README.md#ownership-and-recovery) before retrying. Retry installation with the same address, ports, method, verified fingerprint and device choice to reuse the existing UUID and key. Changes to a pinned identity require separate review.
+
+Disconnect leaves the VPS intact. Remove requires a fresh SSH login and the original fingerprint. It targets the selected installation UUID and forgets the local key after confirmed removal.
 
 ## Try the policy and access flow
 
@@ -60,17 +72,18 @@ The additional listener permits the UI and only three JSON POST endpoints. Both 
 
 ## HTTP contract
 
-Use JSON POST bodies except for `GET /api/state` and `GET /api/vps`. The console rejects query strings, unexpected Host or Origin headers, cross-site API requests and malformed bodies. Sign in with `POST /api/login` and `{"password":"…"}`. Keep the returned token in memory and send `Authorization: Bearer <token>` for owner requests. Sessions last up to 12 hours. One password check runs at a time and five failed attempts trigger the access store cooldown. Login and guest requests are capped at 8 KiB. VPS requests accept up to 80 KiB within 10 seconds, with a separate 390-second response deadline. Other requests are capped at 256 KiB. API errors contain an `error` string.
+Use JSON POST bodies except for `GET /api/state` and `GET /api/vps`. The console rejects query strings, unexpected Host or Origin headers, cross-site API requests and malformed bodies. Sign in with `POST /api/login` and `{"password":"…"}`. Keep the returned token in memory and send `Authorization: Bearer <token>` for owner requests. Sessions last up to 12 hours. One password check runs at a time and five failed attempts trigger the access store cooldown. Login and guest requests are capped at 8 KiB. VPS requests accept up to 80 KiB within 10 seconds. Response deadlines are 670 seconds for a batch and 390 seconds for other VPS requests. Other requests are capped at 256 KiB. API errors contain an `error` string.
 
 | Owner path under `/api` | Input or result |
 | --- | --- |
 | `GET /state` | Groups, people, devices, saved policy and health, network ID, control revision and optional public origin |
-| `GET /vps` | `relay_available`, `worker_available`, `busy`, `active_id`, `connection`, `error`, and `installations` with public fields, last status and error |
+| `GET /vps` | `relay_available`, `worker_available`, `busy`, `active_id`, `connection`, `error`, and `installations` with public fields including `method`, `status`, `error`, nullable `probe_ms` and `probed_at` (Unix seconds) |
 | `/vps/discover` | `server`, `ssh_port`. Returns the unverified SSH `fingerprint` without attempting login |
-| `/vps/install` | `server`, `ssh_port`, `port`, `fingerprint`, `device` (boolean), and exactly one of `password` or `private_key`. Returns `id` after verification |
-| `/vps/probe` | `id`. Authenticates TCP and UDP and updates saved status |
+| `/vps/install` | `server`, `ssh_port`, `port`, optional `method`, `fingerprint`, `device` (boolean), and exactly one of `password` or `private_key`. Returns `id` after verification |
+| `/vps/batch` | Same host, fingerprint and login fields. Set `device` to false and supply `channels` with 1–16 objects containing `port` and `method`. HTTP 200 returns ordered `results`. Inspect each `status` for `ready` or `failed`. Skipped entries have a null `id` and leave saved state unchanged |
+| `/vps/probe` | `id`. Authenticates TCP and UDP. Only confirmed installations can change status through a probe |
 | `/vps/connect`, `/vps/disconnect` | `id` of the desktop installation. One active worker per console |
-| `/vps/export` | `id` of a ready device installation. Returns `format` equal to `waymesh-client/v1`, `server`, `port`, and a standard Base64 `key` for Shadowsocks 2022 BLAKE3 AES-256-GCM |
+| `/vps/export` | `id` of a ready device installation. Returns `format`, `server`, `port`, and a standard Base64 `key`. AES-256-GCM keeps `waymesh-client/v1`. Other methods use `waymesh-client/v2` and include `method` |
 | `/vps/remove` | `id`, `fingerprint` and either `password` or `private_key` |
 | `/groups` | `name`, `policy_group` |
 | `/groups/update` | `group_id`, `expected_version`, `policy_group` |
