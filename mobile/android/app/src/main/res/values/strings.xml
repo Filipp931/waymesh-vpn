@@ -1,0 +1,31 @@
+<resources>
+    <string name="app_name" translatable="false">Waymesh</string>
+    <string name="channel">VPN connection</string>
+    <string name="off">Disconnected</string>
+    <string name="starting">Checking relay…</string>
+    <string name="online">Connected</string>
+    <string name="stopping">Disconnecting…</string>
+    <string name="connect">Connect</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="empty">Choose a .waymesh file to begin</string>
+    <string name="reading">Reading profile…</string>
+    <string name="import_file">Import profile</string>
+    <string name="replace">Replace profile</string>
+    <string name="remove">Remove</string>
+    <string name="remove_question">Remove this profile from Waymesh?</string>
+    <string name="profile">Profile</string>
+    <string name="storage">Android Keystore protects the imported copy. Keep the original file private.</string>
+    <string name="language">Language</string>
+    <string name="appearance">Appearance</string>
+    <string name="automatic">System</string>
+    <string name="light">Light</string>
+    <string name="dark">Dark</string>
+    <string name="allow">Connect to this relay?</string>
+    <string name="route_info">Apps will use your relay for IPv4 TCP, UDP and DNS. Waymesh itself connects directly. Captured IPv6 is dropped. Local devices may become unreachable. When the VPN closes, normal routing resumes.</string>
+    <string name="import_error">Cannot import this file. Select a valid local .waymesh profile.</string>
+    <string name="storage_error">Cannot read the saved profile. Unlock your device or remove and reimport the profile.</string>
+    <string name="permission_error">VPN access denied or revoked. Check Android VPN settings.</string>
+    <string name="start_error">Could not start the VPN. Check the profile and VPN permissions.</string>
+    <string name="unreachable">Relay verification failed. Check the network and profile.</string>
+    <string name="failed">The tunnel closed unexpectedly. Check your connection.</string>
+</resources>

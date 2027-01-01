@@ -1,0 +1,10 @@
+.gradle/
+.kotlin/
+local.properties
+*.keystore
+*.waymesh
+*.aab
+*.apks
+*.iml
+.externalNativeBuild/
+.cxx/

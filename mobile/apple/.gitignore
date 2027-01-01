@@ -1,0 +1,8 @@
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+*.waymesh
+*.mobileprovision
+*.provisionprofile
+*.xcconfig
+Config/*-Info.plist

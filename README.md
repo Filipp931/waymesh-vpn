@@ -1,6 +1,7 @@
 # Waymesh VPN
 
-Waymesh connects a Windows x64 PC to a relay on your own Linux VPS.
+Waymesh connects Windows x64, [Android, iPhone and Mac](#android-iphone-and-mac)
+to a relay on your own Linux VPS.
 The [Windows package](docs/packaging.md) includes the browser console,
 Linux relay and Wintun DLL in one executable. **VPN** can install and remove
 the relay over SSH. Connecting creates a temporary Windows adapter and
@@ -41,6 +42,25 @@ while connected. There is no persistent kill switch. CI does not exercise a
 live VPS, Windows elevation, the driver or host networking. Read the
 [setup and recovery instructions](apps/vpn/README.md#set-up-a-live-relay)
 before using it.
+
+## Android, iPhone and Mac
+
+In the Windows console, choose **VPN → Phone or Mac**. Use a separate port
+and key for each device. After **Install & verify**, choose **Get profile**
+and transfer the private `.waymesh` file to that device. In Waymesh, choose
+**Import profile**, check the relay address and select **Connect**. No external
+VPN client is required.
+
+- [Android 13+](mobile/android/README.md) has an ARM64 test APK in successful
+  main builds of the [Android workflow](.github/workflows/android.yml). Each
+  build uses a temporary debug signing key. Keep your profile safe because
+  switching builds may require uninstalling the previous app.
+- [iPhone and Mac](mobile/apple/README.md) target iOS 17+ and macOS 14+ on
+  Apple silicon. CI builds unsigned apps. To run one on a device, sign both
+  the app and its packet tunnel extension in Xcode with your Apple Developer team.
+
+The [shared core](mobile/core/README.md) forwards IPv4 TCP and UDP and drops
+captured IPv6. There is no kill switch. CI does not verify live device routing.
 
 ## Run the development console
 

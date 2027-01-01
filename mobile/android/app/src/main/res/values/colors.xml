@@ -1,0 +1,14 @@
+<resources>
+    <color name="background">#F1F6F5</color>
+    <color name="card">#FFFFFF</color>
+    <color name="primary">#006456</color>
+    <color name="ink">#132928</color>
+    <color name="muted">#49635F</color>
+    <color name="error">#AB322E</color>
+    <style name="Waymesh" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/background</item>
+        <item name="android:colorAccent">@color/primary</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

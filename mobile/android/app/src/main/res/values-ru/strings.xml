@@ -1,0 +1,30 @@
+<resources>
+    <string name="channel">VPN-подключение</string>
+    <string name="off">Отключено</string>
+    <string name="starting">Проверка сервера…</string>
+    <string name="online">Подключено</string>
+    <string name="stopping">Отключение…</string>
+    <string name="connect">Подключить</string>
+    <string name="disconnect">Отключить</string>
+    <string name="empty">Выберите файл .waymesh</string>
+    <string name="reading">Чтение профиля…</string>
+    <string name="import_file">Импорт профиля</string>
+    <string name="replace">Заменить профиль</string>
+    <string name="remove">Удалить</string>
+    <string name="remove_question">Удалить профиль из Waymesh?</string>
+    <string name="profile">Профиль</string>
+    <string name="storage">Копию профиля защищает Android Keystore. Храните исходный файл в секрете.</string>
+    <string name="language">Язык</string>
+    <string name="appearance">Тема</string>
+    <string name="automatic">Авто</string>
+    <string name="light">Светлая</string>
+    <string name="dark">Тёмная</string>
+    <string name="allow">Подключиться к серверу?</string>
+    <string name="route_info">Трафик приложений по IPv4 (TCP, UDP и DNS) пойдёт через сервер. Сам Waymesh подключается напрямую. Пакеты IPv6 в туннеле отбрасываются. Локальная сеть может стать недоступна. При закрытии VPN вернутся обычные маршруты.</string>
+    <string name="import_error">Не удалось импортировать файл. Выберите корректный локальный профиль .waymesh.</string>
+    <string name="storage_error">Профиль недоступен. Разблокируйте устройство или удалите профиль и импортируйте его заново.</string>
+    <string name="permission_error">Нет разрешения на VPN. Проверьте настройки VPN в Android.</string>
+    <string name="start_error">Не удалось запустить VPN. Проверьте профиль и разрешения.</string>
+    <string name="unreachable">Сервер не прошёл проверку. Проверьте сеть и профиль.</string>
+    <string name="failed">Туннель неожиданно закрылся. Проверьте подключение.</string>
+</resources>

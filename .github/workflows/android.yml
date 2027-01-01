@@ -1,0 +1,109 @@
+name: Android client
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - mobile/android/**
+      - mobile/core/**
+      - crates/link/**
+      - Cargo.toml
+      - .github/notices.py
+      - .github/workflows/android.yml
+  pull_request:
+    paths:
+      - mobile/android/**
+      - mobile/core/**
+      - crates/link/**
+      - Cargo.toml
+      - .github/notices.py
+      - .github/workflows/android.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: mobile/android
+    env:
+      RUSTUP_TOOLCHAIN: "1.96.0"
+      NDK: "28.2.13676358"
+      IMAGE: "system-images;android-35;default;x86_64"
+      GRADLE_SHA256: f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Android and Gradle tools
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK" >> "$GITHUB_ENV"
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;$NDK" emulator platform-tools "$IMAGE"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://downloads.gradle.org/distributions/gradle-8.11.1-bin.zip -o gradle.zip
+          echo "$GRADLE_SHA256  gradle.zip" | sha256sum --check
+          unzip -q gradle.zip
+          echo "$RUNNER_TEMP/gradle-8.11.1/bin" >> "$GITHUB_PATH"
+
+      - name: Compile the locked Rust core and check all three JNI exports
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update \
+            --target aarch64-linux-android,x86_64-linux-android
+          cargo fetch --locked --manifest-path ../core/Cargo.toml
+          bash build-native.sh
+
+      - name: Test profiles and assemble the ARM64 debug APK
+        run: |
+          gradle --no-daemon -Pabi=arm64-v8a app:lintDebug app:testDebugUnitTest app:assembleDebug app:runtimeNotices
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          mkdir -p dist
+          apk=dist/waymesh-arm64-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk "$apk"
+          "$tools/apksigner" verify "$apk"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          test "$(unzip -Z1 "$apk" 'lib/*/*.so')" = 'lib/arm64-v8a/libwaymesh_mobile.so'
+          cp build/android-licenses.txt dist/
+          (cd ../core && python3 ../../.github/notices.py waymesh-mobile aarch64-linux-android ../android/dist)
+          (cd dist && sha256sum ./*.apk ./*.txt ./*.html > SHA256SUMS)
+
+      - name: Exercise JNI and Android Keystore on a clean emulator without VPN consent
+        run: |
+          if [[ ! -w /dev/kvm ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
+          echo no | avdmanager create avd --name smoke --package "$IMAGE"
+          "$ANDROID_HOME/emulator/emulator" -avd smoke -no-window -no-audio -no-snapshot \
+            -no-boot-anim -gpu software -no-metrics > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          trap 'adb emu kill || true' EXIT
+          timeout 180 adb wait-for-device
+          deadline=$((SECONDS + 180))
+          until [[ $(adb shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; do
+            if (( SECONDS >= deadline )); then
+              tail -30 "$RUNNER_TEMP/emulator.log"
+              exit 1
+            fi
+            sleep 2
+          done
+          adb shell input keyevent 82
+          gradle --no-daemon -Pabi=x86_64 app:connectedDebugAndroidTest
+
+      - name: Upload the sideloadable ARM64 APK with notices
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: waymesh-android-arm64-debug
+          path: mobile/android/dist/
+          if-no-files-found: error
+          retention-days: 7

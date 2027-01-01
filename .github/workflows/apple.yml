@@ -1,0 +1,111 @@
+name: Apple clients
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - mobile/apple/**
+      - mobile/core/**
+      - crates/link/**
+      - Cargo.toml
+      - .github/workflows/apple.yml
+  pull_request:
+    paths:
+      - mobile/apple/**
+      - mobile/core/**
+      - crates/link/**
+      - Cargo.toml
+      - .github/workflows/apple.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apple-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Mobile core on Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Format, lint and test offline in Docker
+        run: docker build --platform linux/amd64 --progress plain --output type=cacheonly -f mobile/core/check.Dockerfile .
+
+  native:
+    name: ${{ matrix.scheme }} and packet tunnel
+    runs-on: macos-15
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scheme: WaymeshMac
+            target: aarch64-apple-darwin
+            destination: platform=macOS,arch=arm64
+            tests: platform=macOS,arch=arm64
+          - scheme: WaymeshIOS
+            target: aarch64-apple-ios
+            destination: generic/platform=iOS
+            tests: platform=iOS Simulator,name=iPhone 16
+    defaults:
+      run:
+        working-directory: mobile/apple
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: "1.96.0"
+      SCHEME: ${{ matrix.scheme }}
+      RUST_TARGET: ${{ matrix.target }}
+      DESTINATION: ${{ matrix.destination }}
+      TEST_DESTINATION: ${{ matrix.tests }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Generate the Xcode project
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+          xcodegen generate
+          plutil -lint Config/*.entitlements Config/*-Info.plist
+      - name: Run hostless Swift tests
+        run: |
+          xcodebuild test -project Waymesh.xcodeproj -scheme "${SCHEME}Tests" \
+            -destination "$TEST_DESTINATION" -parallel-testing-enabled NO \
+            -derivedDataPath "$RUNNER_TEMP/Tests"
+      - name: Build the locked Rust static library
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --target "$RUST_TARGET" --profile minimal --no-self-update
+          cargo build --manifest-path ../core/Cargo.toml --release --locked --target "$RUST_TARGET"
+          test -s "../core/target/$RUST_TARGET/release/libwaymesh_mobile.a"
+      - name: Build the unsigned app and verify its embedded extension
+        run: |
+          xcodebuild build -project Waymesh.xcodeproj -scheme "$SCHEME" \
+            -configuration Release -destination "$DESTINATION" \
+            -derivedDataPath "$RUNNER_TEMP/App" CODE_SIGNING_ALLOWED=NO
+          products="$RUNNER_TEMP/App/Build/Products"
+          if [[ "$SCHEME" == WaymeshMac ]]; then
+            extension="$products/Release/WaymeshMac.app/Contents/PlugIns/WaymeshMacTunnel.appex/Contents"
+            binary="$extension/MacOS/WaymeshMacTunnel"
+          else
+            extension="$products/Release-iphoneos/WaymeshIOS.app/PlugIns/WaymeshIOSTunnel.appex"
+            binary="$extension/WaymeshIOSTunnel"
+          fi
+          test -s "$binary"
+          xcrun lipo "$binary" -verify_arch arm64
+          libraries=$(xcrun otool -L "$binary")
+          if [[ "$libraries" == *libwaymesh_mobile*.dylib* ]]; then
+            echo "Packet tunnel must link the Rust core statically" >&2
+            exit 1
+          fi
+          point=$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$extension/Info.plist")
+          test "$point" = "com.apple.networkextension.packet-tunnel"

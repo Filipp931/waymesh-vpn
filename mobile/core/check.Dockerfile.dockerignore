@@ -1,0 +1,13 @@
+**
+!Cargo.toml
+!crates/link/Cargo.toml
+!crates/link/src/lib.rs
+!mobile/core/Cargo.toml
+!mobile/core/Cargo.lock
+!mobile/core/src/dns.rs
+!mobile/core/src/ffi.rs
+!mobile/core/src/lib.rs
+!mobile/core/src/packet.rs
+!mobile/core/src/tcp.rs
+!mobile/core/src/tests.rs
+!mobile/core/src/udp.rs
