@@ -455,6 +455,55 @@ fn durable_open_is_exclusive_and_never_bootstraps_or_relabels_a_member() {
     assert!(!path.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn durable_create_rejects_directory_syntax_without_creating_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["voter/", "voter/."] {
+        assert!(matches!(
+            Replica::create(dir.path().join(name), NETWORK, 1, VOTERS),
+            Err(Error::Store)
+        ));
+        assert!(!dir.path().join("voter").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn durable_members_allow_a_directory_alias_but_refuse_a_symlink_to_the_database() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path().join("storage");
+    let alias = dir.path().join("alias");
+    std::fs::create_dir(&storage).unwrap();
+    symlink(&storage, &alias).unwrap();
+
+    let path = alias.join("voter");
+    let member = Replica::create(&path, NETWORK, 1, VOTERS).unwrap();
+    let trusted = member.checkpoint().unwrap();
+    let real_path = storage.join("voter");
+    assert!(matches!(
+        Replica::reopen(&real_path, NETWORK, 1, VOTERS, trusted),
+        Err(Error::Store)
+    ));
+    drop(member);
+    let reopened = Replica::reopen(&path, NETWORK, 1, VOTERS, trusted).unwrap();
+    assert_eq!(reopened.checkpoint(), Some(trusted));
+    drop(reopened);
+
+    let link = alias.join("link");
+    symlink(&real_path, &link).unwrap();
+    assert!(matches!(
+        Replica::reopen(&link, NETWORK, 1, VOTERS, trusted),
+        Err(Error::Store)
+    ));
+    assert!(matches!(
+        Replica::create(&link, NETWORK, 1, VOTERS),
+        Err(Error::Store)
+    ));
+}
+
 #[test]
 fn failed_storage_suppresses_events_and_stops_the_member() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,6 +1,11 @@
 //! Each SQLite row is one atomic Raft write. Keeping past batches also lets
 //! us check a trusted prefix after a crash between local and external writes.
-use std::{collections::BTreeSet, fs::OpenOptions, path::Path, time::Duration};
+use std::{
+    collections::BTreeSet,
+    fs::OpenOptions,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use protobuf::{CodedInputStream, Message as _};
 use raft::{
@@ -46,6 +51,31 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
+fn journal_path(path: &Path) -> Result<PathBuf, Error> {
+    if path == Path::new(":memory:") {
+        return Err(Error::Store);
+    }
+    // SQLite's Unix NOFOLLOW checks every component, including aliases like
+    // /var on macOS. Resolve the trusted directory once, never the file.
+    #[cfg(unix)]
+    {
+        // file_name() would silently strip a trailing directory marker.
+        let raw = path.as_os_str().as_encoded_bytes();
+        if raw.ends_with(b"/") || raw.ends_with(b"/.") {
+            return Err(Error::Store);
+        }
+        let name = path.file_name().ok_or(Error::Store)?;
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let dir = parent.canonicalize().map_err(|_| Error::Store)?;
+        Ok(dir.join(name))
+    }
+    #[cfg(not(unix))]
+    Ok(path.to_owned())
+}
+
 fn lock(path: &Path) -> Result<Connection, Error> {
     let conn = Connection::open_with_flags(
         path,
@@ -79,9 +109,7 @@ impl Journal {
         local: u64,
         voters: &BTreeSet<u64>,
     ) -> Result<Self, Error> {
-        if path == Path::new(":memory:") {
-            return Err(Error::Store);
-        }
+        let path = journal_path(path)?;
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -89,8 +117,8 @@ impl Journal {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        options.open(path).map_err(|_| Error::Store)?;
-        let mut db = lock(path)?;
+        options.open(&path).map_err(|_| Error::Store)?;
+        let mut db = lock(&path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Exclusive)?;
         tx.execute_batch(
             "CREATE TABLE batches(
@@ -112,7 +140,8 @@ impl Journal {
         voters: &BTreeSet<u64>,
         trusted: MemberCheckpoint,
     ) -> Result<(Self, MemStorage), Error> {
-        let mut db = lock(path)?;
+        let path = journal_path(path)?;
+        let mut db = lock(&path)?;
         // Exclusive locking mode retains this lock across commits until close.
         let tx = db.transaction_with_behavior(TransactionBehavior::Exclusive)?;
         let mut replay = Replay::default();
