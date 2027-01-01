@@ -5,16 +5,74 @@ use tokio::net::{TcpListener, UdpSocket};
 use waymesh_link::{Endpoint, Method};
 
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
+const MAX_PORT_ATTEMPTS: usize = 128;
+
+// TCP port zero can select a port reserved for UDP on Windows. Hold each
+// rejected TCP listener until the next pair is bound so it cannot recur.
+async fn bind_pair<T, U, F>(mut bind: impl FnMut() -> F) -> io::Result<(T, U)>
+where
+    F: Future<Output = (T, io::Result<U>)>,
+{
+    let mut rejected = Vec::new();
+    loop {
+        let (tcp, udp) = bind().await;
+        match udp {
+            Err(err)
+                if rejected.len() + 1 < MAX_PORT_ATTEMPTS
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                    ) =>
+            {
+                rejected.push(tcp);
+            }
+            result => return result.map(|udp| (tcp, udp)),
+        }
+    }
+}
+
+#[tokio::test]
+async fn paired_bind_retries_only_port_conflicts_and_stops() {
+    use io::ErrorKind::{AddrInUse, InvalidInput, PermissionDenied};
+
+    let mut errors = [PermissionDenied, AddrInUse].into_iter();
+    let mut attempts = 0;
+    let (tcp, udp) = bind_pair(|| {
+        attempts += 1;
+        let udp = errors.next().map_or(Ok(attempts), |e| Err(e.into()));
+        std::future::ready((attempts, udp))
+    })
+    .await
+    .unwrap();
+    assert_eq!((tcp, udp), (3, 3));
+
+    for (kind, expected) in [(PermissionDenied, MAX_PORT_ATTEMPTS), (InvalidInput, 1)] {
+        let mut attempts = 0;
+        let err = bind_pair(|| {
+            attempts += 1;
+            std::future::ready(((), Err::<(), _>(kind.into())))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), kind);
+        assert_eq!(attempts, expected);
+    }
+}
 
 async fn fixture(method: Method) -> (Endpoint, Relay) {
     let mut endpoint = Endpoint::generate_with_method(LOCAL, 1024, method).unwrap();
-    let mut config = endpoint.server_config().unwrap();
-    config.set_addr(SocketAddr::from((LOCAL, 0)));
-    let context = Context::new_shared(ServerType::Server);
-    let tcp = ProxyListener::bind(context.clone(), &config).await.unwrap();
+    let (tcp, udp) = bind_pair(|| async {
+        let mut config = endpoint.server_config().unwrap();
+        let context = Context::new_shared(ServerType::Server);
+        config.set_addr(SocketAddr::from((LOCAL, 0)));
+        let tcp = ProxyListener::bind(context.clone(), &config).await.unwrap();
+        config.set_addr(tcp.local_addr().unwrap());
+        let udp = ProxySocket::bind(context, &config).await;
+        (tcp, udp.map_err(io::Error::from))
+    })
+    .await
+    .unwrap();
     endpoint.port = tcp.local_addr().unwrap().port();
-    config.set_addr(SocketAddr::from((LOCAL, endpoint.port)));
-    let udp = ProxySocket::bind(context, &config).await.unwrap();
     (endpoint, Relay { tcp, udp })
 }
 
@@ -54,9 +112,14 @@ async fn egress_only_to_exact_fixture() {
 
 async fn egress_method(method: Method) {
     timeout(Duration::from_secs(5), async {
-        let tcp = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let (tcp, udp) = bind_pair(|| async {
+            let tcp = TcpListener::bind((LOCAL, 0)).await.unwrap();
+            let udp = UdpSocket::bind(tcp.local_addr().unwrap()).await;
+            (tcp, udp)
+        })
+        .await
+        .unwrap();
         let target = tcp.local_addr().unwrap();
-        let udp = UdpSocket::bind(target).await.unwrap();
         let (endpoint, relay) = fixture(method).await;
         let task = tokio::spawn(relay.serve(Egress {
             fixture: Some(target),
