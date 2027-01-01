@@ -33,6 +33,18 @@ pub(super) struct Draft {
 }
 
 impl Draft {
+    pub(super) fn claims(&self, server: Ipv4Addr, port: u16) -> bool {
+        self.server == server && self.channels.iter().any(|c| c.port == port)
+    }
+
+    pub(super) fn uses_ssh(&self, server: Ipv4Addr, port: u16) -> bool {
+        self.server == server && self.ssh_port == port
+    }
+
+    pub(super) fn claims_exit(&self, exit: Uuid) -> bool {
+        self.setup.and_then(|s| s.exit_id) == Some(exit)
+    }
+
     fn new(identities: &[Identity], setup: Option<Settings>) -> Result<Self> {
         let first = identities.first().ok_or(Error::Invalid)?;
         Ok(Self {
@@ -54,8 +66,8 @@ impl Draft {
 
     fn overlaps(&self, identities: &[Identity]) -> bool {
         identities.iter().any(|id| {
-            (self.server == id.server && self.channels.iter().any(|c| c.port == id.port))
-                || matches!(id.role, Role::Entry {exit_id} if self.setup.and_then(|s| s.exit_id) == Some(exit_id))
+            self.claims(id.server, id.port)
+                || matches!(id.role, Role::Entry {exit_id} if self.claims_exit(exit_id))
         })
     }
 

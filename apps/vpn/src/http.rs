@@ -140,6 +140,8 @@ async fn index() -> Response {
         .replace("/* Outage simulation */", include_str!("../ui/outage.js"))
         .replace("/* GeoRU preview */", include_str!("../ui/geo.js"))
         .replace("/* VPS flow */", include_str!("../ui/vps.js"))
+        .replace("/* Pro board */", include_str!("../ui/pro.js"))
+        .replace("/* Pro actions */", include_str!("../ui/pro-deploy.js"))
         .replace("<script>", &format!("<script nonce=\"{nonce}\">"));
     let csp = format!(
         "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; \

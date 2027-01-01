@@ -19,9 +19,15 @@
 !apps/vpn/src/geo/tests.rs
 !apps/vpn/src/http.rs
 !apps/vpn/src/main.rs
+!apps/vpn/src/pro.rs
+!apps/vpn/src/pro/check.rs
+!apps/vpn/src/pro/guard.rs
+!apps/vpn/src/pro/review.rs
+!apps/vpn/src/pro/tests.rs
 !apps/vpn/src/routes.rs
 !apps/vpn/src/vps.rs
 !apps/vpn/src/vps/inspect.rs
+!apps/vpn/src/vps/inventory.rs
 !apps/vpn/src/vps/plans.rs
 !apps/vpn/src/vps/store.rs
 !apps/vpn/src/vps/tests.rs
@@ -34,6 +40,8 @@
 !apps/vpn/ui/index.html
 !apps/vpn/ui/invite.js
 !apps/vpn/ui/outage.js
+!apps/vpn/ui/pro.js
+!apps/vpn/ui/pro-deploy.js
 !apps/vpn/ui/vps.js
 !crates/access/Cargo.toml
 !crates/access/README.md

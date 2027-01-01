@@ -318,13 +318,13 @@ async fn separate_exit_and_mobile_entry_never_expose_the_upstream() {
         probe(
             State(app.clone()),
             bearer(&secret).await,
-            Json(Id { id: b }),
+            Json(Probe { id: b, pro: None }),
         )
         .await,
         connect(
             State(app.clone()),
             bearer(&secret).await,
-            Json(Id { id: b }),
+            Json(Connect { id: b, pro: None }),
         )
         .await,
     ] {
@@ -663,7 +663,7 @@ async fn emergency_exit_removal_blocks_entry_before_ssh_command_and_preserves_it
         probe(
             State(app.clone()),
             bearer(&secret).await,
-            Json(Id { id: a })
+            Json(Probe { id: a, pro: None })
         )
         .await
         .is_err()

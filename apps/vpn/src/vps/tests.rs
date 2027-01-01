@@ -28,6 +28,7 @@ impl Install {
 
 fn request() -> Install {
     Install {
+        pro: None,
         server: Ipv4Addr::new(192, 0, 2, 17),
         ssh_port: 22,
         port: 18000,
@@ -475,9 +476,13 @@ async fn removal_survives_lost_replies_and_interruption_without_authorizing_expo
     assert_eq!(failed.status, "failed");
     assert_eq!(failed.public()["removal_pending"], true);
     assert!(
-        probe(State(app.clone()), bearer(&secret).await, Json(Id { id }))
-            .await
-            .is_err()
+        probe(
+            State(app.clone()),
+            bearer(&secret).await,
+            Json(Probe { id, pro: None })
+        )
+        .await
+        .is_err()
     );
     let token = secret.clone();
     let mut retry = failed.identity.clone();
@@ -1078,6 +1083,7 @@ async fn pool_resolves_only_ready_confirmed_desktop_installations_in_request_ord
         State(app.clone()),
         bearer(&secret).await,
         Json(Pool {
+            pro: None,
             ids: valid.clone(),
             mode: worker::Mode::Priority,
         }),
@@ -1136,6 +1142,7 @@ async fn pool_resolves_only_ready_confirmed_desktop_installations_in_request_ord
         State(app.clone()),
         bearer(&secret).await,
         Json(Pool {
+            pro: None,
             ids: valid,
             mode: worker::Mode::Quality,
         }),
@@ -1214,7 +1221,12 @@ async fn active_tunnel_blocks_discovery_and_preserves_every_saved_probe_result()
             .is_ok()
     );
     for id in ids {
-        let reply = probe(State(app.clone()), owner().await, Json(Id { id })).await;
+        let reply = probe(
+            State(app.clone()),
+            owner().await,
+            Json(Probe { id, pro: None }),
+        )
+        .await;
         assert_eq!(reply.into_response().status(), StatusCode::CONFLICT);
     }
     let address = Address {

@@ -1,6 +1,7 @@
 # Embedded console
 
-- Keep runtime assets local. The server embeds index.html with invite.js, outage.js, geo.js and vps.js at their flow markers before adding a CSP nonce.
+- Keep runtime assets local. The server embeds index.html with invite.js, outage.js, geo.js, vps.js, pro.js and pro-deploy.js at their flow markers before adding a CSP nonce.
+- Pro requires the same owner login as VPN. Save only public draft fields with the version read from the owner API. Never silently replace edits from another tab. A saved board or a local review does not prove access or start a deployment. Require a fresh valid review for the saved version, separate explicit Connect, and clear credentials when leaving the dialog. Domain previews and extra services never trigger actions.
 - Keep GeoRU previews separate from the live tunnel. Only the owner loopback API receives numeric IPs in POST bodies. Mock registry updates and automatic mode changes in browser tests.
 - The outage demo uses its own synthetic policy. Model receipt, activation and eligibility separately. Never send demo actions to Access, policy storage, VPS or worker APIs.
 - Escape untrusted labels. Keep owner tokens in memory and device private keys nonextractable. Send invitations only to the same origin.

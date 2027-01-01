@@ -13,7 +13,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify};
-use waymesh_geo::{Error, GeoRu, GeoStore};
+use waymesh_geo::{Error, GeoRu, GeoStore, Registrations};
 use waymesh_tunnel::split::{Preview, Transport};
 
 use crate::{
@@ -37,6 +37,7 @@ fn clock() -> u64 {
 #[derive(Default)]
 struct Model {
     cache: Option<GeoRu>,
+    registrations: Option<Registrations>,
     automatic: bool,
     updating: bool,
     error: Option<Error>,
@@ -137,7 +138,32 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    pub(crate) async fn country(&self, ip: std::net::Ipv4Addr) -> Option<String> {
+        let model = self.model.lock().await;
+        let cache = model.cache.as_ref()?;
+        let now = clock();
+        if cache.is_fresh(now) && cache.contains(ip) {
+            return Some("RU".to_owned());
+        }
+        model
+            .registrations
+            .as_ref()?
+            .country(cache, ip, now)
+            .map(str::to_owned)
+    }
+
+    async fn load_registrations(&self, store: &GeoStore) {
+        let store = store.clone();
+        let hints = tokio::task::spawn_blocking(move || store.registrations())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+        self.model.lock().await.registrations = hints;
+    }
+
     pub async fn initialize(&self, store: &GeoStore, automatic: bool) {
+        self.load_registrations(store).await;
         let store = store.clone();
         let cached = tokio::task::spawn_blocking(move || store.load())
             .await
@@ -153,7 +179,9 @@ impl Runtime {
     pub async fn maintain(&self, store: &GeoStore) -> ! {
         self.run(clock, async || {
             let previous = self.model.lock().await.cache.clone();
-            store.refresh_after(previous).await
+            let data = store.refresh_after(previous).await?;
+            self.load_registrations(store).await;
+            Ok(data)
         })
         .await
     }

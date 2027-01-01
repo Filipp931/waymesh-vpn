@@ -189,6 +189,197 @@ fn proof(device: &Value, key: &SigningKey) -> Value {
 }
 
 #[test]
+fn owner_pro_board_is_private_and_versioned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("control");
+    let password = Uuid::new_v4().to_string();
+    assert!(init(&dir, &password));
+    let Console {
+        mut local,
+        guest,
+        _process,
+    } = Console::start(&dir);
+    guest.call("/api/pro", None, 404);
+    guest.call("/api/pro/review", Some(json!({"version":0})), 404);
+    local.call("/api/pro", None, 401);
+    local.call("/api/pro/review", Some(json!({"version":0})), 401);
+    local.login(&password);
+    let initial = local.call("/api/pro", None, 200);
+    assert_eq!(initial["version"], 0);
+    let mut draft = initial.clone();
+    draft["plan"]["hosts"] =
+        json!([{"id":"host", "name":"New server", "server":"", "ssh_port":22, "fingerprint":""}]);
+    let preview = local.post("/api/pro/review", draft.clone());
+    assert_eq!(preview["saved"], false);
+    assert_eq!(preview["valid"], false);
+    assert_eq!(local.call("/api/pro", None, 200), initial);
+    let first = local.post("/api/pro", draft.clone());
+    assert_eq!(first["version"], 1);
+    local.call("/api/pro", Some(initial), 409);
+    local.call("/api/pro/review", Some(draft.clone()), 409);
+    let report = local.post("/api/pro/review", json!({"version":1}));
+    assert_eq!(report["saved"], true);
+    assert_eq!(report["valid"], false);
+    assert_eq!(report["issues"][0]["path"], "hosts[0].server");
+    let mut malformed = first.clone();
+    malformed["plan"]["hosts"][0]["password"] = json!("sensitive-test-value");
+    let invalid = local.call("/api/pro", Some(malformed), 422);
+    assert!(!invalid.to_string().contains("sensitive-test-value"));
+    assert_eq!(local.call("/api/pro", None, 200), first);
+    local.post("/api/logout", json!({}));
+    local.call("/api/pro", Some(draft), 401);
+    local.call("/api/pro", None, 401);
+}
+
+#[test]
+fn owner_pro_operations_reject_another_tabs_revision_before_any_remote_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("control");
+    let password = Uuid::new_v4().to_string();
+    assert!(init(&dir, &password));
+    let Console {
+        mut local,
+        mut guest,
+        _process,
+    } = Console::start(&dir);
+    let anonymous = local.clone();
+    local.login(&password);
+    guest.auth.clone_from(&local.auth);
+    let mut other = anonymous.clone();
+    other.login(&password);
+    let server = "192.0.2.17";
+    let pin = format!("SHA256:{}", "A".repeat(43));
+    let method = "2022-blake3-aes-128-gcm";
+    let draft = json!({"version":0,"plan":{"schema":1,
+        "hosts":[{"id":"h","name":"Server","server":server,"ssh_port":22,"fingerprint":pin}],
+        "channels":[{"id":"c","name":"One","host_id":"h","role":"direct","port":24000,"method":method}],
+        "groups":[{"id":"g","name":"Default","mode":"priority","channels":["c"]}],
+        "rules":[{"id":"r","kind":"default","group_id":"g"}]
+    }});
+    let mut checkpoint = json!({"server":server,"ssh_port":22,"fingerprint":pin,
+        "channels":[{"port":24000,"method":method}],
+        "setup":{"device":false,"role":"direct","batch":false},
+        "pro":{"version":0,"channel_id":"c","action":"create"}});
+    let candidate = local.post("/api/pro/review", draft.clone());
+    assert_eq!(candidate["valid"], true);
+    assert_eq!(candidate["saved"], false);
+    assert!(candidate["connection"].is_null());
+    local.call("/api/vps/save-plan", Some(checkpoint.clone()), 409);
+    guest.call("/api/pro", Some(draft.clone()), 404);
+    let mut saved = local.post("/api/pro", draft);
+    checkpoint["pro"]["version"] = json!(1);
+    let setup = local.post("/api/vps/save-plan", checkpoint.clone());
+    local.call("/api/vps/save-plan", Some(checkpoint), 409);
+    let resume = local.post("/api/pro/review", json!({"version":1}));
+    assert_eq!(resume["steps"][0]["setup_id"], setup["id"]);
+    assert_eq!(resume["steps"][0]["action"], "resume");
+    // Keep every target and setup ID unchanged. Only the version is stale.
+    saved["plan"]["groups"][0]["name"] = json!("Renamed");
+    let changed = other.post("/api/pro", saved);
+    let before = other.state()["control_revision"].clone();
+    let inventory = other.call("/api/vps", None, 200);
+    let pro = json!({"version":1,"channel_id":"c","action":"resume"});
+    let group = json!({"version":1,"group_id":"g"});
+    let mut target = json!({"server":server,"ssh_port":22,"fingerprint":pin,
+        "password":"synthetic-login","pro":pro});
+    let mut preflight = target.clone();
+    preflight["ports"] = json!([24000]);
+    let mut packages = target.clone();
+    packages["plan_id"] = setup["id"].clone();
+    packages["packages"] = json!(["iproute2"]);
+    packages["refresh_indexes"] = json!(false);
+    target["setup_id"] = setup["id"].clone();
+    target["device"] = json!(false);
+    target["port"] = json!(24000);
+    target["method"] = json!(method);
+    let id = Uuid::new_v4();
+    for (action, body) in [
+        ("preflight", preflight),
+        ("dependencies", packages),
+        ("install", target),
+        ("probe", json!({"id":id,"pro":pro})),
+        ("connect", json!({"id":id,"pro":group})),
+        (
+            "pool",
+            json!({"ids":[id,Uuid::new_v4()],"mode":"priority","pro":group}),
+        ),
+    ] {
+        let url = format!("/api/vps/{action}");
+        anonymous.call(&url, Some(body.clone()), 401);
+        guest.call(&url, Some(body.clone()), 404);
+        let status = if action == "install" && inventory["relay_available"] == false {
+            503
+        } else {
+            409
+        };
+        let error = local.call(&url, Some(body), status);
+        assert!(!error.to_string().contains("synthetic-login"));
+    }
+    let reviewed = local.post("/api/pro/review", json!({"version":2}));
+    assert_eq!(reviewed["steps"], resume["steps"]);
+    assert_eq!(local.call("/api/pro", None, 200), changed);
+    assert_eq!(local.call("/api/vps", None, 200), inventory);
+    assert_eq!(local.state()["control_revision"], before);
+}
+
+#[test]
+fn owner_pro_inventory_rejects_unsaved_hosts_and_invalid_keys_before_ssh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("control");
+    let password = Uuid::new_v4().to_string();
+    assert!(init(&dir, &password));
+    let Console {
+        mut local,
+        guest,
+        _process,
+    } = Console::start(&dir);
+    for path in ["/api/pro/zone", "/api/pro/access", "/api/pro/key"] {
+        guest.call(path, Some(json!({})), 404);
+        local.call(path, Some(json!({})), 401);
+    }
+    local.login(&password);
+    let server = "192.0.2.9";
+    let fingerprint = format!("SHA256:{}", "A".repeat(43));
+    assert_eq!(
+        local.post("/api/pro/zone", json!({"server":server})),
+        json!({"zone":null,"source":null})
+    );
+    local.call("/api/pro/zone", Some(json!([server])), 400);
+    let mut access = json!({"version":0,"host_id":"first","server":server,"ssh_port":22,
+        "fingerprint":fingerprint,"password":"test-only"});
+    local.call("/api/pro/access", Some(access.clone()), 409);
+    let mut draft = local.call("/api/pro", None, 200);
+    draft["plan"]["hosts"] = json!([{"id":"first","name":"First","server":server,
+        "ssh_port":22,"fingerprint":fingerprint}]);
+    let saved = local.post("/api/pro", draft);
+    local.call("/api/pro/access", Some(access.clone()), 409);
+    access["version"] = saved["version"].clone();
+    local.call("/api/pro/key", Some(access.clone()), 400);
+    let mut both = access.clone();
+    both["private_key"] = json!("sensitive-test-value");
+    local.call("/api/pro/access", Some(both), 400);
+    let mut changed = access.clone();
+    changed["ssh_port"] = json!(2200);
+    local.call("/api/pro/access", Some(changed.clone()), 409);
+    changed["public_key"] = json!("x");
+    local.call("/api/pro/key", Some(changed), 409);
+    for value in [
+        json!(null),
+        json!("-----BEGIN OPENSSH PRIVATE KEY-----"),
+        json!("ssh-ed25519 invalid\nssh-ed25519 invalid"),
+        json!({"sensitive-test-value":1}),
+    ] {
+        access["public_key"] = value;
+        for action in ["key", "access"] {
+            let report = local.call(&format!("/api/pro/{action}"), Some(access.clone()), 400);
+            assert!(!report.to_string().contains("PRIVATE KEY"));
+            assert!(!report.to_string().contains("sensitive-test-value"));
+        }
+    }
+    assert_eq!(local.call("/api/pro", None, 200), saved);
+}
+
+#[test]
 fn rejects_weak_setup_and_untrusted_origins() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("control");

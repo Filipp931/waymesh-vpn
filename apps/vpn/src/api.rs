@@ -33,6 +33,7 @@ pub fn guest() -> Router<App> {
 pub fn owner() -> Router<App> {
     Router::new()
         .merge(crate::geo::router())
+        .merge(crate::vps::pro::router())
         .merge(crate::vps::router())
         .route("/login", post(login).layer(DefaultBodyLimit::max(8 * 1024)))
         .route("/logout", post(logout))

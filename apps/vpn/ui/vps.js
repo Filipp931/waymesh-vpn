@@ -1181,5 +1181,5 @@ const vpnPage=(()=>{
   }
   failure='';paint();
  }
- return {start,reset,leave,refresh,view,submit,action};
+ return {start,reset,leave,refresh,view,submit,action,validateReport,portStates,firewalls};
 })();

@@ -6,6 +6,8 @@ use waymesh_provision::{Error as Problem, Firewall, Os, PortRequest, PortState, 
 #[derive(Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub(super) struct Check {
+    #[serde(default, deserialize_with = "pro::optional")]
+    pro: Option<pro::StepGuard>,
     server: Ipv4Addr,
     ssh_port: u16,
     fingerprint: String,
@@ -18,6 +20,8 @@ pub(super) struct Check {
 #[derive(Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub(super) struct Dependencies {
+    #[serde(default, deserialize_with = "pro::optional")]
+    pro: Option<pro::StepGuard>,
     plan_id: Uuid,
     server: Ipv4Addr,
     ssh_port: u16,
@@ -45,6 +49,15 @@ pub(super) async fn check(
 ) -> Reply {
     let (guard, (target, ports, saved)) = app
         .exclusive(owner, move |ctl, token| {
+            if let Some(pro) = input.pro {
+                pro.check_preflight(
+                    ctl,
+                    token,
+                    (input.server, input.ssh_port, &input.fingerprint),
+                    &input.ports,
+                    input.source,
+                )?;
+            }
             let target = ssh_target(
                 input.server,
                 input.ssh_port,
@@ -111,6 +124,16 @@ pub(super) async fn dependencies(
 ) -> Reply {
     let (guard, target) = app
         .exclusive(owner, move |ctl, token| {
+            if let Some(pro) = input.pro {
+                pro.check_packages(
+                    ctl,
+                    token,
+                    input.server,
+                    input.ssh_port,
+                    &input.fingerprint,
+                    input.plan_id,
+                )?;
+            }
             let target = ssh_target(
                 input.server,
                 input.ssh_port,

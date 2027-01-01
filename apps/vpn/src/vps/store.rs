@@ -100,10 +100,10 @@ pub(super) struct Record {
     pub status: String,
     pub error: Option<String>,
     pub confirmed: bool,
-    installed: bool,
+    pub(super) installed: bool,
     // Older databases have no digest. They can verify an existing service
     // but must never upload a replacement on a guessed binary version.
-    relay_matches: Option<bool>,
+    pub(super) relay_matches: Option<bool>,
     removal_pending: bool,
     pub probe_ms: Option<u32>,
     pub probed_at: Option<i64>,

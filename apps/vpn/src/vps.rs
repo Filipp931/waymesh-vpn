@@ -58,6 +58,9 @@ pub fn router() -> Router<App> {
     Router::new()
         .route("/vps", get(state))
         .route("/vps/discover", post(discover))
+        .route("/pro/access", post(inventory::access))
+        .route("/pro/key", post(inventory::key))
+        .route("/pro/zone", post(inventory::zone))
         .route("/vps/save-plan", post(save_plan))
         .route("/vps/preflight", post(inspect::check))
         .route("/vps/dependencies", post(inspect::dependencies))
@@ -219,6 +222,9 @@ macro_rules! object_only {
 }
 
 mod inspect;
+mod inventory;
+#[path = "pro.rs"]
+pub(crate) mod pro;
 
 #[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -237,6 +243,8 @@ fn kind<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Kind, D::Error> {
 #[derive(Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 struct Install {
+    #[serde(default, deserialize_with = "pro::optional")]
+    pro: Option<pro::StepGuard>,
     server: Ipv4Addr,
     ssh_port: u16,
     port: u16,
@@ -280,6 +288,8 @@ struct Batch {
 #[derive(Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 struct SavePlan {
+    #[serde(default, deserialize_with = "pro::optional")]
+    pro: Option<pro::StepGuard>,
     server: Ipv4Addr,
     ssh_port: u16,
     fingerprint: String,
@@ -471,12 +481,13 @@ async fn detached(operation: impl Future<Output = Reply> + Send + 'static) -> Re
     tokio::spawn(operation).await.map_err(|_| Error::Storage)?
 }
 
-async fn install(State(app): State<App>, owner: Bearer, Json(input): Json<Install>) -> Reply {
-    setup(app, owner, input.into(), false).await
+async fn install(State(app): State<App>, owner: Bearer, Json(mut input): Json<Install>) -> Reply {
+    let pro = input.pro.take();
+    setup(app, owner, input.into(), false, pro).await
 }
 
 async fn batch(State(app): State<App>, owner: Bearer, Json(input): Json<Batch>) -> Reply {
-    setup(app, owner, input, true).await
+    setup(app, owner, input, true, None).await
 }
 
 // This local checkpoint is separate from the read-only SSH inventory. Its
@@ -497,6 +508,12 @@ async fn save_plan(State(app): State<App>, owner: Bearer, Json(input): Json<Save
         .complete(move |ctl| {
             ctl.access
                 .list_groups(token.expose_secret(), crate::control::now()?)?;
+            if let Some(pro) = input.pro {
+                if input.setup.batch || input.replace_id.is_some() {
+                    return Err(Error::Conflict);
+                }
+                pro.check_setup(ctl, token.expose_secret(), &ids)?;
+            }
             let (ports, _) = preflight(ctl, token.expose_secret(), &mut ids)?;
             if ports.iter().any(|port| port.id.is_some()) {
                 return Err(Error::Conflict);
@@ -515,7 +532,13 @@ async fn forget_plan(State(app): State<App>, owner: Bearer, Json(Id { id }): Jso
     ok()
 }
 
-async fn setup(app: App, owner: Bearer, input: Batch, batch: bool) -> Reply {
+async fn setup(
+    app: App,
+    owner: Bearer,
+    input: Batch,
+    batch: bool,
+    pro: Option<pro::StepGuard>,
+) -> Reply {
     let deadline = batch.then(|| Instant::now() + Duration::from_secs(300));
     let (guard, token) = app
         .exclusive(owner, |_, token| Ok(SecretString::from(token.to_owned())))
@@ -532,6 +555,9 @@ async fn setup(app: App, owner: Bearer, input: Batch, batch: bool) -> Reply {
     let (mut identities, target) = input.split(batch)?;
     let (identities, token, ports, saved, draft) = app
         .complete(move |ctl| {
+            if let Some(pro) = pro {
+                pro.check_install(ctl, token.expose_secret(), &identities, setup_id, resume_id)?;
+            }
             let (ports, saved) = preflight(ctl, token.expose_secret(), &mut identities)?;
             let draft =
                 plans::for_install(&ctl.db, &identities, &ports, batch, resume_id, setup_id)?;
@@ -860,9 +886,26 @@ struct Id {
     id: Uuid,
 }
 
-async fn probe(State(app): State<App>, owner: Bearer, Json(Id { id }): Json<Id>) -> Reply {
+#[derive(Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct Probe {
+    id: Uuid,
+    #[serde(default, deserialize_with = "pro::optional")]
+    pro: Option<pro::StepGuard>,
+}
+
+object_only!(Probe);
+
+async fn probe(
+    State(app): State<App>,
+    owner: Bearer,
+    Json(Probe { id, pro }): Json<Probe>,
+) -> Reply {
     let (_guard, endpoint) = app
         .exclusive(owner, move |ctl, token| {
+            if let Some(pro) = pro {
+                pro.check_probe(ctl, token, id)?;
+            }
             Ok(ctl
                 .vault
                 .client(&ctl.db, token, &store::get(&ctl.db, id)?)?)
@@ -897,9 +940,28 @@ fn ready(ctl: &Control, token: &str, id: Uuid, device: bool) -> Result<Endpoint,
     Ok(ctl.vault.client(&ctl.db, token, &record)?)
 }
 
-async fn connect(State(app): State<App>, owner: Bearer, Json(Id { id }): Json<Id>) -> Reply {
+#[derive(Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct Connect {
+    id: Uuid,
+    #[serde(default, deserialize_with = "pro::optional")]
+    pro: Option<pro::ConnectionGuard>,
+}
+
+object_only!(Connect);
+
+async fn connect(
+    State(app): State<App>,
+    owner: Bearer,
+    Json(Connect { id, pro }): Json<Connect>,
+) -> Reply {
     let (_guard, endpoint) = app
-        .exclusive(owner, move |ctl, token| ready(ctl, token, id, false))
+        .exclusive(owner, move |ctl, token| {
+            if let Some(pro) = pro {
+                pro.check_connection(ctl, token, &[id], None)?;
+            }
+            ready(ctl, token, id, false)
+        })
         .await?;
     launch(&app, vec![id], vec![endpoint], worker::Mode::Priority).await
 }
@@ -907,6 +969,8 @@ async fn connect(State(app): State<App>, owner: Bearer, Json(Id { id }): Json<Id
 #[derive(Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 struct Pool {
+    #[serde(default, deserialize_with = "pro::optional")]
+    pro: Option<pro::ConnectionGuard>,
     ids: Vec<Uuid>,
     #[serde(deserialize_with = "pool_mode")]
     mode: worker::Mode,
@@ -937,10 +1001,13 @@ fn resolve_pool(ctl: &Control, token: &str, ids: &[Uuid]) -> Result<Vec<Endpoint
 async fn pool(
     State(app): State<App>,
     owner: Bearer,
-    Json(Pool { ids, mode }): Json<Pool>,
+    Json(Pool { ids, mode, pro }): Json<Pool>,
 ) -> Reply {
     let (_guard, (ids, endpoints)) = app
         .exclusive(owner, move |ctl, token| {
+            if let Some(pro) = pro {
+                pro.check_connection(ctl, token, &ids, Some(mode))?;
+            }
             let endpoints = resolve_pool(ctl, token, &ids)?;
             Ok((ids, endpoints))
         })
