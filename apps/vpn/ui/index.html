@@ -123,6 +123,38 @@ textarea{resize:vertical;font:13px/1.5 ui-monospace,monospace}
 .notice:empty{display:none}
 .notice{pointer-events:none}
 body:has(dialog[open]){overflow:hidden}
+.vpn{width:min(100%,920px);margin:auto;gap:20px;overflow-wrap:anywhere}
+.vpn .pad{padding:clamp(16px,3vw,30px)}
+.vpn .lead{background:linear-gradient(115deg,var(--surface) 30%,var(--tint));gap:15px}
+.vpn .lead .tile{width:50px;height:50px;border-radius:16px}
+.vpn h1{font-size:clamp(22px,3vw,27px)}
+.vpn .tunnel-on,.vpn .tunnel-on .tile{color:var(--accent)}
+.vpn .tunnel-on .tile{background:var(--accent);color:var(--on);border:0}
+.vpn .setup{display:grid;grid-template-columns:1fr minmax(0,1.55fr);gap:clamp(20px,4vw,48px)}
+.vpn .setup aside{align-content:start}
+.vpn .steps{padding:0;list-style:none;margin:10px 0}
+.vpn .steps span{display:grid;place-items:center;width:26px;height:26px;border-radius:50%;border:1px solid var(--border);font-size:13px;font-weight:600}
+.vpn .steps [aria-current]{color:var(--accent);font-weight:620}
+.vpn .steps [aria-current] span{background:var(--accent);color:var(--on);border-color:transparent}
+.vpn .switch{display:flex;padding:4px;background:var(--panel);border:1px solid var(--border);border-radius:13px}
+.vpn .switch button{flex:1;background:transparent;border-color:transparent;color:var(--muted)}
+.vpn .switch [aria-pressed=true]{background:var(--surface);border-color:var(--border);box-shadow:var(--shadow);color:var(--accent)}
+.vpn summary{cursor:pointer;color:var(--accent);font-weight:570}
+.vpn details[open] summary{margin-bottom:13px}
+.vpn form .primary{padding:12px}
+.vpn .pin{display:block;background:var(--panel);user-select:all;word-break:break-all}
+.vpn .work{padding:12px 16px;border-radius:12px;background:var(--tint);color:var(--accent)}
+.vpn .work svg{animation:vpn-turn 1.6s linear infinite}
+@keyframes vpn-turn{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.vpn .work svg{animation:none}}
+@media(max-width:720px){
+ .vpn .setup{grid-template-columns:minmax(0,1fr)}
+ .vpn .steps{display:flex;flex-wrap:wrap;font-size:12px;gap:9px;margin:0}
+ .vpn .steps li{gap:4px}
+ .vpn .steps span{width:20px;height:20px}
+ .vpn .lead button:not(.ghost){width:100%}
+ .vpn .switch button{padding-inline:4px}
+}
 @media(max-width:900px){
  .sim,.cols{grid-template-columns:minmax(0,1fr)}
  .sim>section+section{border-left:0;border-top:1px solid var(--border)}
@@ -203,7 +235,7 @@ function authShell(content){
  return `<main class="hero"><section class="card auth stack"><div class="split">${brand()}${tools()}</div>${content}</section></main>`;
 }
 function login(){
- root.innerHTML=authShell(`<div class="stack tight"><h1>${t('Owner sign-in','Вход для владельца')}</h1><p>${t('Plan routes and manage device access.','Планируйте маршруты и управляйте доступом устройств.')}</p></div>
+ root.innerHTML=authShell(`<div class="stack tight"><h1>${t('Owner sign-in','Вход для владельца')}</h1><p>${t('Enter the password you set when you first opened Waymesh.','Введите пароль, который вы задали при первом запуске Waymesh.')}</p></div>
  <form data-form="login" class="stack"><label>${t('Owner password','Пароль владельца')}<input name="password" type="password" autocomplete="current-password" required></label>
  <button class="primary">${icon('lock')}${t('Sign in','Войти')}</button></form>
  <a class="btn" href="#device">${icon('device')}${t('Check this device','Проверить это устройство')}</a>`);
@@ -216,7 +248,7 @@ function setBusy(value){
  modal.inert=value;
 }
 function invalidateOwnerView(){
- ownerEpoch++;serial++;setBusy(false);closeModal();
+ ownerEpoch++;serial++;setBusy(false);closeModal();vpnPage.reset();
 }
 // Serialize owner operations, including Escape and changes made via Enter.
 // Simulations have their own serial since they never replace a draft.
@@ -239,7 +271,8 @@ async function api(path,body,token=session){
  const epoch=ownerEpoch;
  const headers={'Content-Type':'application/json'};
  if(token&&!['claim','preview','profile','login'].includes(path))headers.Authorization='Bearer '+token;
- const res=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers,body:JSON.stringify(body),cache:'no-store',redirect:'error',credentials:'omit',signal:AbortSignal.timeout(30000)});
+ const deadline=path.startsWith('vps/')?400000:path==='vps'?8000:30000;
+ const res=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers,body:JSON.stringify(body),cache:'no-store',redirect:'error',credentials:'omit',signal:AbortSignal.timeout(deadline)});
  const data=await res.json().catch(()=>({}));
  if(epoch!==ownerEpoch||token!==session){
   // Hash navigation can abandon an invitation even with the dialog locked.
@@ -298,7 +331,8 @@ async function reload(){
 }
 function selectGroup(id){
  routeId=draft.policy.groups.some(g=>g.id===id)?id:draft.policy.groups[0].id;
- failed=[];broken=[];simulate();
+ failed=[];broken=[];
+ if(page==='vpn')render();else simulate();
 }
 async function evaluate(policyDraft,group,failures=[],links=[]){
  const {policy,health}=policyDraft;
@@ -326,10 +360,11 @@ function render(){
  if(!session||!state)return login();
  const scroll=$('.canvas')?.scrollLeft||0;
  root.innerHTML=`<header class="bar"><div class="frame head">${brand()}<nav>
+ ${btn('vpn','VPN','shield',page==='vpn'?'active':'')}
  ${btn('routes',t('Routes','Маршруты'),'mesh',page==='routes'?'active':'')}
  ${btn('access',t('People & devices','Доступ'),'users',page==='access'?'active':'')}
  </nav>${tools()}</div></header>
- <main class="frame stack">${page==='routes'?board():access()}</main>`;
+ <main class="frame stack">${page==='vpn'?vpnPage.view():page==='routes'?board():access()}</main>`;
  if($('.canvas')){$('.canvas').scrollLeft=scroll;drawWires()}
 }
 function channelRow(m,i){
@@ -702,7 +737,10 @@ async function submit(kind,v){
   const epoch=ownerEpoch;
   const auth=await api('login',{password:v.get('password')});
   session=auth.token;
-  try{await reload()}catch(error){if(epoch===ownerEpoch){reset();report(error)}}
+  try{
+   page=await vpnPage.start()?'vpn':'routes';
+   if(epoch===ownerEpoch)await reload();
+  }catch(error){if(epoch===ownerEpoch){reset();report(error)}}
   return;
  }
  case 'stage':if(readStage())return applyStage();return;
@@ -752,6 +790,7 @@ function act(action,value){
   if(!confirmDiscard())return;
   return logout();
  case 'reload':if(confirmDiscard())return reload();return;
+ case 'vpn':serial++;page='vpn';render();vpnPage.refresh();return;
  case 'routes':page='routes';return simulate();
  case 'access':page='access';return refreshAccess();
  case 'preview':return preview();
@@ -785,10 +824,20 @@ function act(action,value){
 document.addEventListener('click',event=>{
  const button=event.target.closest('button[data-action]');
  if(!button||button.disabled||modal.open&&!modal.contains(button))return;
+ if(button.dataset.action.startsWith('vpn-')){
+  if(!busy)vpnPage.action(button.dataset.action,button.dataset.value);
+  return;
+ }
+ if(page==='vpn'&&['routes','access'].includes(button.dataset.action))vpnPage.leave();
  perform(()=>act(button.dataset.action,button.dataset.value));
 });
 document.addEventListener('submit',event=>{
  const form=event.target;
+ if(form.matches('form[data-vps]')){
+  event.preventDefault();
+  if(!busy&&!modal.open)vpnPage.submit(form);
+  return;
+ }
  if(!form.matches('form[data-form]'))return;
  event.preventDefault();
  const button=form.querySelector('button.primary');
@@ -813,11 +862,15 @@ document.addEventListener('change',event=>{
 });
 modal.addEventListener('cancel',e=>{e.preventDefault();if(!busy)closeModal()});
 window.addEventListener('resize',drawWires);
-window.addEventListener('hashchange',()=>{invalidateOwnerView();render()});
+window.addEventListener('hashchange',()=>{
+ invalidateOwnerView();render();
+ if(session&&state&&!isGuest()&&page==='vpn')vpnPage.refresh();
+});
 window.addEventListener('beforeunload',event=>{
  if(changed()){event.preventDefault();event.returnValue=true}
 });
 /* Device flow */
+/* VPS flow */
 render();
 </script>
 </body>

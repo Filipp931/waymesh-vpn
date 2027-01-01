@@ -5,9 +5,10 @@ To replace server A with B, keep the policy's `Channel.node` (for example,
 Devices can discover B without manual route edits. Existing TCP sessions stay
 on A. Replacing an exit can change the public IP seen on new connections.
 
-This is an integration guide. The [console](../apps/vpn/README.md) simulates
-routes. It does not provision servers, publish updates, poll mirrors or
-control Sail. A host must connect the libraries and persist rollout state.
+This is an integration guide. The [console](../apps/vpn/README.md) can
+provision a relay and connect a Windows PC. Its route simulator is separate.
+Automated replacement requires a host to publish updates, poll mirrors,
+control Sail and persist rollout state.
 
 ## How devices find B
 

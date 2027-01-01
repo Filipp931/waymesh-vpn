@@ -92,6 +92,7 @@ fn pending_setup(path: &Path) -> Result<bool> {
 }
 
 pub struct Control {
+    pub vault: crate::vps::Vault,
     pub access: AccessStore,
     pub db: Connection,
     pub profile_after: i64,
@@ -101,9 +102,9 @@ pub struct Control {
 
 #[derive(Serialize)]
 pub struct Archive {
-    filename: String,
-    checkpoint: String,
-    network_id: Uuid,
+    pub(crate) filename: String,
+    pub(crate) checkpoint: String,
+    pub(crate) network_id: Uuid,
     control_revision: u64,
 }
 
@@ -175,6 +176,7 @@ impl Control {
         let access = AccessStore::open_at_least(&path, 1)?;
         let db = routing_connection(&path)?;
         Routing::read(&db)?;
+        let vault = crate::vps::Vault::open(&db)?;
         let guard = directory.join(PROOF_START);
         let profile_after = if guard.try_exists()? {
             fs::read_to_string(guard)?.parse::<i64>()?
@@ -182,6 +184,7 @@ impl Control {
             0
         };
         Ok(Self {
+            vault,
             access,
             db,
             profile_after,

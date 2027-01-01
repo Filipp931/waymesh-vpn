@@ -206,6 +206,7 @@ fn rejects_weak_setup_and_untrusted_origins() {
     assert!(home.headers.contains("script-src 'nonce-"));
     assert!(home.headers.contains("frame-ancestors 'none'"));
     assert!(!home.body.contains("/* Device flow */"));
+    assert!(!home.body.contains("/* VPS flow */"));
     let mut forged = local.clone();
     forged.host = "evil.example.org".into();
     forged.call("/api/state", None, 403);
@@ -240,6 +241,18 @@ fn rejects_weak_setup_and_untrusted_origins() {
         413,
     );
     local.call("/api/backup", Some(json!({})), 401);
+    local.call("/api/vps", None, 401);
+    local.call("/api/vps/export", Some(json!({"id":Uuid::new_v4()})), 401);
+    local.call(
+        "/api/vps/discover",
+        Some(json!({"server":"192.0.2.1","ssh_port":22})),
+        401,
+    );
+    local.call(
+        "/api/vps/install",
+        Some(json!({"private_key":"x".repeat(81920)})),
+        413,
+    );
     local.call(
         "/api/login",
         Some(json!({"password":"x".repeat(1025)})),
@@ -263,6 +276,61 @@ fn enrollment_is_group_scoped_and_proofs_are_one_use() {
     proxy.auth.clone_from(&local.auth);
     proxy.call("/api/state", None, 404);
     proxy.call("/api/backup", Some(json!({})), 404);
+    proxy.call("/api/vps", None, 404);
+    for action in [
+        "discover",
+        "install",
+        "connect",
+        "disconnect",
+        "probe",
+        "export",
+        "remove",
+    ] {
+        proxy.call(&format!("/api/vps/{action}"), Some(json!({})), 404);
+    }
+    let vps = local.call("/api/vps", None, 200);
+    let malformed = local.send(
+        "/api/vps/discover",
+        Some(&json!({"server":"192.0.2.1","ssh_port":22,"password":password})),
+        "",
+    );
+    assert_eq!(malformed.status, 422);
+    assert!(!malformed.body.contains(&password));
+    assert_eq!(vps["installations"], json!([]));
+    assert_eq!(vps["connection"], "disconnected");
+    assert!(vps["active_id"].is_null() && vps["error"].is_null());
+    assert!(vps["relay_available"].is_boolean() && vps["worker_available"].is_boolean());
+    assert_eq!(vps["busy"], false);
+    for server in ["10.0.0.1", "100.64.0.1", "198.18.237.2"] {
+        local.call(
+            "/api/vps/discover",
+            Some(json!({"server":server,"ssh_port":22})),
+            400,
+        );
+    }
+    for action in ["connect", "probe", "export"] {
+        local.call(
+            &format!("/api/vps/{action}"),
+            Some(json!({"id":Uuid::new_v4()})),
+            404,
+        );
+    }
+    if vps["relay_available"] == false {
+        local.call(
+            "/api/vps/install",
+            Some(json!({"server":"192.0.2.1","ssh_port":22,"port":25000,
+            "device":false,"fingerprint":"invalid","password":password})),
+            503,
+        );
+    }
+    let mut invalid = local.clone();
+    invalid.auth = "Authorization: Bearer invalid\r\n".into();
+    invalid.call("/api/vps", None, 401);
+    invalid.call(
+        "/api/vps/remove",
+        Some(json!({"id":Uuid::new_v4(),"fingerprint":"invalid","password":password})),
+        401,
+    );
     assert_eq!(local.state()["public_origin"], "https://enroll.example.org");
     local.call(
         "/api/groups",
@@ -327,6 +395,7 @@ fn enrollment_is_group_scoped_and_proofs_are_one_use() {
     assert_eq!(local.state()["devices"].as_array().unwrap().len(), 2);
     local.post("/api/logout", json!({}));
     local.call("/api/state", None, 401);
+    local.call("/api/vps", None, 401);
 }
 
 #[test]

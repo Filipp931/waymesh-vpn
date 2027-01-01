@@ -1,0 +1,17 @@
+[package]
+name = "waymesh-relay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+getrandom = "0.4"
+shadowsocks = { version = "=1.25.0", default-features = false, features = ["aead-cipher-2022"] }
+shadowsocks-service = { version = "=1.25.0", default-features = false, features = ["aead-cipher-2022"] }
+tokio.workspace = true
+waymesh-link = { path = "../../crates/link" }
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31", features = ["net"] }

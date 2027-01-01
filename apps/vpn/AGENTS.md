@@ -4,5 +4,6 @@
 - The Windows double-click path uses the normal owner bootstrap and opens only the bound loopback origin. Test with an injected prompt and browser, temporary storage and ephemeral ports. Leave real browser profiles and Windows startup settings untouched.
 - Never put credentials, invitation tokens, device labels or request bodies in logs. Keep invitations in URL fragments until the explicit POST exchange.
 - Use the access crate for authorization and device proof validation. Use the same policy crate for previews and saves. Keep blocking database and password work off the async runtime.
-- Treat every simulated measurement as local input. No operation here provisions tunnels or changes system routing.
-- Run `cargo fmt -p vpn --check`, `cargo clippy -p vpn --all-targets --all-features -- -D warnings` and `cargo test -p vpn`. Keep tests isolated in temporary directories, using ephemeral ports and readiness signals.
+- Keep policy simulation separate from live VPS actions. Require an authenticated owner, verified SSH fingerprint and durable installation identity before deployment. Roll back only newly created services. Never export desktop keys.
+- Start the worker only after an explicit request. Report its actual readiness and exit. Exercise worker and rollback paths with synthetic signals only.
+- Check formatting, Clippy and tests for `vpn` in isolated Linux Docker with temporary state, ephemeral ports and readiness signals. Never invoke UAC, touch real hosts or install drivers in tests.

@@ -1,0 +1,206 @@
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use russh::{
+    ChannelMsg, Disconnect, client,
+    keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key},
+};
+use secrecy::ExposeSecret;
+use tokio::{sync::oneshot, time::timeout};
+
+use crate::{Credential, Error, InstallStatus, Request, Target};
+
+const HANDSHAKE: Duration = Duration::from_secs(15);
+const TRANSACTION: Duration = Duration::from_secs(150);
+
+enum HostKey {
+    Discover(Option<oneshot::Sender<String>>),
+    Confirmed(String),
+}
+
+impl client::Handler for HostKey {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        presented: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let PublicKeyOrCertificate::PublicKey { key, .. } = presented else {
+            return Ok(false);
+        };
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        match self {
+            Self::Discover(sender) => {
+                if let Some(tx) = sender.take() {
+                    let _ = tx.send(fingerprint);
+                }
+                // Refuse the connection before SSH user authentication.
+                Ok(false)
+            }
+            Self::Confirmed(expected) => Ok(*expected == fingerprint),
+        }
+    }
+    // russh's default rekey handler requires the identical host key.
+}
+
+async fn connect(address: SocketAddr, key: HostKey) -> Result<client::Handle<HostKey>, Error> {
+    let mut config = client::Config::default();
+    config.inactivity_timeout = Some(Duration::from_secs(30));
+    config.max_channels = 1;
+    config.channel_buffer_size = 8;
+    client::connect(Arc::new(config), address, key)
+        .await
+        .map_err(|e| match e {
+            russh::Error::UnknownKey => Error::HostKey,
+            _ => Error::Connection,
+        })
+}
+
+pub(super) async fn discover(address: SocketAddr) -> Result<String, Error> {
+    let (tx, mut rx) = oneshot::channel();
+    let result = timeout(HANDSHAKE, connect(address, HostKey::Discover(Some(tx))))
+        .await
+        .map_err(|_| Error::Timeout)?;
+    rx.try_recv()
+        .map_err(|_| result.err().unwrap_or(Error::HostKey))
+}
+
+async fn login(target: &Target) -> Result<client::Handle<HostKey>, Error> {
+    if target.fingerprint.len() != 50 || !target.fingerprint.starts_with("SHA256:") {
+        return Err(Error::HostKey);
+    }
+    let mut session = connect(
+        target.address,
+        HostKey::Confirmed(target.fingerprint.clone()),
+    )
+    .await?;
+    let result = match &target.credential {
+        Credential::Password(password) => {
+            if !(1..=4096).contains(&password.expose_secret().len()) {
+                return Err(Error::Login);
+            }
+            session
+                .authenticate_password("root", password.expose_secret())
+                .await
+        }
+        Credential::PrivateKey(key) => {
+            if key.expose_secret().len() > 64 * 1024 {
+                return Err(Error::Login);
+            }
+            let key = decode_secret_key(key.expose_secret(), None).map_err(|_| Error::Login)?;
+            let hash = if key.algorithm().is_rsa() {
+                Some(
+                    session
+                        .best_supported_rsa_hash()
+                        .await
+                        .map_err(|_| Error::Login)?
+                        .flatten()
+                        .ok_or(Error::Login)?,
+                )
+            } else {
+                None
+            };
+            session
+                .authenticate_publickey("root", PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+                .await
+        }
+    };
+    if !result.map_err(|_| Error::Login)?.success() {
+        return Err(Error::Login);
+    }
+    Ok(session)
+}
+
+pub(super) async fn run(target: &Target, request: Request<'_>) -> Result<InstallStatus, Error> {
+    let session = timeout(HANDSHAKE, login(target))
+        .await
+        .map_err(|_| Error::Timeout)??;
+    timeout(TRANSACTION, async {
+        let result = execute(&session, request).await;
+        let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
+        result
+    })
+    .await
+    .map_err(|_| Error::Timeout)?
+}
+
+pub(super) fn command() -> String {
+    // All command text is shipped with this crate. Normalize Windows checkouts.
+    let script = include_str!("install.sh")
+        .replace("\r\n", "\n")
+        .replace('\'', "'\\''");
+    format!(
+        "exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /usr/bin/timeout -k 15 120 /bin/bash -c '{script}'"
+    )
+}
+
+async fn execute(
+    session: &client::Handle<HostKey>,
+    request: Request<'_>,
+) -> Result<InstallStatus, Error> {
+    let channel = session
+        .channel_open_session()
+        .await
+        .map_err(|_| Error::Remote)?;
+    channel
+        .exec(true, command())
+        .await
+        .map_err(|_| Error::Remote)?;
+    let (mut reader, writer) = channel.split();
+    let upload = async {
+        writer.data(request.header.as_bytes()).await?;
+        writer.data(request.binary).await?;
+        writer.data(request.config).await?;
+        writer.eof().await
+    };
+    tokio::pin!(upload);
+    let mut sent = None;
+    let mut output = Vec::new();
+    let mut received = 0;
+    let mut status = None;
+    // A preflight refusal can arrive before the first SSH window is drained.
+    loop {
+        let message = tokio::select! {
+            result = &mut upload, if sent.is_none() => {
+                sent = Some(result.is_ok());
+                continue;
+            }
+            message = reader.wait() => message,
+        };
+        match message {
+            Some(ChannelMsg::Close) | None => break,
+            Some(ChannelMsg::Failure | ChannelMsg::ExitSignal { .. }) => return Err(Error::Remote),
+            Some(ChannelMsg::ExitStatus { exit_status }) if status.is_none() => {
+                status = Some(exit_status)
+            }
+            Some(ChannelMsg::ExitStatus { .. }) => return Err(Error::Remote),
+            Some(ChannelMsg::Data { data }) => {
+                received += data.len();
+                if received > 4096 {
+                    return Err(Error::Remote);
+                }
+                output.extend_from_slice(&data);
+            }
+            Some(ChannelMsg::ExtendedData { data, .. }) => {
+                received += data.len();
+                if received > 4096 {
+                    return Err(Error::Remote);
+                }
+            }
+            _ => {}
+        }
+    }
+    match (status, output.as_slice()) {
+        (Some(0), b"created\n") if sent == Some(true) => Ok(InstallStatus::Created),
+        (Some(0), b"unchanged\n") => Ok(InstallStatus::Unchanged),
+        (Some(40), _) => Err(Error::Platform),
+        (Some(41), _) => Err(Error::Busy),
+        (Some(42), _) => Err(Error::Conflict),
+        (Some(43), _) => Err(Error::Port),
+        (Some(44), _) => Err(Error::Firewall),
+        (Some(45), _) => Err(Error::Transfer),
+        (Some(46), _) => Err(Error::Service),
+        (Some(47), _) => Err(Error::Cleanup),
+        (Some(124 | 137), _) => Err(Error::Timeout),
+        _ => Err(Error::Remote),
+    }
+}

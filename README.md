@@ -1,12 +1,14 @@
 # Waymesh VPN
 
-Waymesh is a local console for managing device access and simulating multi-hop
-VPN routes. You can compare routing policies, try link failures and approve or
-revoke devices from a browser.
+Waymesh connects a Windows x64 PC to a relay on your own Linux VPS.
+The [Windows package](docs/packaging.md) includes the browser console,
+Linux relay and Wintun DLL in one executable. **VPN** can install and remove
+the relay over SSH. Connecting creates a temporary Windows adapter and
+changes routes, DNS and traffic filters for the session.
 
-**The console simulates routing.** It opens no tunnels, provisions no
-servers and makes no changes to system routes or DNS. Channel health and
-traffic distribution in the console come from simulated inputs.
+**Routes** is a separate simulator. Its multi-hop policies, health values and
+failure previews have no effect on the live single-relay tunnel. **Access**
+manages membership and device approval independently of live relay keys.
 
 The [VPS replacement guide](docs/replacement.md) shows how a device can
 discover a replacement over HTTPS and switch new connections after checking
@@ -15,16 +17,40 @@ decisions and [Sail TCP streams](engines/sail/README.md) through policy-selected
 Shadowsocks 2022 servers. The console does not run this workflow. Sail tests
 use Linux amd64 loopback, temporary keys and local servers.
 
-## Run locally
+## Windows quick start
+
+1. [Download and verify the Windows x64 package](docs/packaging.md). Extract
+   it to a private folder on a local fixed drive. Double-click `vpn.exe` as
+   a regular user. Create an owner password of at least 15 characters at the
+   hidden prompt and sign in at the loopback address in the console window.
+2. In **VPN**, choose **This PC**. Use a dedicated x86-64 Debian 12+ or
+   Ubuntu 24.04+ VPS with a public IPv4 address, systemd and root SSH.
+   Allow TCP and UDP on the chosen VPN port. Compare the SSH fingerprint
+   with your provider's console before entering credentials.
+3. Choose **Install & connect**. Waymesh deploys the relay and checks both
+   protocols before requesting Windows elevation. Check the executable in
+   the prompt. Wait for **VPN connected** and keep the console window open.
+4. Choose **Disconnect** and wait for confirmation before checking a relay,
+   changing installations or closing the console. Disconnect leaves the VPS
+   running. **Remove** requires fresh SSH credentials.
+
+The [Windows tunnel](crates/tunnel/README.md) requires Windows 10 version
+2004 or later and one physical Wi-Fi or Ethernet IPv4 default route.
+It carries IPv4 TCP and UDP, preserves local routes and blocks external IPv6
+while connected. There is no persistent kill switch. CI does not exercise a
+live VPS, Windows elevation, the driver or host networking. Read the
+[setup and recovery instructions](apps/vpn/README.md#set-up-a-live-relay)
+before using it.
+
+## Run the development console
 
 Use Rust 1.96.0 and a native C toolchain for bundled SQLite. The binary
 embeds the UI. Run build commands from the workspace root. On Windows,
 use the x64 Native Tools Command Prompt for Visual Studio with MSVC installed.
 
-**Windows desktop.** Build with `cargo build --release --locked -p vpn`,
-then double-click `target\release\vpn.exe`. The default launch asks you to
-set an owner password on first use and opens the local sign-in page in your
-browser. Keep the console window open. [Windows setup](apps/vpn/README.md#windows-desktop)
+A plain `cargo build --release --locked -p vpn` omits the Linux relay
+and Wintun payloads. Use the [packaging workflow](docs/packaging.md) for
+deployment and Windows connectivity. [Windows setup](apps/vpn/README.md#windows-desktop)
 covers restarting and optional launch at sign-in.
 
 **Command line.** For a new installation, run both commands below.
@@ -56,8 +82,12 @@ directory outside the checkout for both.
   Never forward the owner port.
 - Handle invitations as secrets. Verify the requester independently. A signed
   claim proves control of a key. The browser reports the device model and OS.
-  Revocation blocks future profile requests. Profiles contain policy metadata
-  and confer no network connectivity.
+  Revocation blocks future guest profile requests. Guest profiles contain
+  membership metadata only.
+- An exported `.waymesh` device profile contains a live bearer key. Transfer
+  it privately, never publish or commit it, and delete temporary copies.
+  Remove the corresponding relay to revoke all copies. Access revocation
+  has no effect on this key. Desktop keys cannot be exported through the UI.
 - Restrict access to the data directory. The live SQLite database is
   **unencrypted**. Store encrypted backups separately from the recovery key.
   Retain the latest trusted checkpoint and network UUID independently so you
@@ -68,6 +98,9 @@ directory outside the checkout for both.
 | Component | Responsibility |
 | --- | --- |
 | [Console](apps/vpn/README.md) | Local CLI, embedded UI, HTTP API and [browser enrollment](apps/vpn/ui/DEVICE.md) |
+| [Provisioning](crates/provision/README.md) | Pinned SSH login, installation, rollback and removal |
+| [Relay](apps/relay/README.md) and [link](crates/link/README.md) | Linux Shadowsocks 2022 service, endpoint configuration and authenticated TCP and UDP checks |
+| [Worker](crates/worker/README.md) and [tunnel](crates/tunnel/README.md) | Windows elevation, protected staging, Wintun, routing and teardown |
 | [Access](crates/access/README.md) | Owner authentication, groups, device proofs, revocation and backups |
 | [Policy](crates/policy/src/route.rs) | Deterministic path selection within an authorized group |
 | [Distribution](crates/distribution/README.md) | Signed server directories, HTTPS mirror selection and local freshness checks |
@@ -94,7 +127,7 @@ and npm installed, rebuild the binary after changing UI assets.
 cargo build -p vpn --locked
 npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund playwright@1.62.1
 npx playwright install chromium
-node --test apps/vpn/ui/board.browser.cjs apps/vpn/ui/invite.test.cjs
+node --test apps/vpn/ui/*.browser.cjs apps/vpn/ui/*.test.cjs
 ```
 
 On a fresh Linux runner use `npx playwright install --with-deps chromium` to
@@ -117,7 +150,7 @@ available. The suite sends a TCP echo through two local hops and checks
 that a failed hop or wrong key blocks delivery. Separate tests keep a stream
 open during replacement and exercise graceful and forced shutdown.
 
-CI publishes no binaries. See the [dependency review](engines/sail/README.md#dependency-and-release-review)
+The Sail job publishes no binaries. See the [dependency review](engines/sail/README.md#dependency-and-release-review)
 before considering redistribution.
 
 ## Docker smoke test

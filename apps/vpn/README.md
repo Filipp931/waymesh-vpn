@@ -1,12 +1,12 @@
 # Waymesh console
 
-The `vpn` executable serves an embedded browser UI, manages access requests and simulates route selection. It opens no tunnels, contacts no remote nodes and changes no operating system routes. Initial channels and health samples come from the [example policy](../../crates/policy/examples/route.json). The access lists start empty.
+The `vpn` executable serves an embedded browser UI. The owner can deploy a relay to a dedicated VPS, verify it, connect a Windows desktop or export a separate device profile. The Routes simulator uses [example policy](../../crates/policy/examples/route.json) inputs. Its rules and health values have no effect on a live tunnel. The access lists start empty.
 
 ## Start
 
 ### Windows desktop
 
-1. Double-click `vpn.exe` from a private folder. The executable contains the UI. On the first run, type a new owner password twice in the console window. Input is hidden. Use at least 15 characters and at most 1024 UTF-8 bytes.
+1. [Verify and extract the Windows package](../../docs/packaging.md). Double-click `vpn.exe` as a regular user from a private folder on a local fixed drive. The executable contains the UI. On the first run, type a new owner password twice in the console window. Input is hidden. Use at least 15 characters and at most 1024 UTF-8 bytes.
 2. Sign in with that password in your default browser. If no tab opens, use the address printed in the console window. The desktop launcher opens only `http://127.0.0.1:8787` after successfully binding the port. If startup fails, check the error in the window before pressing Enter. Never enter your password on a page served by a different process.
 3. Keep the console window open while working. Reopen the printed address if you close the browser tab. Press Ctrl+C to stop the server. If you close the console window, double-click the executable again and sign in. The owner and saved settings remain in `%LOCALAPPDATA%\Waymesh`. A second copy cannot take over an active directory.
 
@@ -27,14 +27,26 @@ Visit the printed URL, normally `http://127.0.0.1:8787`. Use the numeric address
 
 Both commands accept `--data-dir DIR` and default to `Waymesh` under the user's local application data directory. Windows uses `%LOCALAPPDATA%\Waymesh`. Choose a private, local directory and restrict its permissions to the operator. New Unix directories use mode 0700. Existing directory permissions are preserved. One process owns the directory at a time. The live SQLite database is unencrypted.
 
-## Try a complete flow
+## Set up a live relay
+
+The local owner API reports available features in `GET /api/vps`. For deployment, build `waymesh-relay` on Linux x86-64 and supply the absolute path of that trusted executable as `WAYMESH_RELAY_PATH` when building `vpn`. The build checks ELF structure and architecture. Verify provenance separately. An ordinary build without the payload can manage saved installations but cannot deploy. Windows activation also requires the [packaged worker](../../crates/worker/) and its pinned x64 Wintun build input.
+
+1. Use a dedicated Debian 12+ or Ubuntu 24.04+ x86-64 host with systemd. Follow the [VPS prerequisites](../../crates/provision/README.md). Allow inbound TCP and UDP on a free port from 1024 through 65535 distinct from the SSH port. The installer leaves firewall rules unchanged.
+2. Discover the SSH host key using the public IPv4 address and SSH port. Setup rejects private, CGNAT and local addresses, the tunnel subnet `198.18.237.0/30`, DNS address `1.1.1.1` and probe address `192.0.2.1`. Compare the SHA256 fingerprint with the one in a separately trusted provider console. Stop on a mismatch. After verification, supply one root login method for this operation, either a password or an unencrypted SSH key.
+3. Use a dedicated installation for the desktop. The console stores a UUID and an encrypted relay key before uploading the service. It verifies authenticated TCP and UDP from this computer. Successful verification establishes relay reachability only. If verification fails, the console attempts to remove only a service created by this request.
+4. Choose **Install & connect** for a new desktop or **Connect** for a verified one. Confirm the Windows elevation prompt. The connection is reported as active only after the worker signals readiness. Keep the console running. Closing the browser tab or signing out leaves the tunnel running. Disconnect and wait for confirmation before exiting the console, checking any relay or changing installations. While a worker is active, discovery and direct probes return HTTP 409 and leave saved results intact. Starting the console never automatically activates the worker.
+5. To add a mobile device, install another relay on its own port with `device` set to true. Export that profile and transfer it privately to the intended client. The exported JSON contains a bearer secret. Keep it out of shared folders, backups without encryption, messages and URLs. Remove temporary copies after import. A copied key grants the same access until the corresponding service is removed.
+
+**Recovery and removal.** If the browser loses contact, sign back in and inspect status before retrying. An interrupted operation can leave a pending record. Probe it, or retry with the same address, ports, verified fingerprint and device choice to reuse the existing UUID and key. Changes to a pinned identity require separate review. Disconnect leaves the VPS intact. Remove requires a fresh SSH login and the original fingerprint. It targets the selected installation UUID and forgets the local key after confirmed removal. If cleanup is unconfirmed, check the [scoped service and files](../../crates/provision/README.md#ownership-and-recovery) before retrying.
+
+## Try the policy and access flow
 
 1. Sign in, open Routes and inspect the `family` group. With the example inputs, 70 of 100 new flows use channel 1 and 30 use channel 2. Simulate a failure of channel 3 to select channel 4. Disable both exits to see denial. Failure toggles are transient.
 2. Save an edit. The server validates all groups, nodes, directed edges and health samples. A stale policy revision returns HTTP 409. Reload before reapplying your edit.
 3. Create an access group linked to a saved route group. Add a person, issue an invitation and open it in a separate browser window. Local invitations work on the same computer. A separate HTTPS endpoint is needed for another device.
 4. Review the submitted device before approving it. The model and OS are self-reported. The signature proves possession of a device key. Verify the requester independently. A fresh device proof reads current membership after an approval or move. Revocation blocks subsequent profile requests.
 
-The profile contains membership and revision metadata. A future tunnel adapter must separately issue credentials and terminate existing connections.
+The guest profile contains membership and revision metadata. Approval does not issue a relay credential. Revocation in Access has no effect on separately exported relay keys or existing tunnels.
 
 ## Optional guest endpoint
 
@@ -48,11 +60,18 @@ The additional listener permits the UI and only three JSON POST endpoints. Both 
 
 ## HTTP contract
 
-Use JSON POST bodies except for `GET /api/state`. The console rejects query strings, unexpected Host or Origin headers, cross-site API requests and malformed bodies. Sign in with `POST /api/login` and `{"password":"…"}`. Keep the returned token in memory and send `Authorization: Bearer <token>` for owner requests. Sessions last up to 12 hours. One password check runs at a time and five failed attempts trigger the access store cooldown. Login and guest requests are capped at 8 KiB. Other requests are capped at 256 KiB. API errors contain an `error` string.
+Use JSON POST bodies except for `GET /api/state` and `GET /api/vps`. The console rejects query strings, unexpected Host or Origin headers, cross-site API requests and malformed bodies. Sign in with `POST /api/login` and `{"password":"…"}`. Keep the returned token in memory and send `Authorization: Bearer <token>` for owner requests. Sessions last up to 12 hours. One password check runs at a time and five failed attempts trigger the access store cooldown. Login and guest requests are capped at 8 KiB. VPS requests accept up to 80 KiB within 10 seconds, with a separate 390-second response deadline. Other requests are capped at 256 KiB. API errors contain an `error` string.
 
 | Owner path under `/api` | Input or result |
 | --- | --- |
 | `GET /state` | Groups, people, devices, saved policy and health, network ID, control revision and optional public origin |
+| `GET /vps` | `relay_available`, `worker_available`, `busy`, `active_id`, `connection`, `error`, and `installations` with public fields, last status and error |
+| `/vps/discover` | `server`, `ssh_port`. Returns the unverified SSH `fingerprint` without attempting login |
+| `/vps/install` | `server`, `ssh_port`, `port`, `fingerprint`, `device` (boolean), and exactly one of `password` or `private_key`. Returns `id` after verification |
+| `/vps/probe` | `id`. Authenticates TCP and UDP and updates saved status |
+| `/vps/connect`, `/vps/disconnect` | `id` of the desktop installation. One active worker per console |
+| `/vps/export` | `id` of a ready device installation. Returns `format` equal to `waymesh-client/v1`, `server`, `port`, and a standard Base64 `key` for Shadowsocks 2022 BLAKE3 AES-256-GCM |
+| `/vps/remove` | `id`, `fingerprint` and either `password` or `private_key` |
 | `/groups` | `name`, `policy_group` |
 | `/groups/update` | `group_id`, `expected_version`, `policy_group` |
 | `/people` | `name`, `group_id` |
@@ -69,7 +88,9 @@ Guest requests use `POST /api/preview` with `token`, `POST /api/claim` with `tok
 
 ## Recovery
 
-Create a backup from the owner console. The encrypted archive includes policy and access data. It omits sessions and unused invitations. The access crate caps the SQLite image at 256 MiB.
+Create a backup from the owner console. The encrypted archive includes policy, access data and saved installations. It omits sessions and unused invitations. The access crate caps the SQLite image at 256 MiB.
+
+Installation addresses and fingerprints are visible in the live database. Relay keys are individually encrypted using XChaCha20-Poly1305 with the immutable installation identity as associated data. A successful owner login derives the wrapping key via Argon2id with a separate domain and network UUID. Sign in again after a restart or restore to unlock saved keys. Preserve the owner password with your recovery materials. Changing it directly through the access library without re-encrypting keys makes them inaccessible. SSH login credentials are never saved. Restoring local state does not recreate removed services on the VPS.
 
 Store the encrypted file in `backups/` separately from the random `recovery.key`. Preserve the latest trusted matching `checkpoints/*.json` and network UUID independently in rollback-resistant storage. The files initially share one machine, so local creation alone cannot protect against loss of that machine or compromise of its data directory. A checkpoint supplied by an untrusted archive source cannot establish freshness.
 

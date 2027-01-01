@@ -6,6 +6,7 @@ mod control;
 mod desktop;
 mod http;
 mod routes;
+mod vps;
 
 use std::{
     io::{self, Read, Write},
@@ -19,7 +20,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
-#[command(version, about = "Waymesh access control and offline route simulation")]
+#[command(
+    version,
+    about = "Waymesh VPN, access control and offline route simulation"
+)]
 #[cfg_attr(
     windows,
     command(after_help = "Double-click vpn.exe to set up and open the local console.")
@@ -148,6 +152,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = waymesh_worker::worker_main_or_none() {
+        return code;
+    }
     #[cfg(windows)]
     if std::env::args_os().len() == 1 {
         return desktop::run();

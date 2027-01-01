@@ -76,6 +76,7 @@ id_ecdsa*
 known_hosts*
 authorized_keys
 *.ovpn
+*.waymesh
 *.conf
 *.mobileconfig
 *.local

@@ -6,21 +6,28 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+argon2 = "0.5"
 axum.workspace = true
+base64 = "0.22"
+chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 dirs = "6"
+rand_core = { version = "0.6", features = ["getrandom"] }
 rpassword = "7"
 rusqlite.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tokio.workspace = true
 uuid.workspace = true
 waymesh-access = { path = "../../crates/access" }
+waymesh-link = { path = "../../crates/link" }
 waymesh-policy = { path = "../../crates/policy" }
+waymesh-provision = { path = "../../crates/provision" }
+waymesh-worker = { path = "../../crates/worker" }
 zeroize.workspace = true
 
 [dev-dependencies]
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
 tempfile = "3"

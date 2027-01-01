@@ -32,6 +32,7 @@ pub fn guest() -> Router<App> {
 
 pub fn owner() -> Router<App> {
     Router::new()
+        .merge(crate::vps::router())
         .route("/login", post(login).layer(DefaultBodyLimit::max(8 * 1024)))
         .route("/logout", post(logout))
         .route("/state", get(state))
@@ -81,10 +82,10 @@ impl From<Error> for Failure {
 
 // Extract only the credential here. The access store verifies it at operation
 // time, after any queueing, including for policy-only reads and writes.
-struct Bearer(SecretString);
+pub(crate) struct Bearer(SecretString);
 
 impl Bearer {
-    fn token(&self) -> &str {
+    pub(crate) fn token(&self) -> &str {
         self.0.expose_secret()
     }
 }
@@ -120,6 +121,8 @@ async fn login(State(app): State<App>, Json(input): Json<Login>) -> Reply<Value>
     app.run(move |ctl, now| {
         let _permit = permit;
         let session = ctl.access.login(&password, now)?;
+        ctl.vault
+            .unlock(&session, ctl.access.network_id()?, &password, now)?;
         Ok(json!({ "token": session.token.expose_secret(), "expires_at": session.expires_at }))
     })
     .await
@@ -132,6 +135,7 @@ struct Empty {}
 async fn logout(State(app): State<App>, owner: Bearer, _: Json<Empty>) -> Reply<Value> {
     app.run(move |ctl, now| {
         ctl.access.logout(owner.token(), now)?;
+        ctl.vault.lock(owner.token());
         Ok(json!({ "ok": true }))
     })
     .await

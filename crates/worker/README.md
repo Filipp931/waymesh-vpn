@@ -1,0 +1,80 @@
+# Windows session worker
+
+The owner console stays unelevated. On x86-64 Windows, an explicit Connect
+request starts one foreground session using the same packaged `vpn.exe`.
+Use a trusted local executable on a fixed drive. Network shares, redirected
+directories, hard-linked binaries and an already elevated console are
+unsupported. Keep UAC enabled and check the executable shown by Windows.
+
+## Build and launch
+
+For a packaged Windows build set `WAYMESH_WINTUN_PATH` to an absolute path
+to the original AMD64 DLL described in the [driver guide](../tunnel/README.md).
+The build checks 427552 bytes and SHA-256 before embedding the bytes unchanged.
+The tunnel verifies the pinned DLL and its signature before use. The DLL's
+signature does not authenticate the application. Review the release artifact
+and its provenance separately. Omitting the build input disables Connect.
+There is no runtime DLL download or path override.
+
+Call `worker_main_or_none()` before CLI parsing, logging and Tokio setup.
+A normal desktop or `serve` launch pins the image and its directory chain.
+`available()` reports whether that launch can request elevation. It does
+not predict UAC approval, driver availability or route compatibility.
+
+1. `run(endpoint, shutdown, ready)` requests Windows consent with
+   [ShellExecuteExW](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw).
+   The bootstrap starts with System32 as its working directory. Cancelling
+   while the dialog is open closes the session pipe. The Windows prompt may
+   remain until dismissed.
+2. The bootstrap creates a fresh `Waymesh` directory under the native Program
+   Files known folder. Only Administrators and SYSTEM receive access. The
+   volume must support persistent ACLs. The bootstrap refuses any existing
+   entry, writes only new files, verifies both hashes and keeps the files
+   open against writes and deletion. It starts the verified `vpn.exe` copy
+   from that directory with a minimal environment. This process alone
+   calls [the tunnel](../tunnel/README.md). No service or startup task is installed.
+3. Each launch uses a separate single-instance
+   [local named pipe](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights).
+   A random pipe identifier and the parent's PID are public routing data.
+   The controller checks the connected client against the live process it
+   started. The child checks the pipe server's PID, parent token elevation,
+   process image and matching SHA-256. Remote connections are disabled and
+   clients request anonymous impersonation level. Local Administrators and
+   the original console process are trusted.
+4. The only request is a fixed 54-byte frame containing a version tag,
+   numeric IPv4 address, port and validated key. Credentials stay off the
+   command line, environment, disk configuration and logs. Status and stop
+   messages use fixed one-byte codes. The controller forwards readiness
+   only after the tunnel's TCP and UDP checks.
+5. Send or drop the shutdown sender and await `run`. Pipe loss, malformed
+   commands and parent exit request cooperative shutdown. The bootstrap
+   waits for the dedicated process to exit and removes only its two files
+   and empty directory. A timeout or cleanup error means teardown is
+   unconfirmed. Blocking Windows calls can delay shutdown.
+
+## Recovery
+
+If a session crashed, follow [network recovery](../tunnel/README.md#activation-and-recovery)
+before reconnecting. Windows may retain the driver package. A surviving
+`Program Files\Waymesh` directory blocks a new session. Have an administrator
+confirm that both helpers have exited and inspect the directory, owner,
+permissions and hashes. The expected files are the exact packaged `vpn.exe`
+and pinned `wintun.dll`. Remove only confirmed leftovers and the empty
+directory. Leave unexpected entries, links or unrelated installations intact.
+
+## Checks
+
+Use the workspace root in an isolated Linux Docker container with Rust 1.96.0,
+prefetched dependencies, MinGW and the Windows GNU target installed.
+
+```sh
+cargo fmt -p waymesh-worker --check
+cargo test --locked --offline -p waymesh-worker
+cargo clippy --locked --offline -p waymesh-worker --all-targets -- -D warnings
+cargo clippy --locked --offline -p waymesh-worker --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+```
+
+Tests inject in-memory streams and fake sessions. Cross-compilation checks
+Windows bindings only. UAC approval and cancellation, OS pipe permissions,
+staging conflicts, real driver startup and shutdown after parent loss require
+separate validation on a disposable Windows machine.

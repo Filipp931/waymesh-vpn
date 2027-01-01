@@ -1,0 +1,37 @@
+[package]
+name = "waymesh-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+waymesh-link = { path = "../link" }
+tokio.workspace = true
+thiserror.workspace = true
+secrecy.workspace = true
+zeroize.workspace = true
+
+[build-dependencies]
+sha2 = "0.10"
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+waymesh-tunnel = { path = "../tunnel" }
+sha2 = "0.10"
+uuid.workspace = true
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

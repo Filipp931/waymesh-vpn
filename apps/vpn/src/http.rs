@@ -27,6 +27,7 @@ use crate::{
 
 #[derive(Clone)]
 pub struct App {
+    pub vps: crate::vps::Runtime,
     control: Arc<Mutex<Control>>,
     // Reject overload instead of unbounded queuing on the blocking pool.
     work: Arc<Semaphore>,
@@ -36,6 +37,34 @@ pub struct App {
 }
 
 impl App {
+    pub(crate) fn new(control: Control, public_origin: Option<String>) -> Self {
+        Self {
+            vps: crate::vps::Runtime::default(),
+            control: Arc::new(Mutex::new(control)),
+            work: Arc::new(Semaphore::new(8)),
+            login: Arc::new(Semaphore::new(1)),
+            guests: Arc::new(StdMutex::new(GuestBudget {
+                start: Instant::now(),
+                used: 0,
+            })),
+            public_origin,
+        }
+    }
+
+    // Completion of an accepted operation must not compete with new requests
+    // for a permit. The VPS operation lock bounds this to one writer.
+    pub async fn complete<T, F>(&self, action: F) -> Result<T, Failure>
+    where
+        F: FnOnce(&mut Control) -> waymesh_access::Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let mut control = self.control.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || action(&mut control))
+            .await
+            .map_err(|_| Error::Storage)?
+            .map_err(Into::into)
+    }
+
     pub async fn run<T, F>(&self, action: F) -> Result<axum::Json<T>, Failure>
     where
         F: FnOnce(&mut Control, i64) -> Result<T, Failure> + Send + 'static,
@@ -92,6 +121,7 @@ async fn index() -> Response {
     let nonce = Uuid::new_v4().simple().to_string();
     let page = include_str!("../ui/index.html")
         .replace("/* Device flow */", include_str!("../ui/invite.js"))
+        .replace("/* VPS flow */", include_str!("../ui/vps.js"))
         .replace("<script>", &format!("<script nonce=\"{nonce}\">"));
     let csp = format!(
         "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; \
@@ -213,16 +243,7 @@ pub async fn serve(
     ready: impl FnOnce(&str),
 ) -> Result<(), Box<dyn std::error::Error>> {
     let guest = public_origin.as_deref().map(Origin::guest).transpose()?;
-    let app = App {
-        control: Arc::new(Mutex::new(control)),
-        work: Arc::new(Semaphore::new(8)),
-        login: Arc::new(Semaphore::new(1)),
-        guests: Arc::new(StdMutex::new(GuestBudget {
-            start: Instant::now(),
-            used: 0,
-        })),
-        public_origin,
-    };
+    let app = App::new(control, public_origin);
     let local = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let addr = local.local_addr()?;
     let authority = if addr.port() == 80 {
