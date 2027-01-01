@@ -16,6 +16,9 @@ use waymesh_link::{Endpoint, Method};
 
 use super::*;
 
+#[cfg(target_os = "linux")]
+mod transactions;
+
 pub(super) fn binary() -> Vec<u8> {
     let mut image = vec![0; 64];
     image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
@@ -140,6 +143,8 @@ enum Reply {
     TimedOut,
     Inspect,
     Packages,
+    Access,
+    Key,
 }
 
 #[derive(Clone)]
@@ -201,6 +206,8 @@ impl server::Handler for Fixture {
         let script = match *self.reply.lock().unwrap() {
             Reply::Inspect => Script::Preflight,
             Reply::Packages => Script::Packages,
+            Reply::Access => Script::Access,
+            Reply::Key => Script::OwnerKey,
             _ => Script::Relay,
         };
         assert!(data == ssh::command(script).as_bytes());
@@ -251,6 +258,12 @@ impl server::Handler for Fixture {
             )?;
         } else if matches!(reply, Reply::Packages) && self.received == b"packages 0 iproute2\n" {
             session.data(channel, b"installed\n".as_slice())?;
+        } else if matches!(reply, Reply::Access) && self.received.is_empty() {
+            session.data(channel, b"0\n".as_slice())?;
+        } else if matches!(reply, Reply::Key)
+            && self.received == format!("{}\n", self.user_key.to_openssh().unwrap()).as_bytes()
+        {
+            session.data(channel, b"added\n".as_slice())?;
         } else if self.received == *self.expected || matches!(reply, Reply::WrongAction) {
             session.data(channel, b"created\n".as_slice())?;
         } else if self.received == format!("remove {}\n", self.id.simple()).as_bytes() {
@@ -301,7 +314,7 @@ async fn verifies_host_before_authentication_and_streams_only_over_stdin() {
     server_config.auth_rejection_time = Duration::ZERO;
     let settings = Arc::new(server_config);
     let task = tokio::spawn(async move {
-        for _ in 0..14 {
+        for _ in 0..16 {
             let (socket, _) = listener.accept().await.unwrap();
             if let Ok(session) = server::run_stream(settings.clone(), socket, fixture.clone()).await
             {
@@ -375,5 +388,16 @@ async fn verifies_host_before_authentication_and_streams_only_over_stdin() {
         let req = Request::install(id, ssh_address(22), 9001, &config, &image).unwrap();
         assert_eq!(ssh::run(&target, req).await, expected);
     }
+    *reply.lock().unwrap() = Reply::Access;
+    assert_eq!(
+        ssh::exchange(&target, access::access_request())
+            .await
+            .unwrap(),
+        b"0\n"
+    );
+    *reply.lock().unwrap() = Reply::Key;
+    let owner_key = format!("{} owner@test", user.public_key().to_openssh().unwrap());
+    let req = access::key_request(&owner_key).unwrap();
+    assert_eq!(ssh::exchange(&target, req).await.unwrap(), b"added\n");
     task.await.unwrap();
 }

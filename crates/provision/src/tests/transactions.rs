@@ -1,6 +1,6 @@
 //! Exercise the real shell transaction with all paths confined to a fresh tree.
 //! No relay, init process, firewall or listener is started.
-use super::{
+use crate::{
     Firewall, Os, PortRequest, PortState, Preflight, Request, Uuid, preflight,
     tests::{binary, configuration, ssh_address},
 };
@@ -51,7 +51,10 @@ impl Tree {
         let script = script
             .replace(
                 "\nroot=\n",
-                &format!("\n{}\n", include_str!("mock.sh").replace("\r\n", "\n")),
+                &format!(
+                    "\n{}\n",
+                    include_str!("../../tests/fixtures/mock.sh").replace("\r\n", "\n")
+                ),
             )
             .replace("$EUID == 0", "! -e no-root");
         let mut child = Command::new("/bin/bash")

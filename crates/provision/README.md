@@ -39,6 +39,38 @@ Keep the exit pending after checking the local listeners. Install the entry
 separately, then probe through the entry to the exit. A failed probe can
 only roll back the newly created entry. Preserve the exit for another try.
 
+## Owner SSH access
+
+`check_access` verifies the host pin, authenticates and runs only
+`/usr/bin/id -u`. It requires UID 0. No relay or package is needed.
+
+Use `add_owner_key` only after explicit approval to grant persistent root
+access on this server. It takes one standard OpenSSH `ssh-ed25519` public
+key without options. A short optional user@host comment is discarded.
+Only the validated canonical key travels over SSH stdin. The operation
+never generates a key, edits sshd settings or disables existing logins.
+
+This optional operation requires Python 3, OpenSSH sshd and ssh-keygen
+on the VPS. It installs no tools. The server must use the standard sshd
+configuration file and root home. The check uses
+[`sshd -T -C`](https://man.openbsd.org/sshd.8) for the current connection.
+Use manual administration for custom daemon arguments, managed access,
+additional [key sources](https://man.openbsd.org/sshd_config.5),
+key options, ACLs or nonstandard paths. Root must own `/root` and
+`/root/.ssh` with mode 0700 and `authorized_keys` with mode 0600.
+Missing SSH directory and file are created privately. Existing permissions
+and entries are preserved. Links and conflicting or unparseable records are
+refused. The file limit is 256 KiB and 512 plain keys.
+
+An exclusive advisory lock serializes cooperating edits. Avoid concurrent
+administrative changes. The script checks fingerprints, appends at most one
+line and verifies the result. A repeated key returns `Unchanged`. An interrupted
+operation can leave a newly created directory, an empty file or an incomplete
+append. Inspect the file before retrying an unconfirmed update. Verify a fresh
+login using the corresponding private key separately. Keep the existing
+login available. To revoke access, remove the exact public key manually
+from the server after confirming another login works.
+
 ## Local checks and packages
 
 The read-only script inspects up to 16 selected ports and suggests at most
@@ -111,7 +143,9 @@ cargo clippy --locked -p waymesh-link -p waymesh-provision --all-targets -- -D w
 cargo test --locked -p waymesh-link -p waymesh-provision -p waymesh-relay
 ```
 
-The SSH fixture uses ephemeral loopback keys and sockets. Linux transaction
+The SSH fixture uses ephemeral loopback keys and sockets. Owner key tests
+use a temporary home, synthetic sshd policy output, Python 3 and the system
+ssh-keygen. The test UID must have a local account entry. Linux transaction
 tests use the production shell scripts in a temporary tree with mock root,
 systemd, firewall, socket and package commands. They cover inactive services,
 stale socket owners, competing locks, low disk space, narrow UFW rules,

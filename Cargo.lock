@@ -3915,6 +3915,7 @@ dependencies = [
 name = "waymesh-provision"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek 3.0.0",
  "rand 0.10.5",
  "russh",
  "secrecy",

@@ -1,9 +1,11 @@
 //! Pinned SSH checks and installation of one or more relays on a Linux VPS.
 #![forbid(unsafe_code)]
 
+mod access;
 mod preflight;
 mod ssh;
 
+pub use access::{add_owner_key, check_access};
 pub use preflight::{
     Firewall, Os, PortReport, PortRequest, PortState, Preflight, install_dependencies, preflight,
 };
@@ -48,6 +50,20 @@ pub enum Error {
     Connection,
     #[error("Root login failed. Check the password or unencrypted SSH key and SSH policy.")]
     Login,
+    #[error(
+        "Use one OpenSSH ssh-ed25519 public key without options. An optional short user@host comment is discarded."
+    )]
+    PublicKey,
+    #[error(
+        "Cannot confirm safe root key storage or OpenSSH policy. Check /root/.ssh/authorized_keys manually."
+    )]
+    KeyPolicy,
+    #[error(
+        "Adding a key requires Python 3, OpenSSH sshd and ssh-keygen on the VPS. No packages were installed."
+    )]
+    KeyTools,
+    #[error("SSH key update unconfirmed. Inspect /root/.ssh/authorized_keys before retrying.")]
+    KeyUpdate,
     #[error("Invalid installation ID, relay port, key or Linux x86-64 executable.")]
     Input,
     #[error("Requires root on Debian 12+ or Ubuntu 24.04+ x86-64 with systemd and iproute2.")]
@@ -146,6 +162,8 @@ struct Request<'a> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Script {
+    Access,
+    OwnerKey,
     Relay,
     Preflight,
     Packages,
@@ -154,6 +172,8 @@ enum Script {
 impl Script {
     fn body(self) -> String {
         let action = match self {
+            Self::Access => return "exec /usr/bin/id -u".to_owned(),
+            Self::OwnerKey => return include_str!("owner_key.py").replace("\r\n", "\n"),
             Self::Relay => include_str!("install.sh"),
             Self::Preflight => include_str!("preflight.sh"),
             Self::Packages => include_str!("packages.sh"),
@@ -242,6 +262,3 @@ fn check_peer(host: IpAddr, peer: Ipv4Addr) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(all(test, target_os = "linux"))]
-mod transactions;

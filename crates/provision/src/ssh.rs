@@ -164,10 +164,19 @@ async fn transact(
 }
 
 pub(super) fn command(script: Script) -> String {
+    if script == Script::Access {
+        return script.body();
+    }
     // All command text is shipped with this crate. Normalize Windows checkouts.
-    let script = script.body().replace('\'', "'\\''");
+    let body = script.body().replace('\'', "'\\''");
+    if script == Script::OwnerKey {
+        return format!(
+            r#"test -x /usr/bin/python3 && test -x /usr/sbin/sshd && test -x /usr/bin/ssh-keygen || exit 52
+exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C SSH_CONNECTION="$SSH_CONNECTION" /usr/bin/timeout -k 2 20 /usr/bin/python3 -I -S -B -c '{body}'"#
+        );
+    }
     format!(
-        "exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /usr/bin/timeout -k 15 120 /bin/bash -c '{script}'"
+        "exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /usr/bin/timeout -k 15 120 /bin/bash -c '{body}'"
     )
 }
 
@@ -186,10 +195,12 @@ async fn execute(
     let (mut reader, writer) = channel.split();
     // Send only metadata until the pinned installer requests a fresh upload.
     // A retry can verify the exact files without sending either file again.
-    writer
-        .data(request.header.as_bytes())
-        .await
-        .map_err(|_| Error::Remote)?;
+    if !request.header.is_empty() {
+        writer
+            .data(request.header.as_bytes())
+            .await
+            .map_err(|_| Error::Remote)?;
+    }
     let install = !request.binary.is_empty();
     if !install {
         writer.eof().await.map_err(|_| Error::Remote)?;
@@ -237,6 +248,11 @@ async fn execute(
         }
     }
     match (status, output.as_slice()) {
+        (Some(0), b"0\n") if request.script == Script::Access => Ok(output),
+        (Some(0), b"added\n" | b"unchanged\n") if request.script == Script::OwnerKey => Ok(output),
+        (Some(50), _) if request.script == Script::OwnerKey => Err(Error::KeyPolicy),
+        (Some(52), _) if request.script == Script::OwnerKey => Err(Error::KeyTools),
+        _ if request.script == Script::OwnerKey => Err(Error::KeyUpdate),
         (Some(0), _) if request.script == Script::Preflight => Ok(output),
         (Some(0), b"installed\n") if request.script == Script::Packages => Ok(output),
         (Some(0), b"upload\ncreated\n") if install && sent == Some(true) => Ok(output),
