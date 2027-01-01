@@ -44,7 +44,7 @@ pub use store::Vault;
 pub(crate) use store::saved_relay;
 use store::{Identity, Measurement, Prepared, Role};
 
-const RELAY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/relay.bin"));
+static RELAY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/relay.bin"));
 static RELAY_DIGEST: LazyLock<[u8; 32]> = LazyLock::new(|| Sha256::digest(RELAY).into());
 type Reply = Result<Json<Value>, Failure>;
 
