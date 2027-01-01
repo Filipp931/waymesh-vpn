@@ -221,6 +221,20 @@ body:has(dialog[open]){overflow:hidden}
 .vpn details[open] summary{margin-bottom:13px}
 .vpn form .primary{padding:12px}
 .vpn .pin{display:block;background:var(--panel);user-select:all;word-break:break-all}
+.vpn .setup form{align-content:start;gap:12px}
+.vpn .setup-actions{justify-content:center;gap:5px}
+.vpn .setup-actions:empty{display:none}
+.vpn .setup label.row{flex-wrap:nowrap;align-items:flex-start;font-size:13px}
+.vpn .setup label.row input{margin-top:1px}
+.vpn .inspection,.vpn .packages{gap:10px;font-size:13px}
+.vpn .inspection .split{gap:4px}
+.vpn .inspection button{font-size:13px}
+.vpn .facts,.vpn .sockets{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 10px;padding:12px 13px;border:1px solid var(--border);border-radius:11px;background:var(--panel)}
+.vpn .facts .row{gap:6px;flex-wrap:nowrap}
+.vpn .facts .row:not(.error) svg{color:var(--accent)}
+.vpn .sockets{grid-template-columns:1fr 1.7fr 1.8fr;align-items:center;font-variant-numeric:tabular-nums;background:var(--surface)}
+.vpn .packages{background:var(--panel)}
+.vpn .draft .unfinished{background:var(--panel);color:var(--fg);border:1px solid var(--border)}
 .vpn .work{padding:12px 16px;border-radius:12px;background:var(--tint);color:var(--accent)}
 .vpn .work svg{animation:vpn-turn 1.6s linear infinite}
 .vpn:has(.relays){width:min(100%,1170px)}
@@ -292,6 +306,12 @@ body:has(dialog[open]){overflow:hidden}
  .vpn .plan-line{gap:5px;grid-template-columns:75px minmax(0,1fr) 32px}
  .vpn .plan-line :is(input,select){font-size:12px;padding-inline:3px}
  .vpn .setup{grid-template-columns:minmax(0,1fr)}
+ .vpn .setup aside,.vpn .setup form{gap:10px}
+ .vpn .setup .item{padding:10px}
+ .vpn .setup .item:has(>div:nth-of-type(4)){max-height:142px;overflow:auto}
+ .vpn .inspection .facts,.vpn .inspection .sockets{padding:10px;gap:8px;font-size:12px}
+ .vpn .setup-actions button{font-size:13px;padding:6px}
+ .vpn .inspection .ghost{padding:4px}
  .vpn .steps{display:flex;flex-wrap:wrap;font-size:12px;gap:9px;margin:0}
  .vpn .steps li{gap:4px}
  .vpn .steps span{width:20px;height:20px}
@@ -414,7 +434,7 @@ async function api(path,body,token=session){
  const epoch=ownerEpoch;
  const headers={'Content-Type':'application/json'};
  if(token&&!['claim','preview','profile','login'].includes(path))headers.Authorization='Bearer '+token;
- const deadline=path==='vps/batch'?700000:path.startsWith('vps/')?400000:path==='vps'?8000:30000;
+ const deadline=path==='vps/batch'?700000:path==='vps/install'?580000:path.startsWith('vps/')?400000:path==='vps'?8000:30000;
  const res=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers,body:JSON.stringify(body),cache:'no-store',redirect:'error',credentials:'omit',signal:AbortSignal.timeout(deadline)});
  const data=await res.json().catch(()=>{
   // A dropped response can still have a 200 header. Never treat a partial
@@ -935,6 +955,8 @@ async function submit(kind,v){
 const toggle=(array,value)=>array.includes(value)?array.filter(x=>x!==value):[...array,value];
 async function logout(){
  const epoch=ownerEpoch;
+ // Stop any follow-up SSH or Connect request while sign-out is in flight.
+ vpnPage.leave();
  try{await api('logout',{})}finally{if(epoch===ownerEpoch)reset()}
 }
 function act(action,value){

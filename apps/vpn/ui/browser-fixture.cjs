@@ -46,7 +46,31 @@ async function fixture(t,configure){
  await p.goto(origin);
  await find('[name=password]').fill(password);
  await submit();
- await find('nav').waitFor();
+ // Real owner login unlocks the vault. Allow the same startup budget as
+ // the server when several debug builds derive keys in parallel.
+ await find('nav').waitFor({timeout:15000});
  return {p,origin,password,browser,find,click,submit,until,share,fits,errors};
 }
-module.exports={fixture};
+// Model only the local checkpoint. SSH requests stay intercepted by each test.
+function savedSetup(state,input){
+ const {replace_id,...plan}=input;
+ assert.deepEqual(Object.keys(plan).sort(),['channels','fingerprint','server','setup','ssh_port']);
+ assert.deepEqual(Object.keys(plan.setup).sort(),['batch','device','role',
+  ...(plan.setup.role==='entry'?['exit_id']:plan.setup.role==='exit'?['source']:[])].sort());
+ for(const channel of plan.channels)assert.deepEqual(Object.keys(channel).sort(),['method','port']);
+ state.drafts??=[];
+ if(replace_id){
+  assert.ok(state.drafts.some(d=>d.id===replace_id&&d.setup));
+  state.drafts=state.drafts.filter(d=>d.id!==replace_id);
+ }
+ const id=crypto.randomUUID();
+ state.drafts.push({...plan,id});
+ return {id};
+}
+function activateSetup(state,input){
+ if(input.setup_id){
+  assert.ok(state.drafts.some(d=>d.id===input.setup_id&&d.setup));
+  state.drafts=state.drafts.filter(d=>d.id!==input.setup_id);
+ }else assert.ok(input.resume_id);
+}
+module.exports={fixture,savedSetup,activateSetup};

@@ -1,4 +1,5 @@
 //! Live operations are mounted on the local owner router only.
+mod plans;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -6,7 +7,7 @@ mod worker;
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
@@ -21,8 +22,9 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
     sync::{Mutex, OwnedMutexGuard},
     time::timeout,
@@ -40,9 +42,10 @@ use crate::{
 };
 pub use store::Vault;
 pub(crate) use store::saved_relay;
-use store::{Identity, Measurement};
+use store::{Identity, Measurement, Prepared, Role};
 
 const RELAY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/relay.bin"));
+static RELAY_DIGEST: LazyLock<[u8; 32]> = LazyLock::new(|| Sha256::digest(RELAY).into());
 type Reply = Result<Json<Value>, Failure>;
 
 #[derive(Default, Clone)]
@@ -55,8 +58,12 @@ pub fn router() -> Router<App> {
     Router::new()
         .route("/vps", get(state))
         .route("/vps/discover", post(discover))
+        .route("/vps/save-plan", post(save_plan))
+        .route("/vps/preflight", post(inspect::check))
+        .route("/vps/dependencies", post(inspect::dependencies))
         .route("/vps/install", post(install))
         .route("/vps/batch", post(batch))
+        .route("/vps/forget-plan", post(forget_plan))
         .route("/vps/remove", post(remove))
         .route("/vps/probe", post(probe))
         .route("/vps/connect", post(connect))
@@ -88,6 +95,9 @@ async fn limit(request: Request, next: Next) -> Result<Response, Failure> {
     // bounded install, probe and rollback. Never interrupt cleanup.
     let seconds = if parts.uri.path().ends_with("/vps/batch") {
         670
+    } else if parts.uri.path().ends_with("/vps/install") {
+        // A fresh inventory, deployment and a possible rollback.
+        550
     } else {
         390
     };
@@ -132,11 +142,16 @@ impl App {
 }
 
 async fn state(State(app): State<App>, owner: Bearer) -> Reply {
-    let installations = app.owner(owner, |ctl, _| Ok(store::list(&ctl.db)?)).await?;
+    let (installations, drafts) = app
+        .owner(owner, |ctl, _| {
+            Ok((store::list(&ctl.db)?, plans::public(&ctl.db)?))
+        })
+        .await?;
     let worker = app.vps.worker.0.lock().await;
     let mut snapshot = json!(&*worker);
     snapshot["busy"] = json!(app.vps.operation.try_lock().is_err());
     snapshot["installations"] = Value::Array(installations);
+    snapshot["drafts"] = Value::Array(drafts);
     snapshot["relay_available"] = json!(!RELAY.is_empty());
     snapshot["worker_available"] = json!(waymesh_worker::available());
     Ok(Json(snapshot))
@@ -203,6 +218,22 @@ macro_rules! object_only {
     };
 }
 
+mod inspect;
+
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    #[default]
+    Direct,
+    Entry,
+    Exit,
+}
+
+fn kind<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Kind, D::Error> {
+    use serde::de::IntoDeserializer;
+    Kind::deserialize(String::deserialize(input)?.into_deserializer())
+}
+
 #[derive(Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 struct Install {
@@ -211,6 +242,12 @@ struct Install {
     port: u16,
     #[serde(default)]
     method: Method,
+    #[serde(default, deserialize_with = "kind")]
+    role: Kind,
+    source: Option<Ipv4Addr>,
+    exit_id: Option<Uuid>,
+    setup_id: Option<Uuid>,
+    resume_id: Option<Uuid>,
     fingerprint: String,
     device: bool,
     password: Option<String>,
@@ -234,8 +271,44 @@ struct Batch {
     password: Option<String>,
     private_key: Option<String>,
     channels: Vec<Channel>,
+    setup_id: Option<Uuid>,
+    resume_id: Option<Uuid>,
+    #[serde(skip)]
+    route: (Kind, Option<Ipv4Addr>, Option<Uuid>),
 }
 
+#[derive(Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct SavePlan {
+    server: Ipv4Addr,
+    ssh_port: u16,
+    fingerprint: String,
+    channels: Vec<Channel>,
+    setup: Settings,
+    replace_id: Option<Uuid>,
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct Settings {
+    device: bool,
+    batch: bool,
+    #[serde(deserialize_with = "kind")]
+    role: Kind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<Ipv4Addr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_id: Option<Uuid>,
+}
+
+impl Serialize for Settings {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Settings::serialize(self, serializer)
+    }
+}
+
+object_only!(Settings);
+object_only!(SavePlan);
 object_only!(Install);
 object_only!(Batch);
 object_only!(Channel);
@@ -249,6 +322,9 @@ impl From<Install> for Batch {
             device: input.device,
             password: input.password,
             private_key: input.private_key,
+            route: (input.role, input.source, input.exit_id),
+            setup_id: input.setup_id,
+            resume_id: input.resume_id,
             channels: vec![Channel {
                 port: input.port,
                 method: input.method,
@@ -275,46 +351,117 @@ fn credential(password: Option<String>, key: Option<String>) -> Result<Credentia
     }
 }
 
+fn ssh_target(
+    server: Ipv4Addr,
+    ssh_port: u16,
+    fingerprint: String,
+    password: Option<String>,
+    private_key: Option<String>,
+) -> Result<Target, Failure> {
+    let credential = credential(password, private_key)?;
+    check_host(server, ssh_port, &fingerprint)?;
+    Ok(Target {
+        address: SocketAddr::from((server, ssh_port)),
+        fingerprint,
+        credential,
+    })
+}
+
+fn check_host(server: Ipv4Addr, ssh_port: u16, fingerprint: &str) -> Result<(), Failure> {
+    check_server(server)?;
+    if ssh_port == 0
+        || fingerprint.len() != 50
+        || !fingerprint
+            .strip_prefix("SHA256:")
+            .is_some_and(|s| STANDARD_NO_PAD.decode(s).is_ok_and(|b| b.len() == 32))
+    {
+        return Err(Error::Invalid.into());
+    }
+    Ok(())
+}
+
+fn check_source(server: Ipv4Addr, source: Ipv4Addr) -> Result<(), Failure> {
+    if !waymesh_link::public_ipv4(server) || !waymesh_link::public_ipv4(source) || source == server
+    {
+        return Err(Error::Invalid.into());
+    }
+    check_server(source)
+}
+
 impl Batch {
     fn split(self, batch: bool) -> Result<(Vec<Identity>, Target), Failure> {
-        let credential = credential(self.password, self.private_key)?;
-        check_server(self.server)?;
+        let target = ssh_target(
+            self.server,
+            self.ssh_port,
+            self.fingerprint,
+            self.password,
+            self.private_key,
+        )?;
+        let settings = Settings {
+            device: self.device,
+            batch,
+            role: self.route.0,
+            source: self.route.1,
+            exit_id: self.route.2,
+        };
+        let ids = settings.identities(
+            self.server,
+            self.ssh_port,
+            &target.fingerprint,
+            self.channels,
+        )?;
+        Ok((ids, target))
+    }
+}
+
+impl Settings {
+    fn identities(
+        self,
+        server: Ipv4Addr,
+        ssh_port: u16,
+        fingerprint: &str,
+        channels: Vec<Channel>,
+    ) -> Result<Vec<Identity>, Failure> {
+        let batch = self.batch;
+        let role = match (self.role, self.source, self.exit_id) {
+            (Kind::Direct, None, None) => Role::Direct,
+            (Kind::Entry, None, Some(exit_id))
+                if !batch && !exit_id.is_nil() && waymesh_link::public_ipv4(server) =>
+            {
+                Role::Entry { exit_id }
+            }
+            (Kind::Exit, Some(source), None) if !batch && !self.device => {
+                check_source(server, source)?;
+                Role::Exit {
+                    source,
+                    entry_id: None,
+                }
+            }
+            _ => return Err(Error::Invalid.into()),
+        };
         let mut ports = std::collections::HashSet::new();
-        if self.ssh_port == 0
-            || (batch && self.device)
-            || !(1..=16).contains(&self.channels.len())
-            || self
-                .channels
+        if (batch && self.device)
+            || (!batch && channels.len() != 1)
+            || !(1..=16).contains(&channels.len())
+            || channels
                 .iter()
-                .any(|c| c.port < 1024 || c.port == self.ssh_port || !ports.insert(c.port))
-            || self.fingerprint.len() != 50
-            || !self
-                .fingerprint
-                .strip_prefix("SHA256:")
-                .is_some_and(|s| STANDARD_NO_PAD.decode(s).is_ok_and(|b| b.len() == 32))
+                .any(|c| c.port < 1024 || c.port == ssh_port || !ports.insert(c.port))
         {
             return Err(Error::Invalid.into());
         }
-        let target = Target {
-            address: SocketAddr::from((self.server, self.ssh_port)),
-            fingerprint: self.fingerprint.clone(),
-            credential,
-        };
-        Ok((
-            self.channels
-                .into_iter()
-                .map(|channel| Identity {
-                    id: Uuid::new_v4(),
-                    server: self.server,
-                    ssh_port: self.ssh_port,
-                    port: channel.port,
-                    method: channel.method,
-                    fingerprint: self.fingerprint.clone(),
-                    device: self.device,
-                })
-                .collect(),
-            target,
-        ))
+        Ok(channels
+            .into_iter()
+            .map(|channel| Identity {
+                id: Uuid::new_v4(),
+                server,
+                ssh_port,
+                port: channel.port,
+                method: channel.method,
+                fingerprint: fingerprint.to_owned(),
+                device: self.device,
+                role,
+            })
+            .collect())
     }
 }
 
@@ -332,6 +479,42 @@ async fn batch(State(app): State<App>, owner: Bearer, Json(input): Json<Batch>) 
     setup(app, owner, input, true).await
 }
 
+// This local checkpoint is separate from the read-only SSH inventory. Its
+// schema cannot accept login credentials, package consent or a connect flag.
+async fn save_plan(State(app): State<App>, owner: Bearer, Json(input): Json<SavePlan>) -> Reply {
+    let (_guard, token) = app
+        .exclusive(owner, |_, token| Ok(SecretString::from(token.to_owned())))
+        .await?;
+    app.vps.worker.idle().await?;
+    check_host(input.server, input.ssh_port, &input.fingerprint)?;
+    let mut ids = input.setup.identities(
+        input.server,
+        input.ssh_port,
+        &input.fingerprint,
+        input.channels,
+    )?;
+    let id = app
+        .complete(move |ctl| {
+            ctl.access
+                .list_groups(token.expose_secret(), crate::control::now()?)?;
+            let (ports, _) = preflight(ctl, token.expose_secret(), &mut ids)?;
+            if ports.iter().any(|port| port.id.is_some()) {
+                return Err(Error::Conflict);
+            }
+            plans::save_setup(&mut ctl.db, &ids, input.setup, input.replace_id)
+        })
+        .await?;
+    Ok(Json(json!({"id": id})))
+}
+
+async fn forget_plan(State(app): State<App>, owner: Bearer, Json(Id { id }): Json<Id>) -> Reply {
+    let (_guard, ()) = app.exclusive(owner, |_, _| Ok(())).await?;
+    app.vps.worker.idle().await?;
+    app.complete(move |ctl| plans::forget(&mut ctl.db, id))
+        .await?;
+    ok()
+}
+
 async fn setup(app: App, owner: Bearer, input: Batch, batch: bool) -> Reply {
     let deadline = batch.then(|| Instant::now() + Duration::from_secs(300));
     let (guard, token) = app
@@ -344,25 +527,27 @@ async fn setup(app: App, owner: Bearer, input: Batch, batch: bool) -> Reply {
             "This build has no Linux relay payload.",
         ));
     }
+    let resume_id = input.resume_id;
+    let setup_id = input.setup_id;
     let (mut identities, target) = input.split(batch)?;
-    let (identities, token) = app
+    let (identities, token, ports, saved, draft) = app
         .complete(move |ctl| {
-            preflight(ctl, token.expose_secret(), &mut identities)?;
-            Ok((identities, token))
+            let (ports, saved) = preflight(ctl, token.expose_secret(), &mut identities)?;
+            let draft =
+                plans::for_install(&ctl.db, &identities, &ports, batch, resume_id, setup_id)?;
+            Ok((identities, token, ports, saved, draft))
         })
         .await?;
-    // Check an input typo before reserving this address. The authenticated
-    // SSH connection independently pins this exact fingerprint again.
-    if waymesh_provision::discover(target.address)
+    // Never trust a snapshot supplied by the UI. The library pins the host
+    // before each login and rechecks ownership and ports under a remote lock.
+    let mut report = waymesh_provision::preflight(&target, &ports, RELAY.len())
         .await
-        .map_err(remote)?
-        != target.fingerprint
-    {
-        return Err(remote(waymesh_provision::Error::HostKey));
-    }
+        .map_err(remote)?;
+    inspect::protect(&mut report, &saved);
+    inspect::require_ready(&report).map_err(remote)?;
     detached(async move {
         let _guard = guard;
-        run_channels(&app, token, identities, target, deadline, deploy).await
+        run_channels(&app, token, identities, target, deadline, draft, deploy).await
     })
     .await
 }
@@ -371,11 +556,20 @@ fn preflight(
     ctl: &Control,
     token: &str,
     identities: &mut [Identity],
-) -> waymesh_access::Result<()> {
+) -> waymesh_access::Result<(Vec<waymesh_provision::PortRequest>, store::Saved)> {
+    let mut ports = Vec::with_capacity(identities.len());
+    let first = identities.first().ok_or(Error::Invalid)?;
+    let saved = ctl.vault.host(
+        &ctl.db,
+        token,
+        first.server,
+        first.ssh_port,
+        &first.fingerprint,
+    )?;
     for identity in identities {
-        ctl.vault.existing(&ctl.db, token, identity)?;
+        ports.push(ctl.vault.port_request(&ctl.db, token, identity)?);
     }
-    Ok(())
+    Ok((ports, saved))
 }
 
 // Keep each completed result durable even if a later deployment fails. Never
@@ -386,8 +580,28 @@ async fn run_channels(
     identities: Vec<Identity>,
     target: Target,
     deadline: Option<Instant>,
-    mut deploy: impl AsyncFnMut(&Target, Uuid, &Endpoint) -> Deployment,
+    draft: Option<plans::Draft>,
+    mut deploy: impl AsyncFnMut(&Target, Uuid, &Prepared) -> Deployment,
 ) -> Reply {
+    // A restart before the first reservation must still retain the order,
+    // ports and methods. The draft carries neither SSH secrets nor relay keys.
+    let mut single_setup = None;
+    let draft_id = if let Some(draft) = draft {
+        if deadline.is_none() {
+            single_setup = Some(draft.id);
+        }
+        let session = token.clone();
+        Some(
+            app.complete(move |ctl| {
+                ctl.access
+                    .list_groups(session.expose_secret(), crate::control::now()?)?;
+                draft.start(&mut ctl.db)
+            })
+            .await?,
+        )
+    } else {
+        None
+    };
     let mut results = Vec::new();
     let mut stop = None;
     for identity in identities {
@@ -404,18 +618,20 @@ async fn run_channels(
                 if deadline.is_some_and(|until| Instant::now() >= until) {
                     return Ok(None);
                 }
-                ctl.vault.prepare(&mut ctl.db, token, identity).map(Some)
+                ctl.vault
+                    .reserve_planned(&mut ctl.db, token, identity, single_setup)
+                    .map(Some)
             })
             .await?
         };
-        let Some((id, endpoint)) = prepared else {
+        let Some((id, plan)) = prepared else {
             let message = *stop.get_or_insert("Skipped after the five-minute setup window.");
             results.push(json!({"id":null,"port":port,"method":method,
                 "status":"failed","error":message,
                 "probe_ms":null,"probed_at":null}));
             continue;
         };
-        let outcome = deploy(&target, id, &endpoint).await;
+        let outcome = deploy(&target, id, &plan).await;
         if outcome.halt {
             stop = Some("Skipped after a host or cleanup failure.");
         }
@@ -432,6 +648,12 @@ async fn run_channels(
             return Ok(Json(json!({"id":id})));
         }
         results.push(record.public());
+    }
+    if let Some(id) = draft_id
+        && results.iter().all(|r| r["status"] == "ready")
+    {
+        app.complete(move |ctl| plans::forget(&mut ctl.db, id))
+            .await?;
     }
     Ok(Json(json!({"results":results})))
 }
@@ -487,18 +709,21 @@ async fn measure(endpoint: &Endpoint) -> (Result<(), waymesh_link::Error>, Optio
     )
 }
 
-async fn deploy(target: &Target, id: Uuid, endpoint: &Endpoint) -> Deployment {
-    let Ok(config) = endpoint.config_json() else {
-        return Deployment::refused(waymesh_provision::Error::Input);
+async fn deploy(target: &Target, id: Uuid, plan: &Prepared) -> Deployment {
+    let result = if plan.verify_only {
+        waymesh_provision::verify_installed(target, id, plan.endpoint.port, &plan.config, RELAY)
+            .await
+    } else {
+        waymesh_provision::install(target, id, plan.endpoint.port, &plan.config, RELAY).await
     };
-    let installation =
-        match waymesh_provision::install(target, id, endpoint.port, &config, RELAY).await {
-            Ok(status) => status,
-            Err(error) => return Deployment::refused(error),
-        };
+    let installation = match result {
+        Ok(status) => status,
+        Err(error) => return Deployment::refused(error),
+    };
     verify_installation(
         installation,
-        || measure(endpoint),
+        plan.exit,
+        || measure(&plan.endpoint),
         tokio::time::sleep,
         || waymesh_provision::uninstall(target, id),
     )
@@ -507,6 +732,7 @@ async fn deploy(target: &Target, id: Uuid, endpoint: &Endpoint) -> Deployment {
 
 async fn verify_installation<M, W, F>(
     installation: InstallStatus,
+    exit: bool,
     mut measure: impl FnMut() -> M,
     wait: impl FnOnce(Duration) -> W,
     rollback: impl FnOnce() -> F,
@@ -517,6 +743,12 @@ where
     F: Future<Output = Result<(), waymesh_provision::Error>>,
 {
     use waymesh_link::Error::{Tcp, Timeout, Udp};
+
+    if exit {
+        // Only A is allowed to contact B. The SSH installer has verified
+        // ownership of both local sockets, not the end-to-end path.
+        return Deployment::installed();
+    }
 
     // Retry both transports together. A partial success from an earlier
     // challenge cannot satisfy this check. Only time the final attempt.
@@ -561,21 +793,28 @@ async fn verify<F: Future<Output = Result<(), waymesh_provision::Error>>>(
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 struct Remove {
     id: Uuid,
     fingerprint: String,
     password: Option<String>,
     private_key: Option<String>,
+    emergency_entry_id: Option<Uuid>,
 }
+
+object_only!(Remove);
 
 async fn remove(State(app): State<App>, owner: Bearer, Json(input): Json<Remove>) -> Reply {
     let id = input.id;
+    let emergency = input.emergency_entry_id;
     let (guard, identity) = app
         .exclusive(owner, move |ctl, token| {
             let record = store::get(&ctl.db, id)?;
             // Authenticate the stored destination before sending fresh credentials.
             ctl.vault.endpoint(token, &record)?;
+            if let Some(peer) = store::removal_peer(&ctl.db, &record.identity, emergency)? {
+                ctl.vault.endpoint(token, &peer)?;
+            }
             Ok(record.identity)
         })
         .await?;
@@ -594,7 +833,7 @@ async fn remove(State(app): State<App>, owner: Bearer, Json(input): Json<Remove>
         let removal = waymesh_provision::Removal::prepare(&target, id)
             .await
             .map_err(remote)?;
-        remove_relay(&app, id, removal.execute()).await
+        remove_relay(&app, id, emergency, removal.execute()).await
     })
     .await
 }
@@ -602,9 +841,10 @@ async fn remove(State(app): State<App>, owner: Bearer, Json(input): Json<Remove>
 async fn remove_relay(
     app: &App,
     id: Uuid,
+    emergency: Option<Uuid>,
     command: impl Future<Output = Result<(), waymesh_provision::Error>>,
 ) -> Reply {
-    app.complete(move |ctl| store::begin_removal(&mut ctl.db, id))
+    app.complete(move |ctl| store::begin_removal(&mut ctl.db, id, emergency))
         .await?;
     let result = command.await;
     let error = result.as_ref().err().map(ToString::to_string);
@@ -623,7 +863,9 @@ struct Id {
 async fn probe(State(app): State<App>, owner: Bearer, Json(Id { id }): Json<Id>) -> Reply {
     let (_guard, endpoint) = app
         .exclusive(owner, move |ctl, token| {
-            Ok(ctl.vault.endpoint(token, &store::get(&ctl.db, id)?)?)
+            Ok(ctl
+                .vault
+                .client(&ctl.db, token, &store::get(&ctl.db, id)?)?)
         })
         .await?;
     // A tunnel changes the path to every relay and can block other ports
@@ -652,7 +894,7 @@ fn ready(ctl: &Control, token: &str, id: Uuid, device: bool) -> Result<Endpoint,
             "Verify the relay before using it.",
         ));
     }
-    Ok(ctl.vault.endpoint(token, &record)?)
+    Ok(ctl.vault.client(&ctl.db, token, &record)?)
 }
 
 async fn connect(State(app): State<App>, owner: Bearer, Json(Id { id }): Json<Id>) -> Reply {

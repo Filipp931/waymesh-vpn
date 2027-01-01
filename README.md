@@ -1,14 +1,17 @@
 # Waymesh VPN
 
-Waymesh connects Windows x64 to a relay on your own Linux VPS or to a
-[pool of 2–6 channels](#windows-channel-pool). [Android, iPhone and Mac](#android-iphone-and-mac)
-use a separate single-channel profile per device.
+Waymesh connects through a relay on your own Linux VPS or a dedicated
+[pair of VPSs](#two-server-channel). Windows x64 can also switch between
+[2–6 verified channels](#windows-channel-pool). [Android, iPhone and Mac](#android-iphone-and-mac)
+use a separate single-channel profile per device. Both single-server and
+two-server channels support TCP and UDP.
 The [Windows package](docs/packaging.md) includes the browser console,
 Linux relay and Wintun DLL in one executable. **VPN** can install and remove
 the relay over SSH. Connecting creates a temporary Windows adapter and
 changes routes, DNS and traffic filters for the session.
 
-**Routes** is a separate simulator. Try [Outages & versions](apps/vpn/README.md#outages--versions)
+Use **VPN** to set up a live path and choose a channel. **Routes** is a
+separate simulator. Try [Outages & versions](apps/vpn/README.md#outages--versions)
 to preview an update with only one entry and one exit online.
 The live Windows tunnel uses the channels selected in **VPN**. The planner's
 policies, traffic weights, simulated failures and [GeoRU preview](#georu-preview)
@@ -28,18 +31,58 @@ use Linux amd64 loopback, temporary keys and local servers.
    it to a private folder on a local fixed drive. Double-click `vpn.exe` as
    a regular user. Create an owner password of at least 15 characters at the
    hidden prompt and sign in at the loopback address in the console window.
-2. In **VPN**, choose **This PC**. Use a dedicated x86-64 Debian 12+ or
-   Ubuntu 24.04+ VPS with a public IPv4 address, systemd and root SSH.
-   Allow TCP and UDP on the chosen VPN port. Compare the SSH fingerprint
-   with your provider's console before entering credentials.
-3. Choose **Install & connect**. Waymesh deploys the relay and checks both
+2. In **VPN**, choose **This PC**. For a single-server channel, enter the
+   public IPv4 of your Debian 12+ or Ubuntu 24.04+ x86-64 VPS with systemd.
+   Compare the entire SSH fingerprint with your provider's console.
+   Confirm it only if it matches, then enter the root login.
+3. Choose **Check server**. Review the local checks. For a busy port,
+   choose a suggested alternative and recheck. Package installation
+   requires separate approval. Allow TCP and UDP on the chosen VPN port
+   on the VPS and at the provider. Waymesh leaves firewall rules unchanged.
+4. Choose **Install & connect**. Waymesh deploys the relay and checks both
    protocols before requesting Windows elevation. Check the executable in
    the prompt. Wait for **VPN connected** and keep the console window open.
-4. Choose **Disconnect** and wait for confirmation before checking a relay,
+5. Choose **Disconnect** and wait for confirmation before checking a relay,
    changing installations or closing the console. Disconnect leaves the VPS
    running. **Remove** requires fresh SSH credentials. If removal is
    unconfirmed, inspect the VPS and retry **Remove**. The console keeps the
    encrypted key and blocks reinstallation on that port until confirmation.
+
+### Server checks and interrupted setup
+
+**Check server** reads the OS, permissions, systemd, available space, paths,
+utilities, TCP and UDP sockets and local UFW rules. It reserves no ports.
+An unknown UFW result needs manual review. Local checks cannot establish
+reachability from your device. If a port is busy, review the proposed
+replacement before accepting it. Waymesh checks the revised plan again.
+
+If tools are missing, review the [package list and APT requirements](crates/provision/README.md#local-checks-and-packages).
+Installing packages and refreshing indexes need separate approval. APT may
+install dependencies and has no automatic rollback. Check APT and dpkg after
+an interrupted package operation.
+
+After you confirm the fingerprint, Waymesh saves the settings on this PC.
+Earlier edits remain in the current tab. If interrupted, sign in again and
+review **VPN**. An accepted operation can still finish after a tab closes.
+Wait for its result. Choose **Continue installation** on the saved plan or
+unfinished channel. Verify SSH again and enter fresh credentials. Package
+approval and connection choices are never restored. Confirmed services are
+checked without uploading them again. If a channel is already verified,
+choose **Connect** or **Get profile**. See [restart and recovery details](apps/vpn/README.md#inventory-and-restart-behavior).
+
+### Two-server channel
+
+Traffic goes from your device through **Entry A** to **Exit B** and then to
+the destination. A has no direct fallback. In **Advanced settings**, prepare
+**Exit B** first. Allow TCP and UDP to its port only from the public IPv4 of
+A, including at the provider. B checks its local listeners and waits.
+
+Choose **Set up entry A** beside B. Verify A independently. The console
+checks both transports through A to B. Only A can be selected in a desktop
+pool or issued in a device profile. Each exit serves one entry. After an
+interruption resume the same pair. See [pairing and removal](apps/vpn/README.md#two-server-channel).
+
+### Multiple channels
 
 For [multiple channels](apps/vpn/README.md#multiple-channels), open **Advanced
 settings** under **This PC**. Choose a preset of 1, 3, 6 or 12 channels or
@@ -67,8 +110,8 @@ The worker selects one channel for new TCP connections and UDP associations.
 Existing flows stay on their original path and can stall or break. Rotation
 does not combine bandwidth. A candidate can receive traffic during its
 Wintun check. The worker reports it as active only after both protocols pass.
-The displayed time measures direct relay checks, which cannot establish
-internet reachability or application latency.
+The displayed time measures the authenticated check of the selected path.
+It cannot establish general internet reachability or application latency.
 
 If no channel works at startup, the worker rolls back. If all channels fail
 after connection, the worker keeps the routes and filters while retrying.
@@ -175,7 +218,7 @@ directory outside the checkout for both.
 | Component | Responsibility |
 | --- | --- |
 | [Console](apps/vpn/README.md) | Local CLI, embedded UI, HTTP API and [browser enrollment](apps/vpn/ui/DEVICE.md) |
-| [Provisioning](crates/provision/README.md) | Pinned SSH login, installation, rollback and removal |
+| [Provisioning](crates/provision/README.md) | Pinned SSH login, read-only inventory, approved packages, installation, rollback and removal |
 | [Relay](apps/relay/README.md) and [link](crates/link/README.md) | Linux Shadowsocks 2022 service, endpoint configuration and authenticated TCP and UDP checks |
 | [Worker](crates/worker/README.md) and [tunnel](crates/tunnel/README.md) | Windows elevation, protected staging, Wintun, routing and teardown |
 | [GeoRU](crates/geo/README.md) | IPv4 registration data, local cache and desktop refresh for route previews |

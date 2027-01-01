@@ -248,6 +248,15 @@ fn rejects_weak_setup_and_untrusted_origins() {
         local.call(&format!("/api/georu/{action}"), Some(json!({})), 401);
     }
     local.call("/api/vps/batch", Some(json!({})), 401);
+    local.call("/api/vps/forget-plan", Some(json!({})), 401);
+    for action in ["preflight", "dependencies", "save-plan"] {
+        local.call(&format!("/api/vps/{action}"), Some(json!({})), 401);
+        local.call(
+            &format!("/api/vps/{action}"),
+            Some(json!({"private_key":"x".repeat(81920)})),
+            413,
+        );
+    }
     local.call("/api/vps/pool", Some(json!({})), 401);
     local.call("/api/vps/export", Some(json!({"id":Uuid::new_v4()})), 401);
     local.call(
@@ -322,8 +331,12 @@ fn enrollment_is_group_scoped_and_proofs_are_one_use() {
     assert!(!dir.join("geo").exists());
     for action in [
         "discover",
+        "save-plan",
+        "preflight",
+        "dependencies",
         "install",
         "batch",
+        "forget-plan",
         "connect",
         "pool",
         "disconnect",
@@ -334,6 +347,25 @@ fn enrollment_is_group_scoped_and_proofs_are_one_use() {
         proxy.call(&format!("/api/vps/{action}"), Some(json!({})), 404);
     }
     let vps = local.call("/api/vps", None, 200);
+    for (action, extra) in [
+        ("preflight", json!({"ports":[18000]})),
+        (
+            "dependencies",
+            json!({"plan_id":Uuid::new_v4(),"packages":["iproute2"],"refresh_indexes":false}),
+        ),
+    ] {
+        let mut input = json!({"server":"192.0.2.17","ssh_port":22,"fingerprint":"invalid","password":password});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let url = format!("/api/vps/{action}");
+        let reply = local.call(&url, Some(input.clone()), 400);
+        assert!(!reply.to_string().contains(&password));
+        input["unexpected"] = json!(password);
+        let reply = local.call(&url, Some(input), 422);
+        assert!(!reply.to_string().contains(&password));
+    }
     let malformed = local.send(
         "/api/vps/discover",
         Some(&json!({"server":"192.0.2.1","ssh_port":22,"password":password})),
@@ -352,6 +384,30 @@ fn enrollment_is_group_scoped_and_proofs_are_one_use() {
     assert_eq!(malformed.status, 422);
     assert!(!malformed.body.contains(&password));
     assert_eq!(vps["installations"], json!([]));
+    assert_eq!(vps["drafts"], json!([]));
+    let plan = json!({
+        "server":"192.0.2.17", "ssh_port":22, "fingerprint":format!("SHA256:{}", "A".repeat(43)),
+        "channels":[{"port":18000,"method":"2022-blake3-aes-256-gcm"}],
+        "setup":{"device":false,"role":"direct","batch":false}
+    });
+    let mut invalid_plan = plan.clone();
+    invalid_plan["setup"]["private_key"] = json!(password);
+    let rejected = local.call("/api/vps/save-plan", Some(invalid_plan), 422);
+    assert!(!rejected.to_string().contains(&password));
+    let checkpoint = local.post("/api/vps/save-plan", plan.clone());
+    let mut expected = plan.clone();
+    expected["id"] = checkpoint["id"].clone();
+    let saved = local.call("/api/vps", None, 200);
+    assert_eq!(saved["drafts"], json!([expected]));
+    assert_eq!(saved["installations"], json!([]));
+    local.call("/api/vps/save-plan", Some(plan), 409);
+    local.post("/api/vps/forget-plan", checkpoint);
+    assert_eq!(local.call("/api/vps", None, 200)["drafts"], json!([]));
+    local.call(
+        "/api/vps/forget-plan",
+        Some(json!({"id":Uuid::new_v4()})),
+        404,
+    );
     assert_eq!(vps["connection"], "disconnected");
     assert_eq!(vps.get("pool"), Some(&Value::Null));
     let ids = [Uuid::new_v4(), Uuid::new_v4()];

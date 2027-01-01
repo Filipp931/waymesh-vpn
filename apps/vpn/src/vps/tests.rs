@@ -4,6 +4,21 @@ use std::fs;
 use crate::control::now;
 use tokio::sync::oneshot;
 
+mod chain;
+mod resume;
+
+impl Vault {
+    fn prepare(
+        &self,
+        db: &mut rusqlite::Connection,
+        token: &str,
+        identity: Identity,
+    ) -> waymesh_access::Result<(Uuid, Endpoint)> {
+        self.reserve(db, token, identity)
+            .map(|(id, plan)| (id, plan.endpoint))
+    }
+}
+
 impl Install {
     fn split(self) -> Result<(Identity, Target), Failure> {
         let (mut plan, target) = Batch::from(self).split(false)?;
@@ -16,6 +31,11 @@ fn request() -> Install {
         server: Ipv4Addr::new(192, 0, 2, 17),
         ssh_port: 22,
         port: 18000,
+        role: Kind::Direct,
+        source: None,
+        exit_id: None,
+        setup_id: None,
+        resume_id: None,
         method: Method::default(),
         fingerprint: format!("SHA256:{}", STANDARD_NO_PAD.encode([42; 32])),
         password: Some(Uuid::new_v4().to_string()),
@@ -223,6 +243,7 @@ async fn deployment_retries_one_complete_check_before_rollback() {
         let mut waited = None;
         let outcome = verify_installation(
             InstallStatus::Created,
+            false,
             || {
                 let (i, result) = attempts.next().unwrap();
                 ready((
@@ -251,6 +272,7 @@ async fn deployment_retries_one_complete_check_before_rollback() {
         let mut removed = false;
         let outcome = verify_installation(
             status,
+            false,
             || ready((Err(attempts.next().unwrap()), None)),
             |_| ready(()),
             || async {
@@ -266,6 +288,7 @@ async fn deployment_retries_one_complete_check_before_rollback() {
         let mut error = Some(fatal);
         let outcome = verify_installation(
             InstallStatus::Unchanged,
+            false,
             || ready((Err(error.take().unwrap()), None)),
             |_| async { panic!("non-network error retried") },
             || async { panic!("existing service removed") },
@@ -344,10 +367,11 @@ async fn lost_install_reply_stops_the_batch_and_requires_a_pinned_retry() {
         plan,
         target,
         Some(Instant::now() + Duration::from_secs(300)),
-        async |_, _, endpoint| match endpoint.port {
+        None,
+        async |_, _, plan| match plan.endpoint.port {
             18000 => Deployment::installed(),
             18001 => {
-                key = Some(endpoint.key.clone());
+                key = Some(plan.endpoint.key.clone());
                 Deployment::refused(waymesh_provision::Error::Remote)
             }
             _ => panic!("batch continued after an ambiguous reply"),
@@ -408,6 +432,7 @@ async fn removal_survives_lost_replies_and_interruption_without_authorizing_expo
     let app = App::new(ctl, None);
     let wrong = Remove {
         id,
+        emergency_entry_id: None,
         fingerprint: format!("SHA256:{}", STANDARD_NO_PAD.encode([43; 32])),
         password: request().password,
         private_key: None,
@@ -418,7 +443,7 @@ async fn removal_survives_lost_replies_and_interruption_without_authorizing_expo
             .is_err()
     );
     assert!(
-        remove_relay(&app, Uuid::new_v4(), async {
+        remove_relay(&app, Uuid::new_v4(), None, async {
             panic!("command ran without a durable identity")
         })
         .await
@@ -430,7 +455,7 @@ async fn removal_survives_lost_replies_and_interruption_without_authorizing_expo
             .is_ok()
     );
 
-    let result = remove_relay(&app, id, async {
+    let result = remove_relay(&app, id, None, async {
         let pending = app
             .complete(move |ctl| store::get(&ctl.db, id))
             .await
@@ -449,6 +474,11 @@ async fn removal_survives_lost_replies_and_interruption_without_authorizing_expo
         .unwrap();
     assert_eq!(failed.status, "failed");
     assert_eq!(failed.public()["removal_pending"], true);
+    assert!(
+        probe(State(app.clone()), bearer(&secret).await, Json(Id { id }))
+            .await
+            .is_err()
+    );
     let token = secret.clone();
     let mut retry = failed.identity.clone();
     assert!(
@@ -471,7 +501,7 @@ async fn removal_survives_lost_replies_and_interruption_without_authorizing_expo
     // reached the VPS. Poll to that exact point without a timing assumption.
     let (sent, started) = oneshot::channel();
     tokio::select! {
-        _ = remove_relay(&app, id, async {
+        _ = remove_relay(&app, id, None, async {
             sent.send(()).unwrap();
             std::future::pending().await
         }) => panic!("unexpected confirmation"),
@@ -498,7 +528,7 @@ async fn removal_survives_lost_replies_and_interruption_without_authorizing_expo
         .unwrap();
     assert!(saved.key.expose_secret() == endpoint.key.expose_secret());
     let app = App::new(ctl, None);
-    assert!(remove_relay(&app, id, async { Ok(()) }).await.is_ok());
+    assert!(remove_relay(&app, id, None, async { Ok(()) }).await.is_ok());
     assert!(
         app.complete(move |ctl| store::get(&ctl.db, id))
             .await
@@ -527,7 +557,9 @@ async fn partial_success_retries_and_login_failure_are_scoped_to_each_port() {
         plan,
         target,
         deadline,
-        async |_, id, endpoint| {
+        None,
+        async |_, id, plan| {
+            let endpoint = &plan.endpoint;
             // Every remote action must have a durable pending identity first.
             let saved = app
                 .complete(move |ctl| store::get(&ctl.db, id))
@@ -595,9 +627,10 @@ async fn partial_success_retries_and_login_failure_are_scoped_to_each_port() {
         retry,
         target,
         deadline,
-        async |_, _, endpoint| {
+        None,
+        async |_, _, plan| {
             attempts += 1;
-            assert!(endpoint.key.expose_secret() == keys[1].expose_secret());
+            assert!(plan.endpoint.key.expose_secret() == keys[1].expose_secret());
             Deployment::refused(waymesh_provision::Error::Login)
         },
     )
@@ -628,8 +661,9 @@ async fn partial_success_retries_and_login_failure_are_scoped_to_each_port() {
         plan,
         target,
         None,
-        async |_, _, endpoint| {
-            assert!(endpoint.key.expose_secret() == keys[1].expose_secret());
+        None,
+        async |_, _, plan| {
+            assert!(plan.endpoint.key.expose_secret() == keys[1].expose_secret());
             verify(InstallStatus::Unchanged, Ok(()), || async {
                 panic!("unexpected rollback")
             })
@@ -648,6 +682,7 @@ async fn partial_success_retries_and_login_failure_are_scoped_to_each_port() {
         plan,
         target,
         Some(Instant::now()),
+        None,
         async |_, _, _| panic!("expired batch attempted SSH"),
     )
     .await
@@ -682,6 +717,7 @@ async fn partial_success_retries_and_login_failure_are_scoped_to_each_port() {
         plan,
         target,
         deadline,
+        None,
         async |_, _, _| {
             authorized += 1;
             let token = secret.clone();
@@ -878,7 +914,7 @@ fn owner_and_device_keys_are_independent_durable_and_bound_to_their_roles() {
         .unwrap();
     assert!(restored_key.key.expose_secret() == device_endpoint.key.expose_secret());
     assert_eq!(restored_key.method, Method::ChaCha20Poly1305);
-    store::begin_removal(&mut control.db, device_id).unwrap();
+    store::begin_removal(&mut control.db, device_id, None).unwrap();
     store::finish_removal(&mut control.db, device_id, None).unwrap();
     assert!(store::get(&control.db, device_id).is_err());
     assert!(store::get(&control.db, id).is_ok());
@@ -1027,7 +1063,7 @@ async fn pool_resolves_only_ready_confirmed_desktop_installations_in_request_ord
     let last = ids[MAX_ENDPOINTS - 1];
     store::record_probe(&mut ctl.db, last, Some("failed".into()), None).unwrap();
     assert!(resolve_pool(&ctl, token, &ids).is_err());
-    store::begin_removal(&mut ctl.db, last).unwrap();
+    store::begin_removal(&mut ctl.db, last, None).unwrap();
     store::record_probe(&mut ctl.db, last, None, None).unwrap();
     assert!(resolve_pool(&ctl, token, &ids).is_err());
     let app = App::new(ctl, None);
@@ -1191,11 +1227,31 @@ async fn active_tunnel_blocks_discovery_and_preserves_every_saved_probe_result()
     assert_eq!(reply.into_response().status(), StatusCode::CONFLICT);
     let reply = batch(State(app.clone()), owner().await, Json(channels(3))).await;
     assert_eq!(reply.into_response().status(), StatusCode::CONFLICT);
+    let mut setup = json!({"server":request().server,"ssh_port":22,"fingerprint":request().fingerprint,
+        "password":request().password,"ports":[18000]});
+    let check = serde_json::from_value(setup.clone()).unwrap();
+    let reply = inspect::check(State(app.clone()), owner().await, Json(check)).await;
+    assert_eq!(reply.into_response().status(), StatusCode::CONFLICT);
+    setup.as_object_mut().unwrap().remove("ports");
+    setup["packages"] = json!(["iproute2"]);
+    setup["plan_id"] = json!(active);
+    setup["refresh_indexes"] = json!(false);
+    let dependencies = serde_json::from_value(setup).unwrap();
+    let reply = inspect::dependencies(State(app.clone()), owner().await, Json(dependencies)).await;
+    assert_eq!(reply.into_response().status(), StatusCode::CONFLICT);
+    let reply = forget_plan(
+        State(app.clone()),
+        owner().await,
+        Json(Id { id: Uuid::new_v4() }),
+    )
+    .await;
+    assert_eq!(reply.into_response().status(), StatusCode::CONFLICT);
     let reply = remove(
         State(app.clone()),
         owner().await,
         Json(Remove {
             id: active,
+            emergency_entry_id: None,
             fingerprint: request().fingerprint,
             password: request().password,
             private_key: None,
@@ -1209,5 +1265,6 @@ async fn active_tunnel_blocks_discovery_and_preserves_every_saved_probe_result()
         .unwrap()
         .0;
     assert_eq!(before["installations"], after["installations"]);
+    assert_eq!(before["drafts"], after["drafts"]);
     assert!(app.vps.worker.disconnect(active).await.is_ok());
 }

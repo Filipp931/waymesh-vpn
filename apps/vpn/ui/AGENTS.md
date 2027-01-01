@@ -6,6 +6,9 @@
 - Escape untrusted labels. Keep owner tokens in memory and device private keys nonextractable. Send invitations only to the same origin.
 - Route selection belongs to /api/simulate. Keep trial failures separate from the saved policy. Check both locales and narrow screens.
 - Keep live operations separate from previews. Require independent SSH pin confirmation before collecting credentials, and fresh credentials for removal. Never export desktop keys. Trust only worker status for the tunnel indicator.
+- Keep the SSH login out of drafts, markup, storage, URLs and logs. Drop it on error or exit. Run read-only preflight before offering installation. Never replace saved ports or treat a local check as proof of external access.
+- Save only public settings after independent SSH confirmation. Require explicit approval of the exact package list and a separate index refresh opt-in. Repeat preflight after changes. Resume by the current wizard, batch or installation ID with fresh SSH confirmation and login. Never persist consent or automatically repeat an operation.
+- Pair a dedicated exit B with one entry A only. Never include B in client profiles, checks, worker requests or pools. Test normal and emergency removal with synthetic pairs in both languages.
 - Channels on one host need distinct ports. Show ciphers under Shadowsocks 2022 and authenticated TCP + UDP duration separately from worker status. Require explicit opt-in before connecting after batch setup. Keep device exports on the supported native profile format.
 - Cover partial batches, same-host port conflicts, cancellation and paging in both locales with intercepted VPS requests.
 - Only an explicit Connect pool action may submit 2–6 distinct verified desktop channels in the owner's chosen order. Keep the selection in memory. Show the worker's active path from pool.active_id and use the stable top-level active_id for disconnect, including startup and outages.

@@ -2,7 +2,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {readFile}=require('node:fs/promises');
-const {fixture}=require('./browser-fixture.cjs');
+const {fixture,savedSetup,activateSetup}=require('./browser-fixture.cjs');
 
 const fingerprint='SHA256:'+'A'.repeat(43),server='198.51.100.10';
 const saved={server,port:24465,ssh_port:22,fingerprint,device:false,status:'ready',id:crypto.randomUUID()};
@@ -24,7 +24,19 @@ async function open(t,state,post){
    assert.equal(request.method(),'POST');
    const name=url.pathname.split('/').at(-1);
    calls.push(name);
-   const response=await post(name,request.postDataJSON());
+   const input=request.postDataJSON();
+   if(name==='save-plan')return route.fulfill({json:savedSetup(state,input)});
+   if(name==='install'||name==='batch')activateSetup(state,input);
+   if(name==='preflight'){
+    assert.ok(input.fingerprint===fingerprint&&input.server===server&&input.ssh_port===22);
+    assert.ok(!!input.password!==!!input.private_key);
+    assert.ok(input.ports.length>0&&input.ports.length<=16);
+    return route.fulfill({json:{
+     os:'debian',x86_64:true,systemd:true,root:true,space:true,paths:true,busy:false,apt:true,indexes:true,
+     missing:[],packages:[],suggested:[],ports:input.ports.map(port=>({port,state:'free',firewall:'unknown'}))
+    }});
+   }
+   const response=await post(name,input);
    return route.fulfill({json:response,status:response.error?502:200});
   });
  });
@@ -63,8 +75,12 @@ test('fingerprint confirmation precedes credentials, then install and wait for a
  assert.equal(await find('#vps-secret').count(),0);
  assert.deepEqual(calls,['discover']);
  await submit();
- await until('Install & connect');
+ await until('Check server');
  await find('#vps-secret').fill(secret);
+ await submit();
+ await until('Install & connect');
+ assert.deepEqual(calls,['discover','save-plan','preflight']);
+ assert.ok(!(await p.content()).includes(secret));
  await submit();
  try{
   await until('Starting the tunnel. Check for a Windows prompt.');
@@ -78,7 +94,7 @@ test('fingerprint confirmation precedes credentials, then install and wait for a
   await until('VPN disconnected');
  }finally{release.resolve()}
  await until('Connect');
- assert.deepEqual(calls,['discover','install','connect','disconnect']);
+ assert.deepEqual(calls,['discover','save-plan','preflight','install','connect','disconnect']);
  assert.deepEqual(errors,[]);
 });
 
@@ -95,6 +111,7 @@ test('retry, authenticated probe, independent pin check and removal with fresh r
   if(name==='discover')return {fingerprint:pin};
   if(name==='install'){
    assert.ok(input.private_key===secret&&!input.password&&input.device===false);
+   assert.equal(input.resume_id,saved.id);
    state.installations=[saved];
    return {id:saved.id};
   }
@@ -118,6 +135,8 @@ test('retry, authenticated probe, independent pin check and removal with fresh r
  await click('vpn-method','key');
  await find('textarea#vps-secret').fill(secret);
  await submit();
+ await until('Install & verify');
+ await submit();
  await until('TCP and UDP verified');
  assert.equal(await find('[data-action=vpn-connect]').count(),0);
  await p.setViewportSize({width:360,height:800});
@@ -135,7 +154,7 @@ test('retry, authenticated probe, independent pin check and removal with fresh r
  await submit();
  await find('[name=server]').waitFor();
  await fits();
- assert.deepEqual(calls,['probe','discover','discover','install','discover','remove']);
+ assert.deepEqual(calls,['probe','discover','discover','preflight','install','discover','remove']);
  assert.deepEqual(errors,[]);
 });
 
@@ -161,12 +180,14 @@ test('separate device port, explicit downloads only, no desktop key export',asyn
  await submit();
  await find('#vps-secret').fill(crypto.randomUUID());
  await submit();
+ await until('Install & verify');
+ await submit();
  await until('Get profile');
- assert.deepEqual(calls,['discover','install']);
+ assert.deepEqual(calls,['discover','save-plan','preflight','install']);
  await p.setViewportSize({width:375,height:812});
  await click('vpn-profile');
  await fits();
- assert.deepEqual(calls,['discover','install']);
+ assert.deepEqual(calls,['discover','save-plan','preflight','install']);
  const next=p.waitForEvent('download');
  await click('vpn-download');
  const download=await next;
@@ -175,7 +196,7 @@ test('separate device port, explicit downloads only, no desktop key export',asyn
  assert.ok(data===JSON.stringify({format:'waymesh-client/v1',server,port:device.port,key}));
  assert.ok(!(await p.content()).includes(key));
  assert.ok(await p.evaluate(()=>!localStorage.length&&!sessionStorage.length));
- assert.deepEqual(calls,['discover','install','export']);
+ assert.deepEqual(calls,['discover','save-plan','preflight','install','export']);
  assert.deepEqual(errors,[]);
 });
 
@@ -312,15 +333,16 @@ test('one SSH confirmation per batch, no automatic connection, no hidden duplica
  await fits();
  await submit();
  await click('vpn-method','key');
- assert.ok(!(await find('[name=connectFirst]').isChecked()));
  await find('#vps-secret').fill(secret);
+ await submit();
+ assert.ok(!(await find('[name=connectFirst]').isChecked()));
  await submit();
  await until('Verified 2 / 3');
  await until('<em>timeout</em>');
  assert.equal(await find('em').count(),0);
  assert.equal(await find('.outcomes > div').count(),3);
  assert.equal(await find('[data-relay]').count(),4);
- assert.deepEqual(calls,['discover','batch']);
+ assert.deepEqual(calls,['discover','save-plan','preflight','batch']);
  assert.ok(!(await p.content()).includes(secret));
  assert.ok(await p.evaluate(()=>!localStorage.length&&!sessionStorage.length));
  await fits();
@@ -350,11 +372,12 @@ test('explicit batch connection skips failed channels and honors edited method',
  await submit();
  await until(fingerprint);
  await submit();
- await find('[name=connectFirst]').check();
  await find('#vps-secret').fill(crypto.randomUUID());
  await submit();
+ await find('[name=connectFirst]').check();
+ await submit();
  await until('VPN connected');
- assert.deepEqual(calls,['discover','batch','connect']);
+ assert.deepEqual(calls,['discover','save-plan','preflight','batch','connect']);
  assert.deepEqual(errors,[]);
 });
 
@@ -404,6 +427,8 @@ test('advanced device setup uses one v2 profile, rejects mismatched methods and 
  await submit();
  await find('#vps-secret').fill(crypto.randomUUID());
  await submit();
+ await until('Install & verify');
+ await submit();
  await until('Get profile');
  const downloads=[];
  p.on('download',download=>downloads.push(download));
@@ -423,7 +448,7 @@ test('advanced device setup uses one v2 profile, rejects mismatched methods and 
  const data=await readFile(await (await next).path(),'utf8');
  assert.ok(data===JSON.stringify(profile));
  assert.ok(!(await p.content()).includes(profile.key));
- assert.deepEqual(calls,['discover','install',...invalid.map(()=>'export'),'export']);
+ assert.deepEqual(calls,['discover','save-plan','preflight','install',...invalid.map(()=>'export'),'export']);
  assert.deepEqual(errors,[]);
 });
 
@@ -460,14 +485,15 @@ test('a skipped batch result has no installed channel and cannot trigger auto-co
  await submit();
  await until(fingerprint);
  await submit();
- await find('[name=connectFirst]').check();
  await find('#vps-secret').fill(crypto.randomUUID());
+ await submit();
+ await find('[name=connectFirst]').check();
  await submit();
  await until('Verified 0 / 3');
  await until('Skipped');
  assert.equal(await find('[data-relay]').count(),1);
  assert.equal(await find('[data-action=vpn-connect]').count(),0);
- assert.deepEqual(calls,['discover','batch']);
+ assert.deepEqual(calls,['discover','save-plan','preflight','batch']);
  assert.deepEqual(errors,[]);
 });
 
@@ -489,15 +515,16 @@ test('lost batch reply preserves saved channels without reconnecting or leaking 
  await submit();
  await until(fingerprint);
  await submit();
- await find('[name=connectFirst]').check();
  await find('#vps-secret').fill(secret);
+ await submit();
+ await find('[name=connectFirst]').check();
  await submit();
  await until('Request interrupted. Check status before retrying.');
  await until('Pending verification');
  assert.equal(await find('.outcomes,#vps-secret,.pool').count(),0);
  assert.equal(await find('[data-action=vpn-connect]:enabled').count(),1);
  assert.ok(!(await p.content()).includes(secret));
- assert.deepEqual(calls,['discover']);
+ assert.deepEqual(calls,['discover','save-plan','preflight']);
  assert.deepEqual(errors,[]);
 });
 
