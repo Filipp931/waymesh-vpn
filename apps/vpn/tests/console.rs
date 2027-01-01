@@ -1,0 +1,436 @@
+//! Exercise the shipped binary and two real loopback sockets. Listen addresses
+//! come from the child's readiness messages. There are no timed startup waits.
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpStream},
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use ed25519_dalek::SigningKey;
+use rand_core::OsRng;
+use serde_json::{Value, json};
+use uuid::Uuid;
+use waymesh_access::{Claim, DeviceProof};
+
+const BIN: &str = env!("CARGO_BIN_EXE_vpn");
+const GUEST: &str = "enroll.example.org";
+
+fn init(dir: &Path, password: &str) -> bool {
+    let mut child = Command::new(BIN)
+        .args(["init", "--stdin", "--data-dir"])
+        .arg(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{password}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains(password));
+    }
+    output.status.success()
+}
+
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Console {
+    local: Client,
+    guest: Client,
+    _process: ChildGuard,
+}
+
+impl Console {
+    fn start(dir: &Path) -> Self {
+        let mut process = ChildGuard(
+            Command::new(BIN)
+                .args([
+                    "serve",
+                    "--port",
+                    "0",
+                    "--public-origin",
+                    "https://enroll.example.org",
+                    "--guest-port",
+                    "0",
+                    "--data-dir",
+                ])
+                .arg(dir)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut output = BufReader::new(process.0.stdout.take().unwrap()).lines();
+        let mut address = || -> SocketAddr {
+            let line = output.next().expect("server failed to start").unwrap();
+            let addr: SocketAddr = line.split_once("http://").unwrap().1.parse().unwrap();
+            assert!(addr.ip().is_loopback());
+            addr
+        };
+        let local = address();
+        let guest = address();
+        Self {
+            local: Client {
+                addr: local,
+                host: local.to_string(),
+                auth: String::new(),
+            },
+            guest: Client {
+                addr: guest,
+                host: GUEST.to_string(),
+                auth: String::new(),
+            },
+            _process: process,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Client {
+    addr: SocketAddr,
+    host: String,
+    auth: String,
+}
+
+struct Response {
+    status: u16,
+    headers: String,
+    body: String,
+}
+
+impl Client {
+    fn send(&self, path: &str, body: Option<&Value>, extra: &str) -> Response {
+        let mut stream = TcpStream::connect_timeout(&self.addr, Duration::from_secs(10)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let data = body.map(Value::to_string).unwrap_or_default();
+        let message = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\n{}{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+            self.host,
+            self.auth,
+            extra,
+            data.len()
+        );
+        stream.write_all(message.as_bytes()).unwrap();
+        let mut output = String::new();
+        stream.read_to_string(&mut output).unwrap();
+        let (headers, body) = output.split_once("\r\n\r\n").unwrap();
+        let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+        Response {
+            status,
+            headers: headers.to_ascii_lowercase(),
+            body: body.into(),
+        }
+    }
+
+    fn call(&self, path: &str, data: Option<Value>, status: u16) -> Value {
+        let result = self.send(path, data.as_ref(), "");
+        assert_eq!(result.status, status, "{path}");
+        assert!(result.headers.contains("cache-control: no-store"));
+        assert!(!result.headers.contains("access-control-allow-origin"));
+        let value: Value = serde_json::from_str(&result.body).unwrap();
+        if status >= 400 {
+            assert!(value["error"].is_string());
+        }
+        value
+    }
+
+    fn post(&self, path: &str, data: Value) -> Value {
+        self.call(path, Some(data), 200)
+    }
+
+    fn login(&mut self, password: &str) {
+        let session = self.post("/api/login", json!({"password":password}));
+        self.auth = format!(
+            "Authorization: Bearer {}\r\n",
+            session["token"].as_str().unwrap()
+        );
+    }
+
+    fn state(&self) -> Value {
+        self.call("/api/state", None, 200)
+    }
+
+    fn enroll(&self, invite: &Value, key: &SigningKey) -> Value {
+        let token = invite["token"].as_str().unwrap();
+        let claim = Claim::sign(token, Uuid::new_v4(), "Test device", "Test OS", key).unwrap();
+        let input = json!({"token":token, "claim":claim});
+        let response = self.send(
+            "/api/claim",
+            Some(&input),
+            "Origin: https://enroll.example.org\r\nX-Forwarded-For: 192.0.2.1\r\n",
+        );
+        assert_eq!(response.status, 200);
+        let device: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(device["peer_ip"], "127.0.0.1");
+        assert_eq!(device["status"], "pending");
+        assert_eq!(self.post("/api/claim", input), device);
+        device
+    }
+}
+
+fn proof(device: &Value, key: &SigningKey) -> Value {
+    let id = Uuid::parse_str(device["id"].as_str().unwrap()).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    json!(DeviceProof::sign(id, Uuid::new_v4(), now, key))
+}
+
+#[test]
+fn rejects_weak_setup_and_untrusted_origins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("control");
+    assert!(!init(&dir, "short"));
+    let password = Uuid::new_v4().to_string();
+    assert!(init(&dir, &password));
+    assert!(!init(&dir, &password));
+    let Console {
+        local,
+        guest,
+        _process,
+    } = Console::start(&dir);
+    let home = local.send("/", None, "");
+    assert_eq!(home.status, 200);
+    assert!(home.headers.contains("script-src 'nonce-"));
+    assert!(home.headers.contains("frame-ancestors 'none'"));
+    assert!(!home.body.contains("/* Device flow */"));
+    let mut forged = local.clone();
+    forged.host = "evil.example.org".into();
+    forged.call("/api/state", None, 403);
+    local.call("/api/state", None, 401);
+    local.call("/api/state?x=1", None, 403);
+    for header in [
+        "Origin: https://evil.example.org\r\n",
+        "Sec-Fetch-Site: cross-site\r\n",
+        "Origin: null\r\n",
+        "Origin: https://enroll.example.org\r\n",
+    ] {
+        assert_eq!(
+            local
+                .send("/api/login", Some(&json!({"password":password})), header)
+                .status,
+            403
+        );
+    }
+    let malformed = local.send(
+        "/api/login",
+        Some(&json!({"password":password, "sensitive":true})),
+        "",
+    );
+    assert_eq!(malformed.status, 422);
+    assert!(!malformed.body.contains("sensitive"));
+    assert!(!malformed.body.contains(&password));
+    guest.call("/api/login", Some(json!({"password":password})), 404);
+    guest.call("/api/preview", Some(json!({"token":"x".repeat(8192)})), 413);
+    local.call(
+        "/api/login",
+        Some(json!({"password":"x".repeat(8192)})),
+        413,
+    );
+    local.call("/api/backup", Some(json!({})), 401);
+    local.call(
+        "/api/login",
+        Some(json!({"password":"x".repeat(1025)})),
+        401,
+    );
+}
+
+#[test]
+fn enrollment_is_group_scoped_and_proofs_are_one_use() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("control");
+    let password = Uuid::new_v4().to_string();
+    assert!(init(&dir, &password));
+    let Console {
+        mut local,
+        guest,
+        _process,
+    } = Console::start(&dir);
+    local.login(&password);
+    let mut proxy = guest.clone();
+    proxy.auth.clone_from(&local.auth);
+    proxy.call("/api/state", None, 404);
+    proxy.call("/api/backup", Some(json!({})), 404);
+    assert_eq!(local.state()["public_origin"], "https://enroll.example.org");
+    local.call(
+        "/api/groups",
+        Some(json!({"name":"A","policy_group":"missing"})),
+        400,
+    );
+    let group = local.post("/api/groups", json!({"name":"A","policy_group":"family"}));
+    let other = local.post("/api/groups", json!({"name":"B","policy_group":"guests"}));
+    let person = local.post(
+        "/api/people",
+        json!({"name":"Example","group_id":group["id"]}),
+    );
+    let issue = json!({"person_id":person["id"], "ttl_secs":300});
+    let cancelled = local.post("/api/invites", issue.clone());
+    local.post("/api/invites/cancel", json!({"invite_id":cancelled["id"]}));
+    guest.call(
+        "/api/preview",
+        Some(json!({"token":cancelled["token"]})),
+        410,
+    );
+    let invite = local.post("/api/invites", issue.clone());
+    let token = json!({"token":invite["token"]});
+    assert_eq!(
+        guest.post("/api/preview", token.clone()),
+        json!({"expires_at":invite["expires_at"]})
+    );
+    let key = SigningKey::generate(&mut OsRng);
+    let device = guest.enroll(&invite, &key);
+    let id = json!({"device_id":device["id"]});
+    guest.call("/api/preview", Some(token), 410);
+    let pending = proof(&device, &key);
+    guest.call("/api/profile", Some(pending.clone()), 403);
+    local.post("/api/devices/approve", id.clone());
+    guest.call("/api/profile", Some(pending), 409);
+    let once = proof(&device, &key);
+    let profile = guest.post("/api/profile", once.clone());
+    assert_eq!(profile["policy_group"], "family");
+    assert_eq!(profile["policy_revision"], 1);
+    guest.call("/api/profile", Some(once), 409);
+    let change = json!({"person_id":person["id"], "expected_version":1, "group_id":other["id"]});
+    local.post("/api/people/move", change.clone());
+    local.call("/api/people/move", Some(change), 409);
+    assert_eq!(
+        guest.post("/api/profile", proof(&device, &key))["policy_group"],
+        "guests"
+    );
+    local.post(
+        "/api/groups/update",
+        json!({"group_id":other["id"],"expected_version":1,"policy_group":"family"}),
+    );
+    assert_eq!(
+        guest.post("/api/profile", proof(&device, &key))["policy_group"],
+        "family"
+    );
+    local.post("/api/devices/revoke", id.clone());
+    local.call("/api/devices/approve", Some(id), 409);
+    guest.call("/api/profile", Some(proof(&device, &key)), 403);
+    let invite = local.post("/api/invites", issue);
+    let refused = guest.enroll(&invite, &SigningKey::generate(&mut OsRng));
+    let rejected = local.post("/api/devices/reject", json!({"device_id":refused["id"]}));
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(local.state()["devices"].as_array().unwrap().len(), 2);
+    local.post("/api/logout", json!({}));
+    local.call("/api/state", None, 401);
+}
+
+#[test]
+fn policy_simulation_cas_restart_and_verified_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("control");
+    let password = Uuid::new_v4().to_string();
+    assert!(init(&dir, &password));
+    let mut server = Console::start(&dir);
+    let local = &mut server.local;
+    local.login(&password);
+    let group = local.post("/api/groups", json!({"name":"A","policy_group":"family"}));
+    let state = local.state();
+    let mut input = json!({"policy":state["policy"],"group":"family","seq":0,"site":42,
+        "health":state["health"],"down_edges":[]});
+    let simulation = local.post("/api/simulate", input.clone());
+    assert_eq!(
+        simulation["paths"],
+        json!([{"path":[1,3],"count":70},{"path":[2,3],"count":30}])
+    );
+    input["down_edges"] = json!([{"from":1,"to":3},{"from":2,"to":3}]);
+    let failover = local.post("/api/simulate", input.clone());
+    assert_eq!(failover["decision"]["path"], json!([1, 4]));
+    input["health"][3]["online"] = json!(false);
+    let failed = local.post("/api/simulate", input.clone());
+    assert_eq!(failed["decision"]["status"], "denied");
+    assert_eq!(failed["denied"], 100);
+    input["group"] = json!("guests");
+    let guests = local.post("/api/simulate", input.clone());
+    assert_eq!(guests["decision"]["path"], json!([5]));
+    let mut save = json!({"policy":input["policy"],"health":input["health"]});
+    let mut broken = save.clone();
+    broken["health"][1]["loss_bp"] = json!(10001);
+    local.call("/api/policy", Some(broken), 400);
+    let mut detached = save.clone();
+    detached["policy"]["groups"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    local.call("/api/policy", Some(detached), 409);
+    save["policy"]["channels"][0]["name"] = json!("Edited entry");
+    let saved = local.post("/api/policy", save.clone());
+    assert_eq!(saved["policy"]["revision"], 2);
+    local.call("/api/policy", Some(save), 409);
+    assert_eq!(
+        local.state()["control_revision"],
+        state["control_revision"].as_u64().unwrap() + 1
+    );
+    let snapshot = local.post("/api/backup", json!({}));
+    let archive = dir.join(snapshot["filename"].as_str().unwrap());
+    let checkpoint = dir.join(snapshot["checkpoint"].as_str().unwrap());
+    assert!(checkpoint.is_file());
+    assert!(
+        !fs::read(&archive)
+            .unwrap()
+            .windows(15)
+            .any(|s| s == b"SQLite format 3")
+    );
+    let auth = local.auth.clone();
+    drop(server);
+    let mut restarted = Console::start(&dir);
+    restarted.local.auth.clone_from(&auth);
+    assert_eq!(restarted.local.state()["policy"], saved["policy"]);
+    drop(restarted);
+
+    let restored = tmp.path().join("restored");
+    let recover = |destination: &Path| {
+        Command::new(BIN)
+            .arg("restore")
+            .arg("--data-dir")
+            .arg(destination)
+            .arg("--archive")
+            .arg(&archive)
+            .arg("--checkpoint")
+            .arg(&checkpoint)
+            .arg("--network")
+            .arg(snapshot["network_id"].as_str().unwrap())
+            .arg("--key")
+            .arg(dir.join("recovery.key"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(recover(&restored));
+    assert!(!recover(&restored));
+    let mut recovered = Console::start(&restored);
+    recovered.local.auth = auth;
+    recovered.local.call("/api/state", None, 401);
+    recovered.local.login(&password);
+    let state = recovered.local.state();
+    assert_eq!(state["policy"], saved["policy"]);
+    assert_eq!(state["health"], saved["health"]);
+    assert_eq!(state["groups"][0], group);
+    let invalid = proof(
+        &json!({"id":Uuid::new_v4()}),
+        &SigningKey::generate(&mut OsRng),
+    );
+    recovered.guest.call("/api/profile", Some(invalid), 503);
+    let mut bytes = fs::read(&archive).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&archive, bytes).unwrap();
+    let tampered = tmp.path().join("tampered");
+    assert!(!recover(&tampered));
+    assert!(!tampered.join("control.sqlite").exists());
+    assert!(!init(&tampered, &password));
+}

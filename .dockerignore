@@ -1,0 +1,30 @@
+# Only inputs needed by cargo build --locked -p vpn enter the build context.
+**
+!Cargo.toml
+!Cargo.lock
+!apps/vpn/Cargo.toml
+!apps/vpn/src/api.rs
+!apps/vpn/src/control.rs
+!apps/vpn/src/http.rs
+!apps/vpn/src/main.rs
+!apps/vpn/src/routes.rs
+!apps/vpn/ui/index.html
+!apps/vpn/ui/invite.js
+!crates/access/Cargo.toml
+!crates/access/README.md
+!crates/access/src/auth.rs
+!crates/access/src/backup.rs
+!crates/access/src/db.rs
+!crates/access/src/enrollment.rs
+!crates/access/src/groups.rs
+!crates/access/src/lib.rs
+!crates/access/src/proof.rs
+!crates/access/migrations/001_access.sql
+!crates/access/migrations/002_profile_clock.sql
+!crates/policy/Cargo.toml
+!crates/policy/examples/route.json
+!crates/policy/src/lib.rs
+!crates/policy/src/route.rs
+# Cargo reads the workspace member manifest and discovers the library target.
+!crates/replication/Cargo.toml
+!crates/replication/src/lib.rs

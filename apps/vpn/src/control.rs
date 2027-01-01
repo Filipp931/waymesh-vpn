@@ -1,0 +1,198 @@
+use std::{
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use rusqlite::{Connection, OpenFlags};
+use serde::Serialize;
+use uuid::Uuid;
+use waymesh_access::{AccessStore, BackupCheckpoint, BackupKey, Error, PROOF_WINDOW_SECS, Result};
+use zeroize::Zeroizing;
+
+use crate::routes::Routing;
+
+const DATABASE: &str = "control.sqlite";
+const KEY: &str = "recovery.key";
+const PROOF_START: &str = "profile-after";
+
+pub fn now() -> Result<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Storage)?
+        .as_secs()
+        .try_into()
+        .map_err(|_| Error::Storage)
+}
+
+fn private_dir(path: &Path, recursive: bool) -> Result<()> {
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(recursive).create(path)?;
+    Ok(())
+}
+
+fn private_file(path: &Path, data: &[u8]) -> Result<()> {
+    let mut open = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let mut file = open.write(true).create_new(true).open(path)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn key_at(path: &Path) -> Result<BackupKey> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    let mut file = File::open(path)?;
+    if file.metadata()?.len() != 32 {
+        return Err(Error::Storage);
+    }
+    file.read_exact(key.as_mut())?;
+    Ok(BackupKey::from_bytes(*key))
+}
+
+// One local adapter owns both connections. This also serializes ACL checks
+// and policy edits across processes using the same private data directory.
+fn lock_directory(dir: &Path) -> Result<File> {
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("control.lock"))?;
+    file.try_lock().map_err(|_| Error::Conflict)?;
+    Ok(file)
+}
+
+fn routing_connection(path: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")?;
+    Ok(db)
+}
+
+pub struct Control {
+    pub access: AccessStore,
+    pub db: Connection,
+    pub profile_after: i64,
+    directory: PathBuf,
+    _lock: File,
+}
+
+#[derive(Serialize)]
+pub struct Archive {
+    filename: String,
+    checkpoint: String,
+    network_id: Uuid,
+    control_revision: u64,
+}
+
+impl Control {
+    pub fn initialize(directory: PathBuf, password: &str) -> Result<()> {
+        private_dir(&directory, true)?;
+        let _lock = lock_directory(&directory)?;
+        let path = directory.join(DATABASE);
+        // A failed restore or a lost database must not silently become a
+        // different network using the previous recovery key.
+        if !path.try_exists()?
+            && (directory.join(PROOF_START).try_exists()? || directory.join(KEY).try_exists()?)
+        {
+            return Err(Error::Incompatible);
+        }
+        let mut access = AccessStore::open(&path)?;
+        if access.control_revision()? != 0 {
+            return Err(Error::AlreadyInitialized);
+        }
+        Routing::install(&mut routing_connection(&path)?)?;
+        let key = directory.join(KEY);
+        if key.try_exists()? {
+            key_at(&key)?;
+        } else {
+            private_file(&key, BackupKey::generate()?.expose_bytes())?;
+        }
+        access.bootstrap_owner(password, now()?)
+    }
+
+    pub fn open(directory: PathBuf) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        let path = directory.join(DATABASE);
+        if !path.is_file() {
+            return Err("No local database. Run vpn init first.".into());
+        }
+        let lock = lock_directory(&directory)?;
+        let access = AccessStore::open_at_least(&path, 1)?;
+        let db = routing_connection(&path)?;
+        Routing::read(&db)?;
+        let guard = directory.join(PROOF_START);
+        let profile_after = if guard.try_exists()? {
+            fs::read_to_string(guard)?.parse::<i64>()?
+        } else {
+            0
+        };
+        Ok(Self {
+            access,
+            db,
+            profile_after,
+            directory,
+            _lock: lock,
+        })
+    }
+
+    pub fn backup(&mut self, token: &str, time: i64) -> Result<Archive> {
+        self.access.list_groups(token, time)?;
+        let id = Uuid::new_v4();
+        let filename = format!("backups/{id}.wmbackup");
+        let checkpoint = format!("checkpoints/{id}.json");
+        let key = key_at(&self.directory.join(KEY))?;
+        private_dir(&self.directory.join("backups"), true)?;
+        private_dir(&self.directory.join("checkpoints"), true)?;
+        let trusted =
+            self.access
+                .backup_verified(token, self.directory.join(&filename), &key, time)?;
+        let metadata = serde_json::to_vec(&trusted).map_err(|_| Error::Storage)?;
+        private_file(&self.directory.join(&checkpoint), &metadata)?;
+        Ok(Archive {
+            filename,
+            checkpoint,
+            network_id: trusted.network_id,
+            control_revision: trusted.revision,
+        })
+    }
+
+    pub fn restore(
+        directory: PathBuf,
+        archive: PathBuf,
+        checkpoint: PathBuf,
+        key: PathBuf,
+        network: Uuid,
+    ) -> Result<()> {
+        let key = key_at(&key)?;
+        let trusted: BackupCheckpoint = serde_json::from_reader(File::open(checkpoint)?.take(4096))
+            .map_err(|_| Error::Invalid)?;
+        if trusted.network_id != network {
+            return Err(Error::Invalid);
+        }
+        // Never restore over a live data directory. Persist the proof barrier
+        // before any database becomes available, including across restarts.
+        private_dir(&directory, false)?;
+        let _lock = lock_directory(&directory)?;
+        let profile_after = now()?
+            .checked_add(2 * PROOF_WINDOW_SECS + 1)
+            .ok_or(Error::Storage)?;
+        private_file(
+            &directory.join(PROOF_START),
+            profile_after.to_string().as_bytes(),
+        )?;
+        private_file(&directory.join(KEY), BackupKey::generate()?.expose_bytes())?;
+        let path = directory.join(DATABASE);
+        let _access = AccessStore::restore_verified(archive, &path, network, &trusted, &key)?;
+        Routing::read(&routing_connection(&path)?)?;
+        Ok(())
+    }
+}

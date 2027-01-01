@@ -1,0 +1,64 @@
+{
+  "policy": {
+    "revision": 1,
+    "channels": [
+      { "id": 1, "tag": "entry-msk", "node": "vps-msk-01", "name": "Moscow", "enabled": true },
+      { "id": 2, "tag": "entry-spb", "node": "vps-spb-01", "name": "Saint Petersburg", "enabled": true },
+      { "id": 3, "tag": "exit-hel", "node": "vps-hel-01", "name": "Helsinki", "enabled": true },
+      { "id": 4, "tag": "exit-prg", "node": "vps-prg-01", "name": "Prague", "enabled": true },
+      { "id": 5, "tag": "exit-vie", "node": "vps-vie-01", "name": "Vienna", "enabled": true }
+    ],
+    "groups": [
+      {
+        "id": "family",
+        "stages": [
+          {
+            "strategy": "weighted",
+            "members": [
+              { "id": 1, "tier": 0, "weight": 70, "enabled": true },
+              { "id": 2, "tier": 0, "weight": 30, "enabled": true }
+            ]
+          },
+          {
+            "strategy": "priority",
+            "members": [
+              { "id": 3, "tier": 0, "weight": 1, "enabled": true },
+              { "id": 4, "tier": 1, "weight": 1, "enabled": true }
+            ]
+          }
+        ],
+        "edges": [
+          { "from": 1, "to": 3 },
+          { "from": 1, "to": 4 },
+          { "from": 2, "to": 3 },
+          { "from": 2, "to": 4 }
+        ]
+      },
+      {
+        "id": "guests",
+        "stages": [
+          {
+            "strategy": "latency",
+            "members": [
+              { "id": 5, "tier": 0, "weight": 1, "enabled": true },
+              { "id": 4, "tier": 0, "weight": 1, "enabled": true }
+            ]
+          }
+        ],
+        "edges": []
+      }
+    ]
+  },
+  "group": "family",
+  "seq": 0,
+  "site": 42,
+  "health": [
+    { "id": 1, "online": true, "rtt_ms": 20, "mbps": 100, "loss_bp": 10 },
+    { "id": 2, "online": true, "rtt_ms": 28, "mbps": 120, "loss_bp": 5 },
+    { "id": 3, "online": true, "rtt_ms": 35, "mbps": 140, "loss_bp": 0 },
+    { "id": 4, "online": true, "rtt_ms": 32, "mbps": 160, "loss_bp": 5 },
+    { "id": 5, "online": true, "rtt_ms": 22, "mbps": 180, "loss_bp": 0 }
+  ],
+  "down_edges": [],
+  "binding": null
+}

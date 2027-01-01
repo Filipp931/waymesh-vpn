@@ -1,0 +1,824 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Waymesh</title>
+<style>
+:root{
+ color-scheme:light;--bg:#f4f7f7;--surface:#fff;--panel:#f8fafa;--fg:#15292e;--muted:#607478;
+ --border:#dce5e5;--grid:#d5e0e0;--accent:#006456;--on:#fff;--tint:#dff6ee;--wire:#149a82;
+ --inactive:#afbdc0;--red:#af3843;--rose:#fff1f1;--shadow:0 3px 8px #18383808;
+ font:14px/1.48 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:var(--bg);color:var(--fg)
+}
+:root.dark{
+ color-scheme:dark;--bg:#0e151f;--surface:#16212e;--panel:#111b26;--fg:#ecf5f6;--muted:#9bb2bf;
+ --border:#2c3c4b;--grid:#263645;--accent:#6de1c2;--on:#10342c;--tint:#1c403e;--wire:#61dabb;
+ --inactive:#4b6170;--red:#ff939b;--rose:#462636;--shadow:0 4px 10px #0001
+}
+*{box-sizing:border-box}
+body,h1,h2,h3,p{margin:0}
+body{min-width:305px}
+h1,h2,h3,.brand{font-weight:650;line-height:1.24;letter-spacing:-.03em}
+h1{font-size:clamp(24px,3vw,31px)}
+h2{font-size:19px}
+h3{font-size:16px}
+p,.muted,small{color:var(--muted)}
+small{font-size:12px}
+a{color:var(--accent)}
+b,strong{font-weight:630}
+input,button,select,textarea{font:inherit;color:inherit;border:1px solid var(--border);background:var(--surface);border-radius:9px;padding:9px 12px;min-width:0}
+button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;line-height:1.3;font-weight:580;cursor:pointer;text-decoration:none}
+button:hover:not(:disabled),.btn:hover{border-color:var(--accent);color:var(--accent);background:var(--tint)}
+button:disabled,select:disabled,input:disabled{opacity:.48;cursor:default}
+button.primary{color:var(--on);background:var(--accent);border-color:var(--accent)}
+button.primary:hover:not(:disabled){background:var(--accent);color:var(--on);filter:brightness(1.13)}
+button.ghost{color:var(--muted);background:transparent;border-color:transparent;padding:8px}
+button.danger,.error{color:var(--red)}
+input,select,textarea{width:100%;font-weight:400}
+input[type=checkbox]{width:17px;height:17px;accent-color:var(--accent);margin:0;flex-shrink:0}
+label{display:grid;gap:6px;min-width:0;font-weight:570}
+svg{display:block;flex-shrink:0}
+:focus-visible{outline:3px solid var(--wire);outline-offset:2px}
+.row,.split,.tools,.brand,.head,nav,.legend,.foot{display:flex;align-items:center;gap:10px}
+.row,.split,.tools,.legend,.foot{flex-wrap:wrap}
+.split{justify-content:space-between}
+.stack{display:grid;gap:16px;min-width:0}
+.grow{flex:1;min-width:0}
+.wrap{overflow-wrap:anywhere}
+.tight{gap:5px}
+.pad{padding:21px 23px}
+.card,.stage,dialog{border:1px solid var(--border);background:var(--surface);border-radius:17px;box-shadow:var(--shadow);min-width:0}
+.bar{background:var(--surface);border-bottom:1px solid var(--border)}
+.frame{width:min(94%,1340px);margin:auto}
+.head{min-height:70px;gap:clamp(12px,4vw,60px)}
+.brand{font-size:22px;gap:9px}
+.mark{background:var(--accent);color:var(--on);width:35px;height:35px;border-radius:11px;display:grid;place-items:center}
+nav{align-self:stretch}
+nav button{color:var(--muted);background:transparent;border:0;border-bottom:3px solid transparent;border-radius:0;height:100%;padding:0 14px}
+nav button.active{border-color:var(--accent);color:var(--accent)}
+.tools{margin-left:auto;gap:4px}
+main.frame{padding:30px 0 42px;gap:20px}
+.badge,.counter{display:inline-flex;gap:6px;align-items:center;color:var(--accent);background:var(--tint);padding:4px 10px;border-radius:20px;font-size:12px;font-weight:620;overflow-wrap:anywhere}
+.counter{padding:3px 8px}
+.banner{margin-top:5px;max-width:62ch}
+.group{width:auto;max-width:200px;font-weight:600}
+.boardtop{padding:16px 21px}
+.canvas{background:radial-gradient(var(--grid) .85px,transparent 1px) 0 0/16px 16px,var(--panel);overflow:auto;border-block:1px solid var(--border)}
+.mesh{position:relative;display:flex;justify-content:center;align-items:center;gap:clamp(43px,6.6vw,112px);padding:35px clamp(15px,3vw,48px);min-width:max-content;min-height:305px}
+.wires{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.stage,.end{position:relative}
+.stage{width:clamp(260px,26vw,345px);padding:6px;border-radius:16px}
+.stage-title,.channel{display:flex;align-items:center;width:100%;border:1px solid transparent;text-align:left;gap:11px;justify-content:start;padding:12px;border-radius:11px}
+.stage-title{padding:11px 12px 14px}
+.stage-title b{font-size:16px}
+.stage-title small,.channel small{display:block;font-weight:450;margin-top:3px}
+.channel{padding-block:14px;background:var(--panel);border-color:var(--border);margin-top:4px}
+.channel.live{background:color-mix(in srgb,var(--tint) 48%,var(--surface));border-color:color-mix(in srgb,var(--wire) 28%,var(--border))}
+.channel.down,.failure[aria-pressed=true]{background:var(--rose);color:var(--red)}
+.channel.down small{color:var(--red)}
+.channel b,.stage-title b{display:block;overflow-wrap:anywhere}
+.tile,.end-icon{display:grid;place-items:center;width:36px;height:36px;border-radius:11px;background:var(--surface);color:var(--muted);border:1px solid var(--border);flex-shrink:0}
+.end-icon{width:62px;height:62px;border-radius:50%;box-shadow:var(--shadow)}
+.end-icon svg{width:26px;height:26px}
+.live .tile,.end-icon,.percent,.accent{color:var(--accent)}
+.end{font-size:13px;font-weight:620;display:grid;justify-items:center;gap:8px;max-width:83px}
+.end span{position:absolute;top:calc(100% + 8px);white-space:nowrap}
+.percent{font-size:18px;font-variant-numeric:tabular-nums;letter-spacing:-.03em}
+.legend{font-size:12px;color:var(--muted);gap:18px}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.legend span:before{content:"";width:20px;border-top:3px solid var(--wire)}
+.legend span:nth-child(2):before{border-top:2px dashed var(--inactive)}
+.legend span:nth-child(3):before{border-top:2px dashed var(--red)}
+.foot{padding:12px 21px;justify-content:space-between}
+.sim{display:grid;grid-template-columns:1fr 1fr}
+.sim>section+section{border-left:1px solid var(--border)}
+.sim .stack{align-content:start}
+.pathbar{border-radius:6px;overflow:hidden;height:7px;background:var(--border)}
+.pathbar div{height:100%;background:var(--wire)}
+.pathrow{display:grid;gap:8px}
+.failure{font-size:13px;padding:8px 10px;overflow-wrap:anywhere;max-width:100%}
+.failure:before{content:"";width:7px;height:7px;background:var(--wire);border-radius:50%;flex-shrink:0}
+.failure[aria-pressed=true]:before{background:var(--red)}
+.hero{padding:20px;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top,var(--tint),transparent 72%)}
+.auth{width:min(100%,430px);padding:clamp(22px,6vw,36px);gap:25px}
+.auth h1{font-size:25px}
+.auth .primary{padding:13px}
+.auth .brand{font-size:21px}
+.auth .tools{gap:0}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:14px;min-width:0}
+.item{border:1px solid var(--border);padding:14px;border-radius:12px;min-width:0;overflow-wrap:anywhere}
+.divider{height:1px;background:var(--border)}
+dialog{width:min(95vw,630px);max-height:92dvh;box-shadow:0 20px 70px #0002;color:var(--fg);padding:0}
+dialog::backdrop{background:#0b1c2c66;backdrop-filter:blur(3px)}
+dialog .pad{padding:24px}
+dialog .foot{border-top:1px solid var(--border);position:sticky;bottom:0;background:var(--surface);padding:14px 0 0}
+dialog .error,.notice{overflow-wrap:anywhere}
+dialog h2{overflow-wrap:anywhere;min-width:0}
+[inert]{cursor:progress;opacity:.72}
+.error:empty{display:none}
+textarea{resize:vertical;font:13px/1.5 ui-monospace,monospace}
+.notice{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--surface);border-radius:12px;padding:14px 20px;max-width:90vw;width:max-content;box-shadow:var(--shadow)}
+.notice:empty{display:none}
+.notice{pointer-events:none}
+body:has(dialog[open]){overflow:hidden}
+@media(max-width:900px){
+ .sim,.cols{grid-template-columns:minmax(0,1fr)}
+ .sim>section+section{border-left:0;border-top:1px solid var(--border)}
+ .head{gap:9px}
+ nav{gap:3px}
+ nav button{padding-inline:8px}
+ .pad,.boardtop,.foot{padding:15px}
+ .mesh{gap:42px}
+ .end-icon{width:45px;height:45px}
+ .frame{width:95%}
+}
+@media(max-width:790px){
+ .mesh{flex-direction:column;min-width:0;padding:24px 12px;gap:44px}
+ .stage{width:min(100%,390px)}
+ .end span{left:calc(100% + 11px);top:13px}
+ .head{flex-wrap:wrap;padding-top:12px}
+ nav{order:3;flex:0 0 100%;height:42px}
+ nav button{flex:1}
+ main.frame{padding-top:18px;gap:14px}
+ .legend{gap:11px}
+ .tools{gap:0}
+ button{font-size:13px;padding:10px}
+ .group{max-width:155px}
+ dialog .pad{padding:17px}
+ .stage-title,.channel{padding:11px}
+ .brand{font-size:19px}
+ .sim .pad{gap:14px}
+}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<dialog id="modal"></dialog>
+<div id="notice" class="notice" role="status"></div>
+<script>
+'use strict';
+const $=s=>document.querySelector(s), root=$('#root'), modal=$('#modal');
+let ru=navigator.language.startsWith('ru'), dark=matchMedia('(prefers-color-scheme: dark)').matches;
+const t=(en,rus)=>ru?rus:en;
+const esc=text=>String(text).replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+const dateTime=sec=>new Date(sec*1000).toLocaleString(ru?'ru':'en-GB');
+const cleanName=value=>String(value).replace(/\p{Bidi_Control}/gu,'');
+const displayName=value=>'<bdi>'+esc(cleanName(value))+'</bdi>';
+const icons={
+ moon:'M20 14A9 9 0 0 1 10 4a9 9 0 1 0 10 10Z',
+ sun:'M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0',
+ mesh:'M6 17V9m12 6V7M6 10l12 4M3 5a3 3 0 1 0 6 0 3 3 0 1 0-6 0M15 19a3 3 0 1 0 6 0 3 3 0 1 0-6 0M6 19v2M18 3v1',
+ logo:'M4 5l4 14 4-10 4 10 4-14M4 5h4m8 0h4',
+ users:'M3 21v-2a5 5 0 0 1 5-5h3a5 5 0 0 1 5 5v2M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M17 4a4 4 0 0 1 0 7m2 4q3 1 3 6',
+ exit:'M10 4H4v16h6M9 12h12m-5-5 5 5-5 5',
+ arrow:'M4 12h16m-6-6 6 6-6 6',
+ plus:'M5 12h14M12 5v14',close:'M5 5l14 14M5 19 19 5',
+ up:'M6 15l6-6 6 6',down:'M6 9l6 6 6-6',
+ edit:'M16 4l4 4M4 20l5-1L21 7l-4-4L5 15z',
+ check:'M4 12l5 5L20 6',
+ refresh:'M20 10a8 8 0 1 0-1 6M20 4v6h-6',
+ globe:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M3 12h18M12 3q-8 9 0 18 8-9 0-18Z',
+ device:'M4 4h16v13H4zM2 20h20',
+ server:'M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1',
+ shield:'M12 2l8 3v7q0 6-8 10-8-4-8-10V5zM8 11l3 3 5-5',
+ lock:'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3',
+ code:'M7 7l-5 5 5 5M17 7l5 5-5 5M14 4l-4 16',
+ pulse:'M2 12h5l3-8 4 16 3-8h5',
+ link:'M8 14l6-6M9 8l3-3a5 5 0 0 1 7 7l-3 3M15 16l-3 3a5 5 0 0 1-7-7l3-3',
+ copy:'M8 8h12v13H8zM15 5V3H4v13h1'
+};
+function icon(name,size=18){
+ return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${icons[name]}"/></svg>`;
+}
+const brand=()=>`<div class="brand"><div class="mark">${icon('logo',26)}</div>Waymesh</div>`;
+function btn(action,label,pic='',cls='',value='',attrs=''){
+ return `<button type="button" class="${cls}" data-action="${action}" data-value="${esc(value)}" ${attrs}>${pic?icon(pic):''}${esc(label)}</button>`;
+}
+const ib=(a,label,pic,v='',disabled=false)=>btn(a,'',pic,'ghost',v,`aria-label="${esc(label)}" title="${esc(label)}" ${disabled?'disabled':''}`);
+const isGuest=()=>location.hash.startsWith('#invite=')||location.hash==='#device'||location.protocol==='https:';
+const tools=()=>`<div class="tools">${btn('language',t('RU','EN'),'','ghost')}${ib('theme',t('Change theme','Сменить тему'),dark?'sun':'moon')}${session&&!isGuest()?ib('logout',t('Sign out','Выйти'),'exit'):''}</div>`;
+function authShell(content){
+ return `<main class="hero"><section class="card auth stack"><div class="split">${brand()}${tools()}</div>${content}</section></main>`;
+}
+function login(){
+ root.innerHTML=authShell(`<div class="stack tight"><h1>${t('Owner sign-in','Вход для владельца')}</h1><p>${t('Plan routes and manage device access.','Планируйте маршруты и управляйте доступом устройств.')}</p></div>
+ <form data-form="login" class="stack"><label>${t('Owner password','Пароль владельца')}<input name="password" type="password" autocomplete="current-password" required></label>
+ <button class="primary">${icon('lock')}${t('Sign in','Войти')}</button></form>
+ <a class="btn" href="#device">${icon('device')}${t('Check this device','Проверить это устройство')}</a>`);
+}
+let session='',state,draft,routeId,page='routes',result,simError='',serial=0,edit,failed=[],broken=[],noticeTimer;
+let ownerEpoch=0,busy=false,editorDraft;
+function setBusy(value){
+ busy=value;
+ root.inert=value;
+ modal.inert=value;
+}
+function invalidateOwnerView(){
+ ownerEpoch++;serial++;setBusy(false);closeModal();
+}
+// Serialize owner operations, including Escape and changes made via Enter.
+// Simulations have their own serial since they never replace a draft.
+async function perform(operation){
+ if(busy)return;
+ const epoch=ownerEpoch;
+ try{
+  const task=operation();
+  if(task){
+   setBusy(true);
+   await task;
+  }
+ }catch(error){
+  if(epoch===ownerEpoch)report(error);
+ }finally{
+  if(epoch===ownerEpoch)setBusy(false);
+ }
+}
+async function api(path,body,token=session){
+ const epoch=ownerEpoch;
+ const headers={'Content-Type':'application/json'};
+ if(token&&!['claim','preview','profile','login'].includes(path))headers.Authorization='Bearer '+token;
+ const res=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers,body:JSON.stringify(body),cache:'no-store',redirect:'error',credentials:'omit',signal:AbortSignal.timeout(30000)});
+ const data=await res.json().catch(()=>({}));
+ if(epoch!==ownerEpoch||token!==session){
+  // Hash navigation can abandon an invitation even with the dialog locked.
+  if(path==='invites'&&data.id)await api('invites/cancel',{invite_id:data.id},token).catch(()=>{});
+  throw new DOMException('View changed','AbortError');
+ }
+ if(!res.ok){
+  const err=new Error(data.error||`HTTP ${res.status}`);
+  err.status=res.status;
+  if(res.status===401&&headers.Authorization){reset();report(err)}
+  throw err;
+ }
+ return data;
+}
+function notify(text){
+ clearTimeout(noticeTimer);
+ $('#notice').textContent=text;
+ noticeTimer=setTimeout(()=>$('#notice').textContent='',6000);
+}
+function report(err){
+ const message=err.message||String(err);
+ if(modal.open) $('#problem').textContent=message;
+ else notify(message);
+}
+function reset(){
+ session='';state=draft=edit=result=null;failed=[];broken=[];routeId='';page='routes';
+ invalidateOwnerView();render();
+}
+function changed(){
+ return draft && JSON.stringify(draft)!==JSON.stringify({policy:state.policy,health:state.health});
+}
+function confirmDiscard(){
+ return !changed()||confirm(t('Discard unsaved policy edits?','Отменить несохранённые изменения политики?'));
+}
+const route=()=>draft.policy.groups.find(g=>g.id===routeId);
+const channel=id=>draft.policy.channels.find(c=>c.id===id);
+const label=id=>displayName(channel(id)?.name??id);
+const edgeId=e=>e.from+'-'+e.to;
+const strategies=()=>({
+ priority:t('Priority','По приоритету'),weighted:t('Weighted','По весу'),round_robin:t('Round robin','По очереди'),
+ latency:t('Lowest latency','Меньше задержка'),throughput:t('Highest throughput','Выше скорость'),quality:t('Best quality','По качеству'),sticky:t('Sticky per site','По сайту')
+});
+const tiers=()=>[t('Primary','Основной'),t('Backup','Резерв'),t('Fallback','Резерв 2')];
+const stageName=(i,g=route())=>g.stages.length===1?t('Single hop','Один узел'):i===0?t('Entry','Вход'):i===g.stages.length-1?t('Exit','Выход'):t('Relay','Транзит');
+function options(list,selected){
+ return list.map(([value,name])=>`<option value="${esc(value)}" ${String(value)===String(selected)?'selected':''}>${esc(name)}</option>`).join('');
+}
+function groupOptions(groups,selected){
+ return options(groups.map(g=>[g.id,cleanName(g.name??g.id)]),selected);
+}
+async function reload(){
+ const current=await api('state');
+ state=current;
+ draft=structuredClone({policy:state.policy,health:state.health});
+ selectGroup(routeId);
+}
+function selectGroup(id){
+ routeId=draft.policy.groups.some(g=>g.id===id)?id:draft.policy.groups[0].id;
+ failed=[];broken=[];simulate();
+}
+async function evaluate(policyDraft,group,failures=[],links=[]){
+ const {policy,health}=policyDraft;
+ const data=await api('simulate',{policy,group,seq:0,site:42,
+  health:health.map(h=>failures.includes(h.id)?{...h,online:false}:h),down_edges:links,binding:null});
+ const reason=data.decision.reason;
+ if(reason && reason.code!=='no_route') throw Error(JSON.stringify(reason));
+ return data;
+}
+async function simulate(){
+ const id=++serial;
+ result=null;simError='';render();
+ try{
+  const response=await evaluate(draft,routeId,failed,route().edges.filter(e=>broken.includes(edgeId(e))));
+  if(id===serial) result=response;
+ }catch(e){if(id===serial)simError=e.message}
+ if(id===serial)render();
+}
+function render(){
+ document.documentElement.lang=t('en','ru');
+ document.documentElement.classList.toggle('dark',dark);
+ if(isGuest()){
+  if(typeof renderDevice==='function')return renderDevice();
+ }
+ if(!session||!state)return login();
+ const scroll=$('.canvas')?.scrollLeft||0;
+ root.innerHTML=`<header class="bar"><div class="frame head">${brand()}<nav>
+ ${btn('routes',t('Routes','Маршруты'),'mesh',page==='routes'?'active':'')}
+ ${btn('access',t('People & devices','Доступ'),'users',page==='access'?'active':'')}
+ </nav>${tools()}</div></header>
+ <main class="frame stack">${page==='routes'?board():access()}</main>`;
+ if($('.canvas')){$('.canvas').scrollLeft=scroll;drawWires()}
+}
+function channelRow(m,i){
+ const c=channel(m.id),h=draft.health.find(x=>x.id===m.id);
+ const count=result?.paths.filter(p=>p.path[i]===m.id).reduce((s,p)=>s+p.count,0);
+ const off=!c.enabled||!m.enabled,down=failed.includes(m.id)||!h?.online;
+ const status=off?t('Disabled','Выключен'):down?t('Offline','Недоступен'):
+  [tiers()[m.tier],route().stages[i].strategy==='weighted'?t('weight ','вес ')+m.weight:'',h.rtt_ms+t(' ms',' мс')].filter(Boolean).join(' · ');
+ return `<button class="channel ${count?'live':down?'down':''}" data-channel="${m.id}" data-action="stage" data-value="${i}">
+ <span class="tile">${icon('server')}</span><span class="grow"><b>${label(m.id)}</b><small>${status}</small></span>
+ <span class="${count?'percent':'muted'}">${count==null?'—':count+'%'}</span></button>`;
+}
+function board(){
+ const g=route(),v=state.policy.revision;
+ return `<div class="split">
+ <div><div class="row"><h1>${t('Route planner','Маршруты')}</h1><span class="badge">${changed()?t('Draft','Черновик'):t('Revision ','Версия ')+v}</span></div>
+ <p class="banner">${t('Simulation only. No VPN traffic is sent.','Только моделирование. VPN-трафик не передаётся.')}</p></div>
+ <div class="row">${ib('reload',t('Reload saved policy','Загрузить сохранённую версию'),'refresh')}${btn('json','JSON','code')}${btn('preview',t('Review policy','Проверить политику'),'check','primary')}</div>
+ </div>
+ <section class="card">
+ <div class="split boardtop"><div class="row tight">
+ <label class="row">${t('Route group','Группа маршрутов')}<select id="group" class="group">${groupOptions(draft.policy.groups,g.id)}</select></label>
+ ${ib('new-route',t('Create route group','Создать группу маршрутов'),'plus')}</div>
+ <div class="row tight">${btn('simple',t('Single node','Один узел'),'server','ghost')}
+ ${btn('new-stage',t('Add stage','Добавить этап'),'plus')}</div></div>
+ <div class="canvas"><div class="mesh"><svg class="wires" aria-hidden="true"></svg>
+ <div class="end"><div class="end-icon" id="start">${icon('device')}</div><span>${t('Device','Устройство')}</span></div>
+ ${g.stages.map((s,i)=>`<section class="stage">
+ <button class="stage-title" data-action="stage" data-value="${i}"><span class="counter">${String(i+1).padStart(2,'0')}</span>
+ <span class="grow"><b>${stageName(i)}</b><small>${strategies()[s.strategy]}</small></span>${icon('edit',16)}</button>
+ ${s.members.map(m=>channelRow(m,i)).join('')}</section>`).join('')}
+ <div class="end"><div class="end-icon" id="finish">${icon('globe')}</div><span>${t('Internet','Интернет')}</span></div>
+ </div></div>
+ <div class="foot"><div class="legend"><span>${t('Active','Активен')}</span><span>${t('Idle','Не используется')}</span><span>${t('Link failure','Обрыв')}</span></div>
+ ${g.stages.length>1?btn('edges',t('Edit links','Изменить связи'),'link','ghost'):''}</div></section>
+ <div class="card sim"><section class="stack pad"><div class="split"><h2>${t('Connection paths','Распределение')}</h2><span class="badge">${t('100 new connections','100 новых соединений')}</span></div>
+ ${results(result)}</section>${failurePanel(g)}</div>`;
+}
+function results(data){
+ if(!data)return simError?`<div class="error">${esc(simError)}</div>`:`<p>${t('Calculating…','Расчёт…')}</p>`;
+ return data.paths.map(p=>`<div class="pathrow"><div class="split"><strong class="wrap">${p.path.map(label).join(' → ')}</strong><b class="accent">${p.count}%</b></div><div class="pathbar"><div style="width:${p.count}%"></div></div></div>`).join('')+
+ `<div class="split ${data.denied?'error':'muted'}"><span>${t('Denied','Запрещено')}</span><b>${data.denied}%</b></div>`;
+}
+function failurePanel(g){
+ const toggle=(a,id,text,active)=>btn(a,cleanName(text),'','failure',id,`aria-pressed="${active}"`);
+ return `<section class="pad stack"><div class="split"><h2>${t('Simulate failures','Моделирование отказов')}</h2>
+ ${btn('clear',t('Reset','Сбросить'),'refresh','ghost','',failed.length+broken.length?'':'disabled')}</div>
+ <div class="stack tight"><small>${t('Select channels to take offline','Выберите недоступные каналы')}</small>
+ <div class="row tight">${g.stages.flatMap(s=>s.members).map(m=>toggle('fail',m.id,channel(m.id).name,failed.includes(m.id))).join('')}</div></div>
+ ${g.edges.length?`<div class="stack tight"><small>${t('Select broken links','Выберите оборванные связи')}</small><div class="row tight">
+ ${g.edges.map(e=>toggle('break',edgeId(e),channel(e.from).name+' → '+channel(e.to).name,broken.includes(edgeId(e)))).join('')}</div></div>`:''}</section>`;
+}
+function drawWires(){
+ const svg=$('.wires');
+ if(!svg)return;
+ const rect=svg.getBoundingClientRect(),vertical=matchMedia('(max-width:790px)').matches;
+ const pos=(id,out)=>{
+  const box=$(typeof id==='string'?id:`[data-channel="${id}"]`).getBoundingClientRect();
+  return vertical?[box.x+box.width/2-rect.x,(out?box.bottom:box.top)-rect.y]:
+   [(out?box.right:box.left)-rect.x,box.y+box.height/2-rect.y];
+ };
+ const g=route(),lines=[];
+ function link(from,to,i){
+  const active=result?.paths.some(({path})=>(i<0||path[i]===from)&&(i+1===path.length||path[i+1]===to));
+  const down=broken.includes(edgeId({from,to}));
+  const [x,y]=pos(from,true),[u,v]=pos(to,false),a=(x+u)/2,b=(y+v)/2;
+  const curve=vertical?`${x} ${b} ${u} ${b}`:`${a} ${y} ${a} ${v}`;
+  lines.push([active,`<path d="M${x} ${y} C${curve} ${u} ${v}" fill="none" stroke="var(--${down?'red':active?'wire':'inactive'})" stroke-width="${active?3:2}" ${active?'':'stroke-dasharray="5 5"'}/>`]);
+ }
+ g.stages[0].members.forEach(m=>link('#start',m.id,-1));
+ g.edges.forEach(e=>link(e.from,e.to,g.stages.findIndex(s=>s.members.some(m=>m.id===e.from))));
+ g.stages.at(-1).members.forEach(m=>link(m.id,'#finish',g.stages.length-1));
+ svg.innerHTML=lines.sort(([a],[b])=>Number(a)-Number(b)).map(l=>l[1]).join('');
+}
+
+function closeModal(){
+ modal.close();modal.replaceChildren();edit=editorDraft=null;
+}
+function dialog(title,form,content,submit,side=''){
+ if(!modal.open)editorDraft=draft;
+ title=cleanName(title);
+ modal.setAttribute('aria-label',title);
+ modal.innerHTML=`<div class="stack pad"><div class="split"><h2>${esc(title)}</h2>${ib('close',t('Close','Закрыть'),'close')}</div>
+ <form data-form="${form}" class="stack">${content}
+ <div class="error" id="problem" role="alert"></div>
+ <div class="foot">${side||btn('close',t('Cancel','Отмена'),'','ghost')}
+ ${submit?`<button class="primary">${esc(submit)}</button>`:''}</div></form></div>`;
+ if(!modal.open)modal.showModal();
+}
+const saveDraft=()=>t('Apply to draft','В черновик');
+const field=(name,title,value='',attrs='')=>`<label>${esc(title)}<input name="${name}" value="${esc(value)}" required ${attrs}></label>`;
+const num=(name,title,value,max=4294967295,min=1)=>field(name,title,value,`type="number" step="1" min="${min}" max="${max}"`);
+const check=(name,title,value)=>`<label class="row"><input type="checkbox" name="${name}" ${value?'checked':''}>${title}</label>`;
+const idAttrs='maxlength="128" pattern="[A-Za-z0-9._\\-]+"';
+function allPairs(group){
+ return group.stages.slice(1).flatMap((s,i)=>group.stages[i].members.flatMap(a=>s.members.map(b=>({from:a.id,to:b.id}))));
+}
+// Preserve intentional exclusions on unchanged stage boundaries.
+function rewire(before,after){
+ const kept=new Set(before.edges.map(edgeId)),prior=new Set(allPairs(before).map(edgeId));
+ after.edges=allPairs(after).filter(e=>kept.has(edgeId(e))||!prior.has(edgeId(e)));
+}
+function openStage(index){
+ edit={data:structuredClone(draft),index};
+ for(const c of edit.data.policy.channels){
+  if(!edit.data.health.some(h=>h.id===c.id))edit.data.health.push({id:c.id,online:false,rtt_ms:0,mbps:0,loss_bp:0});
+ }
+ if(index===route().stages.length)editingGroup().stages.push({members:[],strategy:'priority'});
+ stageEditor();
+}
+const editingGroup=()=>edit.data.policy.groups.find(g=>g.id===routeId);
+function stageEditor(){
+ const {index:i,data}=edit,g=editingGroup(),s=g.stages[i];
+ const registered=new Set(g.stages.flatMap(stage=>stage.members.map(m=>m.id)));
+ const otherNodes=new Set(g.stages.flatMap((stage,n)=>n===i?[]:stage.members.map(m=>channel(m.id)?.node)));
+ const available=data.policy.channels.filter(c=>!registered.has(c.id)&&!otherNodes.has(c.node));
+ const more=g.stages.length>1;
+ dialog(t('Edit stage ','Этап ')+(i+1)+' · '+stageName(i,g),'stage',`
+ <label>${t('Selection strategy','Стратегия выбора')}<select name="strategy">${options(Object.entries(strategies()),s.strategy)}</select></label>
+ <p>${t('Choose among reachable channels in the first available tier. Weights only affect weighted selection.','Выбор идёт среди доступных каналов первого доступного уровня. Веса действуют только для выбора по весу.')}</p>
+ ${s.members.map((m,k)=>{
+  const c=data.policy.channels.find(c=>c.id===m.id),h=data.health.find(h=>h.id===m.id);
+  return `<div class="item stack"><div class="split"><b>${displayName(c.name)}</b><div class="row tight">
+  ${ib('member-up',t('Move up','Выше'),'up',k,k===0)}${ib('member-down',t('Move down','Ниже'),'down',k,k===s.members.length-1)}
+  ${ib('remove-member',t('Remove channel','Убрать канал'),'close',k)}</div></div>
+  <div class="row"><label class="grow">${t('Tier','Уровень')}<select name="tier${k}">${options(tiers().map((n,j)=>[j,n]),m.tier)}</select></label>
+  <div class="grow">${num('weight'+k,t('Weight','Вес'),m.weight,100)}</div></div>
+  ${check('enabled'+k,t('Enabled in this group','Включён в этой группе'),m.enabled)}
+  <details><summary>${t('Channel settings for all groups','Настройки канала во всех группах')}</summary>
+  <div class="stack">${field('name'+k,t('Name','Название'),c.name)}
+  <div class="cols">${field('node'+k,t('Node ID','ID узла'),c.node,idAttrs)}${field('tag'+k,t('Tag','Тег'),c.tag,idAttrs)}</div>
+  ${check('global'+k,t('Globally enabled','Разрешён во всех группах'),c.enabled)}
+  <div class="row">${[['rtt_ms','RTT, ms'],['mbps','Mbps'],['loss_bp',t('Loss, bp','Потери, б. п.')]].map(([key,title])=>`<div class="grow">${num(key+k,title,h[key],key==='loss_bp'?10000:4294967295,0)}</div>`).join('')}</div>
+  ${check('online'+k,t('Online in baseline simulation','Доступен в исходном сценарии'),h.online)}</div></details></div>`;
+ }).join('')}
+ <div class="row"><select name="available" class="grow" aria-label="${t('Available channels','Доступные каналы')}">${groupOptions(available)}<option value="new">${t('New channel','Новый канал')}</option></select>
+ ${btn('add-member',t('Add channel','Добавить канал'),'plus')}</div>
+ <small>${t('New neighbours are linked automatically. Review the links before saving.','Новые соседние этапы связываются автоматически. Проверьте связи перед сохранением.')}</small>
+ ${more?`<div class="split"><div class="row tight">
+ ${ib('stage-up',t('Move stage earlier','Переместить этап раньше'),'up','',i===0)}${ib('stage-down',t('Move stage later','Переместить этап позже'),'down','',i===g.stages.length-1)}
+ ${t('Stage order','Порядок этапов')}</div>${btn('remove-stage',t('Remove stage','Удалить этап'),'','danger')}</div>`:''}`,saveDraft());
+}
+function readStage(){
+ const f=$('[data-form="stage"]');
+ if(!f.reportValidity())return false;
+ const v=new FormData(f),s=editingGroup().stages[edit.index];
+ s.strategy=v.get('strategy');
+ s.members.forEach((m,k)=>{
+  m.enabled=v.has('enabled'+k);m.tier=+v.get('tier'+k);m.weight=+v.get('weight'+k);
+  const c=edit.data.policy.channels.find(c=>c.id===m.id),h=edit.data.health.find(h=>h.id===m.id);
+  c.name=v.get('name'+k).trim();c.node=v.get('node'+k);c.tag=v.get('tag'+k);c.enabled=v.has('global'+k);
+  h.online=v.has('online'+k);
+  for(const key of ['rtt_ms','mbps','loss_bp'])h[key]=+v.get(key+k);
+ });
+ return true;
+}
+function addChannel(data){
+ let id=1;
+ while(data.policy.channels.some(c=>c.id===id||c.tag==='ch-'+id||c.node==='node-'+id))id++;
+ data.policy.channels.push({id,name:t('Channel ','Канал ')+id,tag:'ch-'+id,node:'node-'+id,enabled:true});
+ data.health.push({id,online:true,rtt_ms:20,mbps:100,loss_bp:0});
+ return id;
+}
+const newMember=id=>({id,tier:0,weight:1,enabled:true});
+function reorder(list,k,delta){
+ const [item]=list.splice(k,1);
+ list.splice(k+delta,0,item);
+}
+function changeStage(action,k){
+ if(!readStage())return;
+ const {index:i,data}=edit,g=editingGroup(),s=g.stages[i];
+ if(action==='add-member'){
+  const picked=$('[name=available]').value;
+  s.members.push(newMember(picked==='new'?addChannel(data):Number(picked)));
+ }else if(action==='remove-member')s.members.splice(k,1);
+ else if(action==='remove-stage'){
+  g.stages.splice(i,1);
+  return applyStage();
+ }else if(action.startsWith('stage-')){
+  const delta=action==='stage-up'?-1:1;
+  reorder(g.stages,i,delta);edit.index+=delta;
+ }else reorder(s.members,k,action==='member-up'?-1:1);
+ stageEditor();
+}
+async function applyStage(){
+ const g=editingGroup();
+ if(g.stages.some(s=>!s.members.length))throw Error(t('Add a channel to every stage.','Добавьте канал в каждый этап.'));
+ rewire(route(),g);
+ await applyDraft(edit.data);
+}
+function editEdges(){
+ const g=route(),allowed=new Set(g.edges.map(edgeId));
+ dialog(t('Allowed links','Разрешённые связи'),'edges',`<p>${t('Only checked links may carry traffic.','Трафик разрешён только по отмеченным связям.')}</p>
+ ${allPairs(g).map(e=>check(edgeId(e),label(e.from)+' → '+label(e.to),allowed.has(edgeId(e)))).join('')}`,saveDraft());
+}
+function newRoute(simple){
+ dialog(simple?t('Switch to one node','Один узел'):t('New route group','Новая группа маршрутов'),simple?'simple':'new-route',
+ simple?`<p>${t('Replace this group’s stages in your draft.','Этапы этой группы будут заменены в черновике.')}</p>`:
+ field('id',t('Group ID','ID группы'),'',idAttrs)+`<small>${t('Use letters A–Z, digits, dot, underscore or dash.','Латиница, цифры, точка, дефис или подчёркивание.')}</small>`,
+ saveDraft());
+ const input=document.createElement('label');
+ input.innerHTML=`${t('Channel','Канал')}<select name="channel">${simple?'':`<option value="copy">${t('Copy selected route','Скопировать текущий маршрут')}</option>`}${groupOptions(draft.policy.channels)}<option value="new">${t('New channel','Новый канал')}</option></select>`;
+ $('#problem').before(input);
+}
+function addRoute(simple,v){
+ const copy=structuredClone(draft),choice=v.get('channel'),id=simple?routeId:v.get('id');
+ if(!simple&&copy.policy.groups.some(g=>g.id===id))throw Error(t('Group ID already exists.','Такой ID уже есть.'));
+ const g=choice==='copy'?{...structuredClone(route()),id}:{id,edges:[],stages:[{strategy:'priority',members:[newMember(choice==='new'?addChannel(copy):Number(choice))]}]};
+ if(simple)copy.policy.groups[copy.policy.groups.findIndex(g=>g.id===id)]=g;
+ else copy.policy.groups.push(g);
+ return applyDraft(copy,id);
+}
+function jsonEditor(){
+ dialog(t('Policy JSON','Политика в JSON'),'json',`<p>${t('Check a policy and its simulation metrics before editing the draft. The server assigns revisions.','Проверьте политику и метрики симуляции. Версии назначает сервер.')}</p>
+ <div class="row">${btn('import',t('Open file','Открыть файл'))}<input type="file" id="file" accept=".json,application/json" hidden>${btn('export',t('Export draft','Экспорт черновика'))}</div>
+ <textarea name="json" aria-label="JSON" rows="16" spellcheck="false" required>${esc(JSON.stringify(draft,null,2))}</textarea>`,t('Validate & apply to draft','Проверить и добавить в черновик'));
+}
+function exportJson(){
+ const a=document.createElement('a');
+ a.href=URL.createObjectURL(new Blob([JSON.stringify(draft,null,2)],{type:'application/json'}));
+ a.download='waymesh-policy.json';a.click();URL.revokeObjectURL(a.href);
+}
+function validateShape(copy){
+ // Serde can also accept positional arrays for structs. The board needs objects.
+ const record=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+ const records=list=>Array.isArray(list)&&list.every(record);
+ if(!record(copy)||Object.keys(copy).length!==2||!record(copy.policy)||
+ !records(copy.health)||!records(copy.policy.channels)||!records(copy.policy.groups)||!copy.policy.groups.length||
+ !copy.policy.groups.every(g=>records(g.edges)&&records(g.stages)&&
+  g.stages.every(s=>typeof s.strategy==='string'&&records(s.members))))
+  throw Error(t('Expected {policy, health}.','Ожидается {policy, health}.'));
+ if(copy.policy.revision!==state.policy.revision||modal.open&&editorDraft!==draft)
+  throw Error(t('Policy revision mismatch. Reload and reapply your changes.','Версии политики отличаются. Обновите политику и внесите изменения повторно.'));
+ if(state.groups.some(g=>!copy.policy.groups.some(r=>r.id===g.rights.policy_group)))
+  throw Error(t('A route group is still in use.','Группа маршрутов ещё используется.'));
+}
+async function applyDraft(copy,id=routeId){
+ const base=editorDraft;
+ validateShape(copy);
+ const group=copy.policy.groups.find(g=>g.id===id)??copy.policy.groups[0];
+ await evaluate(copy,group.id);
+ if(!modal.open||base!==draft||base!==editorDraft)return;
+ draft=copy;closeModal();selectGroup(group.id);
+}
+async function preview(){
+ const revision=draft;
+ const copy=structuredClone(draft);
+ validateShape(copy);
+ const previews=[];
+ for(const group of copy.policy.groups){
+  const res=await evaluate(copy,group.id);
+  if(revision!==draft||modal.open||page!=='routes'||isGuest())return;
+  previews.push(`<section class="item stack"><h3>${esc(group.id)}</h3>${results(res)}</section>`);
+ }
+ dialog(t('Review policy','Проверка политики'),'save',`<p>${t('100 new connections per group with baseline metrics. Temporary failures are excluded. Saving updates the policy only.','100 новых соединений на группу по исходным метрикам, без временных отказов. Сохраняется только политика.')}</p>${previews.join('')}`,
+ changed()?t('Save revision ','Сохранить версию ')+(state.policy.revision+1):'');
+}
+
+const groupName=p=>displayName(state.groups.find(g=>g.id===p.group_id)?.name);
+const recipient=p=>`<div class="item stack tight"><b>${t('Recipient','Получатель')} · ${displayName(p.name)}</b>
+ <p>${t('Access group','Группа доступа')} · ${groupName(p)}</p>
+ <small>${t('Person ID','ID участника')} · ${esc(p.id)}</small></div>`;
+function access(){
+ const {groups,people,devices}=state;
+ return `<div class="split"><div><h1>${t('People & devices','Люди и устройства')}</h1>
+ <p class="banner">${t('Access changes take effect immediately. Invitations need owner approval.','Изменения доступа действуют сразу. Новые устройства требуют одобрения.')}</p></div>
+ <div class="row">${btn('refresh-access',t('Refresh','Обновить'),'refresh')}${btn('backup',t('Local backup','Локальная копия'),'shield')}</div></div>
+ <div class="cols"><section class="card pad stack" style="align-content:start">
+ <div class="split"><h2>${t('Access groups','Группы доступа')}</h2>${btn('group-create',t('Add group','Создать группу'),'plus','primary')}</div>
+ ${groups.map(g=>`<div class="item split"><div><b>${displayName(g.name)}</b><p>${t('Route group','Группа маршрутов')} · ${esc(g.rights.policy_group)}</p></div>
+ ${ib('group-edit',t('Change route group','Изменить группу маршрутов'),'edit',g.id)}</div>`).join('')||
+ `<p>${t('Create a group and assign one of the saved routes.','Создайте группу и назначьте ей сохранённый маршрут.')}</p>`}
+ </section><section class="card pad stack" style="align-content:start">
+ <div class="split"><h2>${t('People','Люди')}</h2>${btn('person-create',t('Add person','Добавить человека'),'plus','primary','',groups.length?'':'disabled')}</div>
+ ${people.map(p=>`<div class="item split"><div><b>${displayName(p.name)}</b><p>${groupName(p)}</p>
+ <details><summary>${t('Person details','Об участнике')}</summary><small>${t('Person ID','ID участника')} · ${esc(p.id)}</small></details></div>
+ <div class="row tight">${ib('move',t('Change group','Сменить группу'),'edit',p.id,groups.length<2)}
+ ${btn('invite',t('Invite','Пригласить'),'link','',p.id)}</div></div>`).join('')||
+ `<p>${t('Add a person to issue a one-time invitation.','Добавьте человека, чтобы создать одноразовую ссылку.')}</p>`}
+ </section></div>
+ <section class="card pad stack"><div class="row"><h2>${t('Devices','Устройства')}</h2><span class="badge">${devices.length}</span></div>
+ <p>${t('The device reports its own model and OS. IP shows the direct connection to this server, which may be a proxy. Verify the request before approving.','Модель и ОС указывает само устройство. IP относится к соединению с сервером и может принадлежать прокси. Сверьте данные перед одобрением.')}</p>
+ ${[...devices].sort((a,b)=>Number(b.status==='pending')-Number(a.status==='pending')||b.requested_at-a.requested_at).map(d=>{
+ const person=people.find(p=>p.id===d.person_id);
+ const status={pending:t('Awaiting approval','Ожидает решения'),approved:t('Approved','Одобрено'),rejected:t('Rejected','Отклонено'),revoked:t('Revoked','Отозвано')}[d.status];
+ return `<div class="item split"><div class="stack tight">
+ <div class="row"><b>${displayName(person.name)} · ${displayName(d.model)}</b><span class="badge">${status}</span></div>
+ <p>${t('Access group','Группа доступа')} · ${groupName(person)}</p>
+ <p>${displayName(d.os)} · IP ${esc(d.peer_ip)} · ${dateTime(d.requested_at)}</p>
+ <details><summary>${t('Device details','Об устройстве')}</summary>
+ <small>${t('Device ID','ID устройства')} · ${esc(d.id)}<br>${t('Person ID','ID участника')} · ${esc(person.id)}</small></details></div><div class="row">
+ ${d.status==='pending'?btn('reject',t('Reject','Отклонить'),'close','danger',d.id)+btn('approve',t('Approve','Одобрить'),'check','primary',d.id):
+ d.status==='approved'?btn('revoke',t('Revoke','Отозвать'),'','danger',d.id):''}</div></div>`;
+ }).join('')}</section>`;
+}
+async function refreshAccess(){
+ const data=await api('state');
+ serial++;
+ const keepDraft=changed();
+ if(!keepDraft){
+  state=data;draft=structuredClone({policy:data.policy,health:data.health});
+  if(!route())routeId=draft.policy.groups[0].id;
+  result=null;
+ }else{
+  if(data.policy.revision!==state.policy.revision)notify(t('Policy changed elsewhere. Reload before saving.','Политика изменена в другой сессии. Обновите её перед сохранением.'));
+  state={...data,policy:state.policy,health:state.health};
+ }
+ render();
+}
+function groupForm(id){
+ const g=state.groups.find(g=>g.id===id);
+ edit=g;
+ dialog(g?g.name:t('Add access group','Создать группу доступа'),'group',
+ (g?'':field('name',t('Name','Название'),'','maxlength="128"'))+
+ `<label>${t('Saved route group','Сохранённая группа маршрутов')}<select name="policy_group">${groupOptions(state.policy.groups,g?.rights.policy_group??routeId)}</select></label>
+ <small>${t('A group grants its route to all members. Save any new routes in the planner first.','Маршрут применяется ко всем участникам группы. Новые маршруты сначала сохраните на доске.')}</small>`,
+ t('Save','Сохранить'),btn('route-from-access',t('Create a route group','Создать группу маршрутов'),'plus','ghost'));
+}
+function personForm(id){
+ const p=state.people.find(p=>p.id===id);
+ edit=p;
+ dialog(p?p.name:t('Add person','Добавить человека'),'person',
+ (p?recipient(p):field('name',t('Name','Имя'),'','maxlength="128"'))+
+ `<label>${t('Access group','Группа доступа')}<select name="group_id">${groupOptions(state.groups,p?.group_id)}</select></label>`,
+ t('Save','Сохранить'));
+}
+function inviteForm(id){
+ const p=state.people.find(p=>p.id===id);
+ edit=p;
+ dialog(t('Invite ','Пригласить ')+p.name,'invite',
+ `${recipient(p)}<p>${state.public_origin?esc(state.public_origin):t('Local link only. This link works on this computer. Configure a public HTTPS origin before inviting another device.','Локальная ссылка работает только на этом компьютере. Для других устройств сначала задайте публичный HTTPS-адрес.')}</p>
+ <label>${t('Expires in','Срок действия')}<select name="ttl_secs">${options([[600,t('10 minutes','10 минут')],[3600,t('1 hour','1 час')],[86400,t('1 day','1 день')]],600)}</select></label>`,
+ t('Create one-time link','Создать одноразовую ссылку'));
+}
+async function issueInvite(v){
+ const person=edit;
+ const invite=await api('invites',{person_id:person.id,ttl_secs:+v.get('ttl_secs')});
+ if(!modal.open||edit!==person)return api('invites/cancel',{invite_id:invite.id});
+ const link=(state.public_origin||location.origin)+'/#invite='+encodeURIComponent(invite.token);
+ edit=invite.id;
+ dialog(t('One-time invitation','Одноразовое приглашение'),'copy',
+ `${recipient(person)}<p>${state.public_origin?'':t('Only on this computer. ','Только на этом компьютере. ')}${t('Copy before closing. Expires ','Скопируйте до закрытия. Действует до ')}${dateTime(invite.expires_at)}</p>
+ <input id="invite-link" type="password" aria-label="${t('Invitation link','Ссылка приглашения')}" readonly autocomplete="off" value="${esc(link)}">`,
+ t('Copy link','Скопировать ссылку'),btn('cancel-invite',t('Cancel invitation','Отменить приглашение'),'','danger'));
+}
+async function copyInvite(){
+ const input=$('#invite-link');
+ try{
+  await navigator.clipboard.writeText(input.value);
+  const submit=$('[data-form="copy"] .primary');
+  if(input.isConnected&&submit)submit.textContent=t('Copied','Скопировано');
+ }catch{
+  if(!input.isConnected)return;
+  setBusy(false);input.type='text';input.focus();input.select();
+  throw Error(t('Use the system Copy command.','Скопируйте выделенную ссылку вручную.'));
+ }
+}
+async function mutate(path,payload){
+ try{
+  await api(path,payload);
+ }catch(error){
+  if(path!=='invites/cancel'||error.status!==410)throw error;
+  notify(t('Invitation already expired, cancelled or used.','Приглашение уже истекло, отменено или использовано.'));
+ }
+ closeModal();await refreshAccess();
+}
+async function submit(kind,v){
+ switch(kind){
+ case 'login':{
+  const epoch=ownerEpoch;
+  const auth=await api('login',{password:v.get('password')});
+  session=auth.token;
+  try{await reload()}catch(error){if(epoch===ownerEpoch){reset();report(error)}}
+  return;
+ }
+ case 'stage':if(readStage())return applyStage();return;
+ case 'edges':{
+  const copy=structuredClone(draft),g=copy.policy.groups.find(g=>g.id===routeId);
+  g.edges=allPairs(g).filter(e=>v.has(edgeId(e)));
+  return applyDraft(copy);
+ }
+ case 'simple':case 'new-route':return addRoute(kind==='simple',v);
+ case 'json':{
+  let data;
+  try{data=JSON.parse(v.get('json'))}catch{throw Error(t('Invalid JSON.','Некорректный JSON.'))}
+  return applyDraft(data);
+ }
+ case 'save':{
+  if(!changed())return;
+  validateShape(draft);
+  const saved=await api('policy',draft);
+  Object.assign(state,saved);draft=structuredClone(saved);closeModal();selectGroup(routeId);
+  notify(t('Policy saved','Политика сохранена'));return;
+ }
+ case 'group':return edit?mutate('groups/update',{group_id:edit.id,expected_version:edit.version,policy_group:v.get('policy_group')}):
+  mutate('groups',{name:v.get('name').trim(),policy_group:v.get('policy_group')});
+ case 'person':return edit?mutate('people/move',{person_id:edit.id,expected_version:edit.membership_version,group_id:v.get('group_id')}):
+  mutate('people',{name:v.get('name').trim(),group_id:v.get('group_id')});
+ case 'invite':return issueInvite(v);
+ case 'copy':return copyInvite();
+ case 'backup':{
+  const archive=await api('backup',{});
+  dialog(t('Backup created','Копия создана'),'done',
+   `<p>${t('Revision ','Версия ')}${archive.control_revision}</p><code class="wrap">${esc(archive.filename)}<br>${esc(archive.checkpoint)}</code>
+   <p>${t('Keep the trusted checkpoint and recovery.key separate from the encrypted archive.','Храните доверенную контрольную точку и recovery.key отдельно от зашифрованного архива.')}</p>`,'',btn('close',t('Done','Готово')));
+ }
+ }
+}
+const toggle=(array,value)=>array.includes(value)?array.filter(x=>x!==value):[...array,value];
+async function logout(){
+ const epoch=ownerEpoch;
+ try{await api('logout',{})}finally{if(epoch===ownerEpoch)reset()}
+}
+function act(action,value){
+ switch(action){
+ case 'close':return closeModal();
+ case 'language':ru=!ru;return render();
+ case 'theme':dark=!dark;return render();
+ case 'logout':
+  if(!confirmDiscard())return;
+  return logout();
+ case 'reload':if(confirmDiscard())return reload();return;
+ case 'routes':page='routes';return simulate();
+ case 'access':page='access';return refreshAccess();
+ case 'preview':return preview();
+ case 'stage':return openStage(+value);
+ case 'new-stage':return openStage(route().stages.length);
+ case 'add-member':case 'remove-member':case 'member-up':case 'member-down':
+ case 'remove-stage':case 'stage-up':case 'stage-down':return changeStage(action,+value);
+ case 'edges':return editEdges();
+ case 'route-from-access':closeModal();page='routes';simulate();return newRoute(false);
+ case 'simple':case 'new-route':return newRoute(action==='simple');
+ case 'fail':failed=toggle(failed,+value);return simulate();
+ case 'break':broken=toggle(broken,value);return simulate();
+ case 'clear':failed=[];broken=[];return simulate();
+ case 'json':return jsonEditor();
+ case 'export':return exportJson();
+ case 'import':return $('#file').click();
+ case 'refresh-access':return refreshAccess();
+ case 'group-create':case 'group-edit':return groupForm(value);
+ case 'person-create':case 'move':return personForm(value);
+ case 'invite':return inviteForm(value);
+ case 'cancel-invite':return mutate('invites/cancel',{invite_id:edit});
+ case 'approve':case 'reject':case 'revoke':{
+  const d=state.devices.find(d=>d.id===value);
+  if(action==='approve'||confirm(t('Deny this device access? ','Закрыть доступ устройству? ')+cleanName(d.model)))return mutate('devices/'+action,{device_id:value});
+  return;
+ }
+ case 'backup':return dialog(t('Create local backup','Создать локальную копию'),'backup',
+  `<p>${t('The server will create an encrypted archive of saved settings and access records.','На сервере будет создан зашифрованный архив сохранённых настроек и данных доступа.')}</p>`,t('Create backup','Создать копию'));
+ }
+}
+document.addEventListener('click',event=>{
+ const button=event.target.closest('button[data-action]');
+ if(!button||button.disabled||modal.open&&!modal.contains(button))return;
+ perform(()=>act(button.dataset.action,button.dataset.value));
+});
+document.addEventListener('submit',event=>{
+ const form=event.target;
+ if(!form.matches('form[data-form]'))return;
+ event.preventDefault();
+ const button=form.querySelector('button.primary');
+ if(!button||button.disabled||busy||modal.open&&!modal.contains(form))return;
+ if($('#problem'))$('#problem').textContent='';
+ perform(()=>submit(form.dataset.form,new FormData(form)));
+});
+document.addEventListener('change',event=>{
+ const node=event.target;
+ if(busy||modal.open&&!modal.contains(node))return;
+ if(node.id==='group')selectGroup(node.value);
+ if(node.id==='file'&&node.files[0]){
+  const file=node.files[0];
+  node.value='';
+  perform(async()=>{
+   if(file.size>256*1024)throw Error(t('File exceeds 256 KiB.','Файл больше 256 КиБ.'));
+   const area=$('[name=json]');
+   const text=await file.text();
+   if(area.isConnected)area.value=text;
+  });
+ }
+});
+modal.addEventListener('cancel',e=>{e.preventDefault();if(!busy)closeModal()});
+window.addEventListener('resize',drawWires);
+window.addEventListener('hashchange',()=>{invalidateOwnerView();render()});
+window.addEventListener('beforeunload',event=>{
+ if(changed()){event.preventDefault();event.returnValue=true}
+});
+/* Device flow */
+render();
+</script>
+</body>
+</html>
