@@ -4,6 +4,16 @@ The `vpn` executable serves an embedded browser UI, manages access requests and 
 
 ## Start
 
+### Windows desktop
+
+1. Double-click `vpn.exe` from a private folder. The executable contains the UI. On the first run, type a new owner password twice in the console window. Input is hidden. Use at least 15 characters and at most 1024 UTF-8 bytes.
+2. Sign in with that password in your default browser. If no tab opens, use the address printed in the console window. The desktop launcher opens only `http://127.0.0.1:8787` after successfully binding the port. If startup fails, check the error in the window before pressing Enter. Never enter your password on a page served by a different process.
+3. Keep the console window open while working. Reopen the printed address if you close the browser tab. Press Ctrl+C to stop the server. If you close the console window, double-click the executable again and sign in. The owner and saved settings remain in `%LOCALAPPDATA%\Waymesh`. A second copy cannot take over an active directory.
+
+**Optional startup at Windows sign-in.** After completing setup, keep the executable at a stable path under your control. Press Win+R, enter `shell:startup` and create a shortcut in that folder with a target such as `"C:\Path To\vpn.exe" serve`. Replace the quoted path with yours. On your next sign-in the shortcut starts only the initialized local server. Open the address printed in its window to sign in. Delete the shortcut to disable future launches and use Ctrl+C to stop a running copy. Waymesh creates no startup entries on its own.
+
+### Command line
+
 Build from the workspace root with `cargo build --release -p vpn --locked`. Run the following commands with the resulting `target/release/vpn` or `vpn.exe` on your path.
 
 ```text

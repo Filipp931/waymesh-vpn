@@ -210,6 +210,7 @@ pub async fn serve(
     port: u16,
     public_origin: Option<String>,
     guest_port: u16,
+    ready: impl FnOnce(&str),
 ) -> Result<(), Box<dyn std::error::Error>> {
     let guest = public_origin.as_deref().map(Origin::guest).transpose()?;
     let app = App {
@@ -249,6 +250,7 @@ pub async fn serve(
         println!("Guest proxy target: http://{}", socket.local_addr()?);
     }
     std::io::stdout().flush()?;
+    ready(&url);
     if let Some((socket, enroll)) = guest {
         tokio::try_join!(listen(local, console), listen(socket, enroll))?;
     } else {

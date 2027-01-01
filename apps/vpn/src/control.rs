@@ -78,6 +78,19 @@ fn routing_connection(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+// An empty SQLite file can acquire a provisional schema in open_at_least
+// before the revision check rolls it back. Verify the committed state alone.
+fn pending_setup(path: &Path) -> Result<bool> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+    Ok(db.query_row(
+        "SELECT revision = 0 AND NOT EXISTS(SELECT 1 FROM owner)
+         FROM control JOIN network USING(id) WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 pub struct Control {
     pub access: AccessStore,
     pub db: Connection,
@@ -95,23 +108,56 @@ pub struct Archive {
 }
 
 impl Control {
+    // Missing files, interrupted setup and failed recovery must stay distinct.
+    // Only an empty store can go through the ordinary owner bootstrap again.
+    #[cfg(windows)]
+    pub fn open_desktop(
+        directory: &Path,
+    ) -> std::result::Result<Option<Self>, Box<dyn std::error::Error>> {
+        let path = directory.join(DATABASE);
+        if !path.try_exists()? {
+            if directory.join(KEY).try_exists()? || directory.join(PROOF_START).try_exists()? {
+                return Err(Error::Incompatible.into());
+            }
+            return Ok(None);
+        }
+        match Self::open(directory.to_owned()) {
+            Ok(control) => Ok(Some(control)),
+            Err(error)
+                if error.downcast_ref::<Error>() == Some(&Error::Rollback)
+                    && !directory.join(PROOF_START).try_exists()?
+                    && pending_setup(&path)? =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn initialize(directory: PathBuf, password: &str) -> Result<()> {
         private_dir(&directory, true)?;
         let _lock = lock_directory(&directory)?;
         let path = directory.join(DATABASE);
         // A failed restore or a lost database must not silently become a
         // different network using the previous recovery key.
-        if !path.try_exists()?
-            && (directory.join(PROOF_START).try_exists()? || directory.join(KEY).try_exists()?)
-        {
+        let key = directory.join(KEY);
+        if directory.join(PROOF_START).try_exists()? {
             return Err(Error::Incompatible);
+        }
+        // Recheck under the directory lock after the interactive prompt.
+        if key.try_exists()? {
+            if !path.try_exists()? {
+                return Err(Error::Incompatible);
+            }
+            if !pending_setup(&path)? {
+                return Err(Error::AlreadyInitialized);
+            }
         }
         let mut access = AccessStore::open(&path)?;
         if access.control_revision()? != 0 {
             return Err(Error::AlreadyInitialized);
         }
         Routing::install(&mut routing_connection(&path)?)?;
-        let key = directory.join(KEY);
         if key.try_exists()? {
             key_at(&key)?;
         } else {

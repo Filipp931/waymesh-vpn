@@ -2,6 +2,8 @@
 
 mod api;
 mod control;
+#[cfg(windows)]
+mod desktop;
 mod http;
 mod routes;
 
@@ -18,6 +20,10 @@ use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(version, about = "Waymesh access control and offline route simulation")]
+#[cfg_attr(
+    windows,
+    command(after_help = "Double-click vpn.exe to set up and open the local console.")
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -61,34 +67,39 @@ enum Command {
 }
 
 fn password(stdin: bool) -> Result<Zeroizing<String>, &'static str> {
+    if !stdin {
+        return confirmed_password(hidden_prompt)?.ok_or("Passwords differ");
+    }
     let mut value = Zeroizing::new(String::new());
-    if stdin {
-        io::stdin()
-            .lock()
-            .take(1027)
-            .read_to_string(&mut value)
-            .map_err(|_| "Cannot read the password from stdin")?;
-        if value.ends_with('\n') {
+    io::stdin()
+        .lock()
+        .take(1027)
+        .read_to_string(&mut value)
+        .map_err(|_| "Cannot read the password from stdin")?;
+    if value.ends_with('\n') {
+        value.pop();
+        if value.ends_with('\r') {
             value.pop();
-            if value.ends_with('\r') {
-                value.pop();
-            }
-        }
-        if value.contains(['\n', '\r']) {
-            return Err("Supply a single password line");
-        }
-    } else {
-        *value = rpassword::prompt_password("New owner password (15+ characters): ")
-            .map_err(|_| "Cannot read the password from the terminal")?;
-        let confirm = Zeroizing::new(
-            rpassword::prompt_password("Repeat password: ")
-                .map_err(|_| "Cannot read the password from the terminal")?,
-        );
-        if value != confirm {
-            return Err("Passwords differ");
         }
     }
+    if value.contains(['\n', '\r']) {
+        return Err("Supply a single password line");
+    }
     Ok(value)
+}
+
+fn hidden_prompt(prompt: &str) -> Result<Zeroizing<String>, &'static str> {
+    rpassword::prompt_password(prompt)
+        .map(Zeroizing::new)
+        .map_err(|_| "Cannot read the password from the terminal")
+}
+
+fn confirmed_password(
+    mut prompt: impl FnMut(&str) -> Result<Zeroizing<String>, &'static str>,
+) -> Result<Option<Zeroizing<String>>, &'static str> {
+    let value = prompt("New owner password (15+ characters): ")?;
+    let confirm = prompt("Repeat password: ")?;
+    Ok((value == confirm).then_some(value))
 }
 
 fn data_directory(dir: Option<PathBuf>) -> Result<PathBuf, &'static str> {
@@ -118,6 +129,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 port,
                 public_origin,
                 guest_port.unwrap_or(8788),
+                |_| {},
             ))?;
         }
         Command::Restore {
@@ -136,6 +148,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if std::env::args_os().len() == 1 {
+        return desktop::run();
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
