@@ -7,7 +7,7 @@ use russh::{
 use secrecy::ExposeSecret;
 use tokio::{sync::oneshot, time::timeout};
 
-use crate::{Credential, Error, InstallStatus, Request, Target};
+use crate::{Credential, Error, InstallStatus, Request, Script, Target};
 
 const HANDSHAKE: Duration = Duration::from_secs(15);
 const TRANSACTION: Duration = Duration::from_secs(150);
@@ -44,7 +44,9 @@ impl client::Handler for HostKey {
 
 async fn connect(address: SocketAddr, key: HostKey) -> Result<client::Handle<HostKey>, Error> {
     let mut config = client::Config::default();
-    config.inactivity_timeout = Some(Duration::from_secs(30));
+    // A non-interactive package operation can be quiet for the entire SSH
+    // command. Authentication still has its own shorter deadline.
+    config.inactivity_timeout = Some(TRANSACTION);
     config.max_channels = 1;
     config.channel_buffer_size = 8;
     client::connect(Arc::new(config), address, key)
@@ -137,13 +139,21 @@ impl Removal {
 }
 
 pub(super) async fn run(target: &Target, request: Request<'_>) -> Result<InstallStatus, Error> {
+    match exchange(target, request).await?.as_slice() {
+        b"upload\ncreated\n" | b"resumed\n" => Ok(InstallStatus::Created),
+        b"unchanged\n" => Ok(InstallStatus::Unchanged),
+        _ => Err(Error::Remote),
+    }
+}
+
+pub(super) async fn exchange(target: &Target, request: Request<'_>) -> Result<Vec<u8>, Error> {
     transact(authenticate(target).await?, request).await
 }
 
 async fn transact(
     session: client::Handle<HostKey>,
     request: Request<'_>,
-) -> Result<InstallStatus, Error> {
+) -> Result<Vec<u8>, Error> {
     timeout(TRANSACTION, async {
         let result = execute(&session, request).await;
         let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
@@ -153,11 +163,9 @@ async fn transact(
     .map_err(|_| Error::Timeout)?
 }
 
-pub(super) fn command() -> String {
+pub(super) fn command(script: Script) -> String {
     // All command text is shipped with this crate. Normalize Windows checkouts.
-    let script = include_str!("install.sh")
-        .replace("\r\n", "\n")
-        .replace('\'', "'\\''");
+    let script = script.body().replace('\'', "'\\''");
     format!(
         "exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /usr/bin/timeout -k 15 120 /bin/bash -c '{script}'"
     )
@@ -166,31 +174,40 @@ pub(super) fn command() -> String {
 async fn execute(
     session: &client::Handle<HostKey>,
     request: Request<'_>,
-) -> Result<InstallStatus, Error> {
+) -> Result<Vec<u8>, Error> {
     let channel = session
         .channel_open_session()
         .await
         .map_err(|_| Error::Remote)?;
     channel
-        .exec(true, command())
+        .exec(true, command(request.script))
         .await
         .map_err(|_| Error::Remote)?;
     let (mut reader, writer) = channel.split();
+    // Send only metadata until the pinned installer requests a fresh upload.
+    // A retry can verify the exact files without sending either file again.
+    writer
+        .data(request.header.as_bytes())
+        .await
+        .map_err(|_| Error::Remote)?;
+    let install = !request.binary.is_empty();
+    if !install {
+        writer.eof().await.map_err(|_| Error::Remote)?;
+    }
     let upload = async {
-        writer.data(request.header.as_bytes()).await?;
         writer.data(request.binary).await?;
         writer.data(request.config).await?;
         writer.eof().await
     };
     tokio::pin!(upload);
-    let mut sent = None;
+    let mut sent = (!install).then_some(true);
     let mut output = Vec::new();
     let mut received = 0;
     let mut status = None;
     // A preflight refusal can arrive before the first SSH window is drained.
     loop {
         let message = tokio::select! {
-            result = &mut upload, if sent.is_none() => {
+            result = &mut upload, if sent.is_none() && output == b"upload\n" => {
                 sent = Some(result.is_ok());
                 continue;
             }
@@ -219,12 +236,12 @@ async fn execute(
             _ => {}
         }
     }
-    // An identical installation can be recognized from the header before
-    // the upload finishes. Removal has no binary and can never create a unit.
-    let install = !request.binary.is_empty();
     match (status, output.as_slice()) {
-        (Some(0), b"created\n") if install && sent == Some(true) => Ok(InstallStatus::Created),
-        (Some(0), b"unchanged\n") if install || sent == Some(true) => Ok(InstallStatus::Unchanged),
+        (Some(0), _) if request.script == Script::Preflight => Ok(output),
+        (Some(0), b"installed\n") if request.script == Script::Packages => Ok(output),
+        (Some(0), b"upload\ncreated\n") if install && sent == Some(true) => Ok(output),
+        (Some(0), b"resumed\n") if install => Ok(output),
+        (Some(0), b"unchanged\n") if request.script == Script::Relay => Ok(output),
         (Some(40), _) => Err(Error::Platform),
         (Some(41), _) => Err(Error::Busy),
         (Some(42), _) => Err(Error::Conflict),
@@ -233,6 +250,8 @@ async fn execute(
         (Some(45), _) => Err(Error::Transfer),
         (Some(46), _) => Err(Error::Service),
         (Some(47), _) => Err(Error::Cleanup),
+        (Some(48), _) => Err(Error::Packages),
+        (Some(49), _) => Err(Error::Space),
         (Some(124 | 137), _) => Err(Error::Timeout),
         _ => Err(Error::Remote),
     }

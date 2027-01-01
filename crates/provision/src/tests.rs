@@ -23,6 +23,10 @@ pub(super) fn binary() -> Vec<u8> {
     image
 }
 
+pub(super) fn ssh_address(port: u16) -> SocketAddr {
+    (Ipv4Addr::new(100, 63, 0, 1), port).into()
+}
+
 pub(super) fn configuration(port: u16) -> SecretString {
     Endpoint::generate(std::net::Ipv4Addr::LOCALHOST, port)
         .unwrap()
@@ -50,9 +54,9 @@ fn rejects_bad_inputs_before_ssh() {
     let image = binary();
     assert!(Request::remove(Uuid::nil()).is_err());
     for (ssh, port) in [(22, 443), (22, 9002), (9001, 9001)] {
-        assert!(Request::install(id, ssh, port, &config, &image).is_err());
+        assert!(Request::install(id, ssh_address(ssh), port, &config, &image).is_err());
     }
-    assert!(Request::install(id, 22, 9001, &config, b"not ELF").is_err());
+    assert!(Request::install(id, ssh_address(22), 9001, &config, b"not ELF").is_err());
     for invalid in [
         r#"{"port":9001,"key":"$(whoami)"}"#,
         r#"{"port":9001,"key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#,
@@ -60,7 +64,50 @@ fn rejects_bad_inputs_before_ssh() {
         r#"{"port":9001,"key":"AQEBAQEBAQEBAQEBAQEBAQ==","method":"unknown"}"#,
         r#"{"port":9001,"key":"AAAAAAAAAAAAAAAAAAAAAA==","method":"2022-blake3-aes-128-gcm"}"#,
     ] {
-        assert!(Request::install(id, 22, 9001, &invalid.into(), &image).is_err());
+        assert!(Request::install(id, ssh_address(22), 9001, &invalid.into(), &image).is_err());
+    }
+}
+
+#[test]
+fn preflight_accepts_only_requested_ports_fixed_tools_and_known_states() {
+    let check = |port| PortRequest {
+        id: None,
+        source: None,
+        port,
+    };
+    let address = ssh_address(2200);
+    for ports in [
+        vec![],
+        vec![check(22)],
+        vec![check(9001); 2],
+        vec![check(9002); 17],
+    ] {
+        assert!(preflight::inventory(address, &ports, 1024).is_err());
+    }
+    let requested = [check(9001)];
+    for reply in [
+        "check debian 1 1 1 1 1 0 1 1 tool\n9001 free allowed\n",
+        "check debian 1 1 1 1 1 0 1 1 ss ss\n9001 free allowed\n",
+        "check debian 1 1 1 1 1 0 1 1 ss\n9001 free allowed\n",
+        "check debian 1 1 1 1 1 1 1 1\n9001 unknown unknown\n20001 free allowed\n",
+        "check debian 1 1 1 1 1 0 1 1\n9001 owned allowed\n",
+        "check debian 1 1 1 1 1 0 1 1\n9001 incomplete allowed\n",
+        "check debian 1 1 1 1 1 0 1 1\n9001 ssh allowed\n",
+        "check debian 1 1 1 1 1 0 1 1\n9002 free allowed\n",
+        "check debian 1 1 1 1 1 0 1 1\n9001 free allowed\n20002 udp restricted\n",
+        "check debian 1 1 1 1 1 0 1 1\n9001 free allowed\n2200 free allowed\n",
+        "check debian 1 1 1 1 1 0 1 1\n9001 free allowed\n20001 free allowed\n20002 free allowed\n",
+        "check debian 1 1 1 1 1 0 1 1\n9001 free allowed",
+    ] {
+        assert!(preflight::parse(reply.as_bytes(), address.port(), &requested).is_err());
+    }
+    for names in [
+        vec![],
+        vec!["openssh-server"],
+        vec!["iproute2", "iproute2"],
+        vec!["iproute2\ngrep"],
+    ] {
+        assert!(preflight::packages(&names, false).is_err());
     }
 }
 
@@ -71,20 +118,28 @@ fn variable_key_sizes_preserve_static_command_and_exact_config() {
         let endpoint =
             Endpoint::generate_with_method(std::net::Ipv4Addr::LOCALHOST, 9001, method).unwrap();
         let config = endpoint.config_json().unwrap();
-        let req = Request::install(Uuid::new_v4(), 22, 9001, &config, &image).unwrap();
+        let req = Request::install(Uuid::new_v4(), ssh_address(22), 9001, &config, &image).unwrap();
         assert!(req.config == config.expose_secret().as_bytes());
-        assert!(!ssh::command().contains(endpoint.key.expose_secret()));
+        assert!(!ssh::command(Script::Relay).contains(endpoint.key.expose_secret()));
         assert!(!req.header.contains(endpoint.key.expose_secret()));
         let oversized = format!("{:1025}", config.expose_secret()).into();
-        assert!(Request::install(Uuid::new_v4(), 22, 9001, &oversized, &image).is_err());
+        assert!(
+            Request::install(Uuid::new_v4(), ssh_address(22), 9001, &oversized, &image).is_err()
+        );
     }
 }
 
 #[derive(Clone, Copy)]
 enum Reply {
     Normal,
+    AlreadyPresent,
+    Resumed,
+    FalseCreated,
     MissingExit,
     WrongAction,
+    TimedOut,
+    Inspect,
+    Packages,
 }
 
 #[derive(Clone)]
@@ -143,18 +198,43 @@ impl server::Handler for Fixture {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        assert_eq!(data, ssh::command().as_bytes());
-        assert!(!ssh::command().contains(&self.id.simple().to_string()));
+        let script = match *self.reply.lock().unwrap() {
+            Reply::Inspect => Script::Preflight,
+            Reply::Packages => Script::Packages,
+            _ => Script::Relay,
+        };
+        assert!(data == ssh::command(script).as_bytes());
+        assert!(!ssh::command(script).contains(&self.id.simple().to_string()));
         session.channel_success(channel)
     }
 
     async fn data(
         &mut self,
-        _: ChannelId,
+        channel: ChannelId,
         data: &[u8],
-        _: &mut Session,
+        session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.received.extend_from_slice(data);
+        if self.received.starts_with(b"install ")
+            && self.received.last() == Some(&b'\n')
+            && self.received.iter().filter(|&&b| b == b'\n').count() == 1
+        {
+            assert!(self.expected.starts_with(&self.received));
+            let response = match *self.reply.lock().unwrap() {
+                Reply::AlreadyPresent => Some(b"unchanged\n".as_slice()),
+                Reply::Resumed => Some(b"resumed\n".as_slice()),
+                Reply::FalseCreated => Some(b"created\n".as_slice()),
+                _ => None,
+            };
+            if let Some(response) = response {
+                session.data(channel, response)?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                return session.close(channel);
+            }
+            session.data(channel, b"upl".as_slice())?;
+            session.data(channel, b"oad\n".as_slice())?;
+        }
         Ok(())
     }
 
@@ -164,7 +244,14 @@ impl server::Handler for Fixture {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let reply = *self.reply.lock().unwrap();
-        if self.received == *self.expected || matches!(reply, Reply::WrongAction) {
+        if matches!(reply, Reply::Inspect) && self.received == b"check 22 1024 1\n- 9001 -\n" {
+            session.data(
+                channel,
+                b"check debian 1 1 1 1 1 0 1 1 ss\n9001 unknown unknown\n".as_slice(),
+            )?;
+        } else if matches!(reply, Reply::Packages) && self.received == b"packages 0 iproute2\n" {
+            session.data(channel, b"installed\n".as_slice())?;
+        } else if self.received == *self.expected || matches!(reply, Reply::WrongAction) {
             session.data(channel, b"created\n".as_slice())?;
         } else if self.received == format!("remove {}\n", self.id.simple()).as_bytes() {
             session.data(channel, b"unchanged\n".as_slice())?;
@@ -172,7 +259,14 @@ impl server::Handler for Fixture {
             session.data(channel, vec![b'x'; 4097])?;
         }
         if !matches!(reply, Reply::MissingExit) {
-            session.exit_status_request(channel, 0)?;
+            session.exit_status_request(
+                channel,
+                if matches!(reply, Reply::TimedOut) {
+                    124
+                } else {
+                    0
+                },
+            )?;
         }
         session.eof(channel)?;
         session.close(channel)
@@ -193,7 +287,7 @@ async fn verifies_host_before_authentication_and_streams_only_over_stdin() {
     let mut image = binary();
     image.resize(3 * 1024 * 1024, 17); // Larger than the initial SSH channel window.
     let config = configuration(9001);
-    let request = Request::install(id, 22, 9001, &config, &image).unwrap();
+    let request = Request::install(id, ssh_address(22), 9001, &config, &image).unwrap();
     let fixture = Fixture {
         logins: logins.clone(),
         reply: reply.clone(),
@@ -207,7 +301,7 @@ async fn verifies_host_before_authentication_and_streams_only_over_stdin() {
     server_config.auth_rejection_time = Duration::ZERO;
     let settings = Arc::new(server_config);
     let task = tokio::spawn(async move {
-        for _ in 0..8 {
+        for _ in 0..14 {
             let (socket, _) = listener.accept().await.unwrap();
             if let Ok(session) = server::run_stream(settings.clone(), socket, fixture.clone()).await
             {
@@ -243,7 +337,7 @@ async fn verifies_host_before_authentication_and_streams_only_over_stdin() {
     // Even correct output without a final status leaves the result unknown.
     *reply.lock().unwrap() = Reply::MissingExit;
     for request in [
-        Request::install(id, 22, 9001, &config, &image).unwrap(),
+        Request::install(id, ssh_address(22), 9001, &config, &image).unwrap(),
         Request::remove(id).unwrap(),
     ] {
         assert_eq!(ssh::run(&target, request).await, Err(Error::Remote));
@@ -254,5 +348,32 @@ async fn verifies_host_before_authentication_and_streams_only_over_stdin() {
         Err(Error::Remote)
     );
     assert_eq!(logins.load(Ordering::SeqCst), 6);
+    *reply.lock().unwrap() = Reply::TimedOut;
+    assert_eq!(
+        ssh::run(&target, Request::remove(id).unwrap()).await,
+        Err(Error::Timeout)
+    );
+    *reply.lock().unwrap() = Reply::Inspect;
+    let ports = [PortRequest {
+        id: None,
+        port: 9001,
+        source: None,
+    }];
+    let request = preflight::inventory(ssh_address(22), &ports, 1024).unwrap();
+    let reply_bytes = ssh::exchange(&target, request).await.unwrap();
+    let report = preflight::parse(&reply_bytes, 22, &ports).unwrap();
+    assert_eq!(report.packages, ["iproute2"]);
+    *reply.lock().unwrap() = Reply::Packages;
+    let request = preflight::packages(&report.packages, false).unwrap();
+    assert!(ssh::exchange(&target, request).await.is_ok());
+    for (mode, expected) in [
+        (Reply::AlreadyPresent, Ok(InstallStatus::Unchanged)),
+        (Reply::Resumed, Ok(InstallStatus::Created)),
+        (Reply::FalseCreated, Err(Error::Remote)),
+    ] {
+        *reply.lock().unwrap() = mode;
+        let req = Request::install(id, ssh_address(22), 9001, &config, &image).unwrap();
+        assert_eq!(ssh::run(&target, req).await, expected);
+    }
     task.await.unwrap();
 }

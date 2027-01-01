@@ -3918,6 +3918,7 @@ dependencies = [
  "rand 0.10.5",
  "russh",
  "secrecy",
+ "serde",
  "sha2 0.10.9",
  "thiserror 2.0.30",
  "tokio",

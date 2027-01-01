@@ -1,144 +1,153 @@
-# Run by ssh.rs under bash with an empty environment and an outer deadline.
-set -euo pipefail
-umask 077
-export SYSTEMD_PAGER=cat
-root=
-opt=$root/opt
-units=$root/etc/systemd/system
-wants=$units/multi-user.target.wants
-
-read -r action id port size config_size binary_sum config_sum extra || exit 45
+read -r action id port size config_size binary_sum config_sum source extra || exit 45
 [[ $id =~ ^[0-9a-f]{32}$ && -z $extra ]] || exit 45
-if [[ $action == install ]]; then
+if [[ $action == install || $action == verify ]]; then
     [[ $port =~ ^[1-9][0-9]{3,4}$ && $size =~ ^[1-9][0-9]{1,8}$ &&
        $config_size =~ ^[1-9][0-9]{0,3}$ && $binary_sum =~ ^[0-9a-f]{64}$ &&
-       $config_sum =~ ^[0-9a-f]{64}$ ]] || exit 45
+       $config_sum =~ ^[0-9a-f]{64}$ &&
+       ( $source == - || $source =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ) ]] || exit 45
     (( port >= 1024 && port <= 65535 && size <= 134217728 && config_size <= 1024 )) || exit 45
 elif [[ $action != remove || -n $port ]]; then
     exit 45
 fi
 
-name=waymesh-relay-$id
-unit=$name.service
-account=wm-${id:0:26}
-dir=$opt/$name
-fragment=$dir/$unit
-link=$units/$unit
-boot=$wants/$unit
-files=(owner port relay config.json "$unit" manifest)
-
-# Reject untrusted parents before opening a file or following any links.
-safe_parent() {
-    [[ -d $1 && ! -L $1 && $(stat -c %u "$1") == 0 ]] &&
-        (( (8#$(stat -c %a "$1") & 0022) == 0 ))
-}
-platform() {
-    [[ $EUID == 0 && $(uname -sm) == 'Linux x86_64' && -d $root/run/systemd/system ]] || return 1
-    # Read only the two fields needed here. Do not execute os-release.
-    local distro version
-    distro=$(sed -n 's/^ID=//p' "$root/etc/os-release" | tr -d '"') || return 1
-    version=$(sed -n 's/^VERSION_ID=//p' "$root/etc/os-release" | tr -d '"') || return 1
-    case $distro in
-        debian) [[ $version =~ ^[0-9]+$ ]] && (( version >= 12 )) || return 1 ;;
-        ubuntu) [[ $version =~ ^([0-9]+)\.([0-9]+)$ ]] &&
-            (( BASH_REMATCH[1] > 24 || (BASH_REMATCH[1] == 24 && 10#${BASH_REMATCH[2]} >= 4) )) || return 1 ;;
-        *) return 1 ;;
-    esac
-    command -v systemctl ss flock sha256sum getent >/dev/null || return 1
-    safe_parent "$opt" && safe_parent "$units" && safe_parent "$wants"
-}
+scope
 platform || exit 40
 # Directory flock has no persistent lock file. Serialize checks across ports.
 exec 9<"$opt"
 flock -n 9 || exit 41
 
-present() { [[ -e $1 || -L $1 ]]; }
-our_link() { [[ -L $1 && $(readlink "$1") == "$fragment" ]]; }
-property() { systemctl show "$unit" --property="$1" --value; }
-loaded() {
-    [[ $(property LoadState) == loaded ]] &&
-        [[ $(realpath -e "$(property FragmentPath)") == "$fragment" ]] &&
-        [[ -z $(property DropInPaths) ]]
-}
-digest() { sha256sum "$1" | cut -d ' ' -f1; }
-manifest() { (cd "$1" && sha256sum owner port relay config.json "$unit"); }
-owned() {
-    local file mode
-    [[ ! -L $dir && -d $dir && $(stat -c '%u:%g:%a' "$dir") == 0:0:755 ]] || return 1
-    our_link "$link" && our_link "$boot" || return 1
-    [[ $(find "$dir" -mindepth 1 -maxdepth 1 -printf .) == ...... ]] || return 1
-    for file in "${files[@]}"; do
-        mode=600
-        case $file in
-            relay) mode=755 ;;
-            "$unit") mode=644 ;;
-        esac
-        [[ ! -L $dir/$file && -f $dir/$file &&
-           $(stat -c '%u:%g:%h:%a' "$dir/$file") == "0:0:1:$mode" ]] || return 1
-    done
-    [[ $(<"$dir/owner") == "waymesh-v1 $id" ]] &&
-        manifest "$dir" | cmp -s - "$dir/manifest" && loaded
-}
 erase_files() {
     local file
-    for file in "${files[@]}"; do
+    for file in "${files[@]}" pending; do
         rm -f -- "$1/$file" || return 1
     done
     rmdir -- "$1"
 }
-ready() {
-    local pid sockets
-    systemctl is-active --quiet "$unit" || return 1
-    pid=$(property MainPID) || return 1
-    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
-    sockets=$(ss -H -ltnup "sport = :$port") || return 1
-    grep -Eq "^tcp .*pid=$pid," <<< "$sockets" &&
-        grep -Eq "^udp .*pid=$pid," <<< "$sockets"
+
+# Keep a receipt until the last unlink. After interruption only another
+# explicit remove can finish, and only for the same directory and bytes.
+begin_removal() {
+    local temp
+    temp=$(mktemp "$opt/.waymesh.remove.XXXXXXXXXX") || return 1
+    {
+        echo "waymesh-remove-v1 $id $(stat -c '%d:%i' "$dir")"
+        (cd "$dir" && sha256sum "${files[@]}" && {
+            if present pending; then sha256sum pending; fi
+        })
+    } > "$temp" || { rm -f -- "$temp"; return 1; }
+    mv -Tn -- "$temp" "$receipt" && [[ ! -e $temp ]]
 }
-if present "$dir" || present "$link" || present "$boot"; then
-    owned || exit 42
-    if [[ $action == remove ]]; then
-        systemctl stop "$unit" || exit 47
-        rm -- "$boot" "$link" || exit 47
-        systemctl daemon-reload || exit 47
-        erase_files "$dir" || exit 47
-    else
-        [[ $(<"$dir/port") == "$port" && $(digest "$dir/relay") == "$binary_sum" &&
-           $(digest "$dir/config.json") == "$config_sum" ]] || exit 42
-        ready || exit 46
+finish_removal() {
+    local format owner inode extra sum file expected count mode
+    local -a remaining=()
+    regular "$receipt" 600 || return 1
+    {
+        read -r format owner inode extra || return 1
+        [[ $format == waymesh-remove-v1 && $owner == "$id" && $inode =~ ^[0-9]+:[0-9]+$ && -z $extra ]] || return 1
+        if present "$dir"; then
+            [[ ! -L $dir && -d $dir && $(stat -c '%u:%g:%a:%d:%i' "$dir") == "0:0:755:$inode" ]] || return 1
+        fi
+        for expected in "${files[@]}" pending; do
+            if ! read -r sum file extra; then [[ $expected == pending ]] || return 1; break; fi
+            [[ $file == "$expected" && $sum =~ ^[a-f0-9]{64}$ && -z $extra ]] || return 1
+            mode=600
+            case $file in
+                owner) [[ $sum == "$(printf 'waymesh-v1 %s\n' "$id" | digest -)" ]] || return 1 ;;
+                relay) mode=755 ;;
+                "$unit") mode=644; [[ $sum == "$(unit_text | digest -)" ]] || return 1 ;;
+            esac
+            if present "$dir/$file"; then
+                regular "$dir/$file" "$mode" && [[ $(digest "$dir/$file") == "$sum" ]] || return 1
+                remaining+=("$file")
+            fi
+        done
+        if read -r extra; then return 1; fi
+    } < "$receipt"
+    if present "$dir"; then
+        count=$(find "$dir" -mindepth 1 -maxdepth 1 -printf .) || return 1
+        (( ${#count} == ${#remaining[@]} )) || return 1
     fi
+    if present "$link" || present "$boot"; then
+        intact && compatible || return 1
+        if [[ $(property LoadState) != not-found ]]; then loaded && systemctl stop "$unit" || return 1; fi
+        if present "$boot"; then our_link "$boot" && rm -- "$boot" || return 1; fi
+        if present "$link"; then our_link "$link" && rm -- "$link" || return 1; fi
+    fi
+    systemctl daemon-reload && [[ $(property LoadState) == not-found ]] || return 1
+    if present "$dir"; then
+        for file in "${remaining[@]}"; do rm -- "$dir/$file" || return 1; done
+        rmdir -- "$dir" || return 1
+    fi
+    rm -- "$receipt"
+}
+if [[ $action == remove ]]; then
+    # A private upload can only be verified against a matching retry.
+    for old in "$opt/.waymesh.$id."*; do
+        if present "$old"; then exit 42; fi
+    done
+fi
+if present "$receipt"; then
+    [[ $action == remove ]] || exit 42
+    finish_removal || exit 47
     echo unchanged
     exit 0
 fi
-[[ $(property LoadState) == not-found ]] || exit 42
-if [[ $action == remove ]]; then
-    echo unchanged
-    exit 0
+resume=0
+if present "$dir" || present "$link" || present "$boot"; then
+    intact && compatible || exit 42
+    if present "$dir/pending"; then
+        [[ $action != verify ]] || exit 42
+        resume=1
+    else
+        our_link "$link" && our_link "$boot" && loaded || exit 42
+    fi
+    if [[ $action == remove ]]; then
+        begin_removal && finish_removal || exit 47
+        echo unchanged
+        exit 0
+    fi
+    [[ $(<"$dir/port") == "$port" && $(digest "$dir/relay") == "$binary_sum" &&
+       $(digest "$dir/config.json") == "$config_sum" ]] || exit 42
+    if (( !resume )); then
+        ready || exit 46
+        echo unchanged
+        exit 0
+    fi
+    if loaded && systemctl is-active --quiet "$unit"; then
+        owned && ready || exit 46
+        rm -- "$dir/pending" || exit 47
+        echo unchanged
+        exit 0
+    fi
+else
+    [[ $(property LoadState) == not-found && $action != verify ]] || exit 42
+    if [[ $action == remove ]]; then
+        echo unchanged
+        exit 0
+    fi
 fi
 for db in passwd group; do
     if getent "$db" "$account" >/dev/null; then exit 42; else [[ $? == 2 ]] || exit 40; fi
 done
 
 # Even a stopped managed unit has a reserved port. Never stop any other unit.
-for other in "$opt"/waymesh-relay-*; do
-    [[ $other =~ /waymesh-relay-[a-f0-9]{32}$ && ! -L $other && -d $other &&
-       ! -L $other/port && -f $other/port ]] || continue
-    if grep -Fqx "$port" "$other/port"; then exit 43; fi
-done
-listeners=$(ss -H -ltnu "sport = :$port") || exit 40
+reservations "$dir" || exit 42
+[[ -z ${reserved[$port]:-} ]] || exit 43
+(( resume )) || enough_space "$size" || exit 49
+listeners=$(ss -H -antu "sport = :$port") || exit 40
 [[ -z $listeners ]] || exit 43
 
-# Never change a firewall. Recognize simple allow rules, and defer complicated
-# rulesets to the operator. Cloud firewall verification requires an outside probe.
 check_firewall() {
     local rules proto
     if command -v ufw >/dev/null; then
         rules=$(ufw status) || return 1
         if grep -q '^Status: active' <<< "$rules"; then
             for proto in tcp udp; do
-                grep -Eq "^$port(/$proto)?[[:space:]]+ALLOW[[:space:]]+Anywhere[[:space:]]*$" <<< "$rules" || return 1
+                ufw_allows "$proto" || return 1
             done
             return 0
+        elif ! grep -q '^Status: inactive' <<< "$rules"; then
+            return 1
         fi
     fi
     if systemctl is-active --quiet firewalld; then
@@ -159,6 +168,23 @@ check_firewall() {
 }
 check_firewall || exit 44
 
+# A hard interruption during upload leaves a private staging tree. Only
+# discard a matching prefix after checking a complete replacement upload.
+discard_partial() {
+    local old=$1 file bytes members expected=.
+    [[ ! -L $old && -d $old && $(stat -c '%u:%g:%a' "$old") =~ ^0:0:7(00|55)$ ]] &&
+        regular "$old/pending" 600 && cmp -s "$old/pending" "$stage/pending" || return 1
+    for file in "${files[@]}"; do
+        if present "$old/$file"; then
+            [[ ! -L $old/$file && -f $old/$file && $(stat -c '%u:%g:%h' "$old/$file") == 0:0:1 ]] || return 1
+            bytes=$(stat -c %s "$old/$file") && cmp -s -n "$bytes" "$old/$file" "$stage/$file" || return 1
+            expected+=.
+        fi
+    done
+    members=$(find "$old" -mindepth 1 -maxdepth 1 -printf .) && [[ $members == "$expected" ]] || return 1
+    erase_files "$old"
+}
+
 stage=
 published=0
 linked=0
@@ -168,72 +194,46 @@ rollback() {
     local rc=$?
     trap - EXIT HUP INT TERM
     if (( started )); then
-        loaded && systemctl stop "$unit" || exit 47
+        owned && systemctl stop "$unit" || exit 47
     fi
     if (( enabled )); then our_link "$boot" && rm -- "$boot" || exit 47; fi
     if (( linked )); then
         our_link "$link" && rm -- "$link" || exit 47
         systemctl daemon-reload || rc=47
     fi
-    if (( published )); then erase_files "$dir" || exit 47; fi
+    if (( published )); then intact && erase_files "$dir" || exit 47; fi
     if [[ -n $stage && -d $stage ]]; then erase_files "$stage" || exit 47; fi
     exit "$rc"
 }
 trap rollback EXIT
 trap 'exit 45' HUP INT TERM
 
-stage=$(mktemp -d "$opt/.waymesh.XXXXXXXXXX")
-head -c "$size" > "$stage/relay" || exit 45
-head -c "$config_size" > "$stage/config.json" || exit 45
-[[ $(digest "$stage/relay") == "$binary_sum" &&
-   $(digest "$stage/config.json") == "$config_sum" ]] || exit 45
-echo "waymesh-v1 $id" > "$stage/owner"
-echo "$port" > "$stage/port"
-cat > "$stage/$unit" <<UNIT
-[Unit]
-Description=Waymesh relay $id
-After=network.target
-
-[Service]
-Type=exec
-DynamicUser=yes
-User=$account
-LoadCredential=config.json:$dir/config.json
-ExecStartPre=$dir/relay --check %d/config.json
-ExecStart=$dir/relay --config %d/config.json
-Restart=on-failure
-RestartSec=3
-TimeoutStartSec=10
-TimeoutStopSec=5
-LimitNOFILE=8192
-LimitCORE=0
-UMask=0077
-NoNewPrivileges=yes
-CapabilityBoundingSet=
-ProtectSystem=strict
-ProtectHome=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-PrivateTmp=yes
-PrivateDevices=yes
-RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
-RestrictSUIDSGID=yes
-LockPersonality=yes
-MemoryDenyWriteExecute=yes
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-manifest "$stage" > "$stage/manifest"
-chmod 0755 "$stage/relay" "$stage"
-chmod 0644 "$stage/$unit"
-mv -Tn -- "$stage" "$dir"
-[[ ! -e $stage ]] || exit 42
+if (( !resume )); then
+    stage=$(mktemp -d "$opt/.waymesh.$id.XXXXXXXXXX")
+    intent "$port" "$binary_sum" "$config_sum" > "$stage/pending"
+    echo upload
+    head -c "$size" > "$stage/relay" || exit 45
+    head -c "$config_size" > "$stage/config.json" || exit 45
+    [[ $(digest "$stage/relay") == "$binary_sum" &&
+       $(digest "$stage/config.json") == "$config_sum" ]] || exit 45
+    echo "waymesh-v1 $id" > "$stage/owner"
+    echo "$port" > "$stage/port"
+    unit_text > "$stage/$unit"
+    manifest "$stage" > "$stage/manifest"
+    chmod 0755 "$stage/relay" "$stage"
+    chmod 0644 "$stage/$unit"
+    for old in "$opt/.waymesh.$id."*; do
+        if [[ $old != "$stage" ]] && present "$old"; then discard_partial "$old" || exit 42; fi
+    done
+    mv -Tn -- "$stage" "$dir"
+    [[ ! -e $stage ]] || exit 42
+fi
 published=1
-ln -sT -- "$fragment" "$link" || exit 42
+if ! present "$link"; then ln -sT -- "$fragment" "$link" || exit 42; fi
+our_link "$link" || exit 42
 linked=1
-ln -sT -- "$fragment" "$boot" || exit 42
+if ! present "$boot"; then ln -sT -- "$fragment" "$boot" || exit 42; fi
+our_link "$boot" || exit 42
 enabled=1
 systemctl daemon-reload || exit 46
 owned || exit 42
@@ -244,5 +244,7 @@ deadline=$((SECONDS + 5))
 until ready; do
     (( SECONDS < deadline )) && systemctl is-active --quiet "$unit" || exit 46
 done
+owned || exit 42
 trap - EXIT HUP INT TERM
-echo created
+rm -- "$dir/pending" || exit 47
+if (( resume )); then echo resumed; else echo created; fi

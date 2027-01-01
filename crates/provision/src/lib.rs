@@ -1,15 +1,20 @@
-//! SSH installation of the Waymesh relay on a dedicated Linux VPS.
+//! Pinned SSH checks and installation of one or more relays on a Linux VPS.
 #![forbid(unsafe_code)]
 
+mod preflight;
 mod ssh;
 
+pub use preflight::{
+    Firewall, Os, PortReport, PortRequest, PortState, Preflight, install_dependencies, preflight,
+};
 pub use ssh::Removal;
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use waymesh_link::{RelayRole, public_ipv4};
 use zeroize::Zeroizing;
 
 /// A single login method. Authentication never falls back to another method.
@@ -49,9 +54,13 @@ pub enum Error {
     Platform,
     #[error("Another installation is in progress.")]
     Busy,
+    #[error("Package installation unconfirmed. Check APT and dpkg before retrying preflight.")]
+    Packages,
+    #[error("Insufficient or unknown free space under /opt.")]
+    Space,
     #[error("Existing files, account or service conflict with this installation. Inspect the VPS.")]
     Conflict,
-    #[error("The relay port is already in use for TCP or UDP. Select another port.")]
+    #[error("The relay port is already in use for TCP or UDP. Review the saved installation.")]
     Port,
     #[error(
         "The host firewall needs manual review. Check inbound TCP and UDP for the selected port."
@@ -61,7 +70,7 @@ pub enum Error {
     Transfer,
     #[error("Could not start and verify both relay listeners. Inspect the service on the VPS.")]
     Service,
-    #[error("Cleanup was incomplete. Inspect waymesh-relay.service on the VPS before retrying.")]
+    #[error("Cleanup was incomplete. Inspect the affected relay unit on the VPS before retrying.")]
     Cleanup,
     #[error("SSH command did not finish normally. Verify the installation state before retrying.")]
     Remote,
@@ -85,8 +94,22 @@ pub async fn install(
     binary: &[u8],
 ) -> Result<InstallStatus, Error> {
     validate_address(target.address)?;
-    let request = Request::install(installation_id, target.address.port(), port, config, binary)?;
+    let request = Request::install(installation_id, target.address, port, config, binary)?;
     ssh::run(target, request).await
+}
+
+/// Recheck a previously confirmed deployment under the same lock as install.
+/// Never upload data, recreate a missing service or resume a transaction.
+pub async fn verify_installed(
+    target: &Target,
+    installation_id: Uuid,
+    port: u16,
+    config: &SecretString,
+    binary: &[u8],
+) -> Result<InstallStatus, Error> {
+    validate_address(target.address)?;
+    let request = Request::install(installation_id, target.address, port, config, binary)?;
+    ssh::run(target, request.verification()).await
 }
 
 /// Remove only an intact, matching installation. An absent installation is OK.
@@ -115,15 +138,34 @@ fn validate_address(address: SocketAddr) -> Result<(), Error> {
 // The complete request travels over SSH stdin. Never interpolate caller data
 // into the shell command, including the installation identifier.
 struct Request<'a> {
+    script: Script,
     header: Zeroizing<String>,
     binary: &'a [u8],
     config: &'a [u8],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Script {
+    Relay,
+    Preflight,
+    Packages,
+}
+
+impl Script {
+    fn body(self) -> String {
+        let action = match self {
+            Self::Relay => include_str!("install.sh"),
+            Self::Preflight => include_str!("preflight.sh"),
+            Self::Packages => include_str!("packages.sh"),
+        };
+        format!("{}\n{action}", include_str!("common.sh")).replace("\r\n", "\n")
+    }
+}
+
 impl<'a> Request<'a> {
     fn install(
         id: Uuid,
-        ssh_port: u16,
+        ssh: SocketAddr,
         port: u16,
         config: &'a SecretString,
         binary: &'a [u8],
@@ -131,7 +173,7 @@ impl<'a> Request<'a> {
         let config = config.expose_secret().as_bytes();
         if id.is_nil()
             || port < 1024
-            || port == ssh_port
+            || port == ssh.port()
             || config.len() > 1024
             || !(64..=128 * 1024 * 1024).contains(&binary.len())
             || !binary.starts_with(b"\x7fELF\x02\x01\x01")
@@ -139,12 +181,24 @@ impl<'a> Request<'a> {
         {
             return Err(Error::Input);
         }
-        let parsed = waymesh_link::relay_config(config).map_err(|_| Error::Input)?;
-        if parsed.addr().port() != port {
+        let plan = waymesh_link::relay_plan(config).map_err(|_| Error::Input)?;
+        if plan.listener.addr().port() != port {
             return Err(Error::Input);
         }
+        let source = match plan.role {
+            RelayRole::Direct => "-".to_owned(),
+            RelayRole::Entry { upstream } => {
+                let ip = upstream.addr().host().parse().map_err(|_| Error::Input)?;
+                check_peer(ssh.ip(), ip)?;
+                "-".to_owned()
+            }
+            RelayRole::Exit { source } => {
+                check_peer(ssh.ip(), source)?;
+                source.to_string()
+            }
+        };
         let header = Zeroizing::new(format!(
-            "install {} {port} {} {} {:x} {:x}\n",
+            "install {} {port} {} {} {:x} {:x} {source}\n",
             id.simple(),
             binary.len(),
             config.len(),
@@ -152,10 +206,18 @@ impl<'a> Request<'a> {
             Sha256::digest(config)
         ));
         Ok(Self {
+            script: Script::Relay,
             header,
             binary,
             config,
         })
+    }
+
+    fn verification(mut self) -> Self {
+        self.header.replace_range(.."install".len(), "verify");
+        self.binary = &[];
+        self.config = &[];
+        self
     }
 
     fn remove(id: Uuid) -> Result<Self, Error> {
@@ -163,10 +225,18 @@ impl<'a> Request<'a> {
             return Err(Error::Input);
         }
         Ok(Self {
+            script: Script::Relay,
             header: Zeroizing::new(format!("remove {}\n", id.simple())),
             binary: &[],
             config: &[],
         })
+    }
+}
+
+fn check_peer(host: IpAddr, peer: Ipv4Addr) -> Result<(), Error> {
+    match host {
+        IpAddr::V4(ip) if public_ipv4(ip) && public_ipv4(peer) && ip != peer => Ok(()),
+        _ => Err(Error::Input),
     }
 }
 
