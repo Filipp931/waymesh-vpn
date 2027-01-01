@@ -7,6 +7,7 @@ COPY apps/relay/Cargo.toml apps/relay/
 COPY apps/vpn/Cargo.toml apps/vpn/
 COPY crates/access/Cargo.toml crates/access/
 COPY crates/distribution/Cargo.toml crates/distribution/
+COPY crates/geo/Cargo.toml crates/geo/
 COPY crates/link/Cargo.toml crates/link/
 COPY crates/migration/Cargo.toml crates/migration/
 COPY crates/policy/Cargo.toml crates/policy/

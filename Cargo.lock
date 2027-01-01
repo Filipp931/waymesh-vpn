@@ -3859,6 +3859,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "waymesh-geo"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rcgen",
+ "reqwest",
+ "ring",
+ "rustls",
+ "tempfile",
+ "thiserror 2.0.30",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
 name = "waymesh-link"
 version = "0.1.0"
 dependencies = [

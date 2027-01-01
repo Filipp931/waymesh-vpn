@@ -44,6 +44,14 @@
 !crates/distribution/src/https/tests.rs
 !crates/distribution/src/lib.rs
 !crates/distribution/tests/handover.rs
+!crates/geo/Cargo.toml
+!crates/geo/src/lib.rs
+!crates/geo/src/registry.rs
+!crates/geo/src/store.rs
+!crates/geo/src/tests.rs
+!crates/geo/src/update.rs
+!crates/geo/src/update/tests.rs
+!crates/geo/tests/support/mod.rs
 !crates/link/Cargo.toml
 !crates/link/src/lib.rs
 !crates/migration/Cargo.toml

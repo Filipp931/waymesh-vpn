@@ -1,0 +1,31 @@
+[package]
+name = "waymesh-geo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Bounded RIPE NCC RU IPv4 registration index and desktop updater"
+
+[features]
+desktop = [
+    "dep:libc", "dep:reqwest", "dep:ring", "dep:rustls", "dep:tempfile",
+    "dep:tokio", "dep:webpki-roots", "dep:zeroize",
+]
+
+[dependencies]
+thiserror.workspace = true
+time = "0.3"
+reqwest = { version = "0.13.6", default-features = false, features = ["rustls-no-provider"], optional = true }
+ring = { version = "0.17", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+tempfile = { version = "3", optional = true }
+tokio = { workspace = true, optional = true }
+webpki-roots = { version = "1", optional = true }
+zeroize = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

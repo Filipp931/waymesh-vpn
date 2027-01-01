@@ -100,6 +100,8 @@ logs/
 backups/
 checkpoints/
 control.lock
+**/geo/ru.cache
+**/geo/writer.lock
 profile-after
 *.wmbackup
 *.wmbackup.*
