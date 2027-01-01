@@ -1,4 +1,4 @@
-//! One owner's Shadowsocks 2022 endpoint and the matching relay wire configuration.
+//! Owner endpoints and private relay configurations for one or two hops.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -25,6 +25,28 @@ use zeroize::Zeroizing;
 
 const MAX_KEY_LEN: usize = 32;
 pub const PROBE_LEN: usize = 32;
+
+/// Exclude special-purpose IPv4 blocks, multicast and the Azure platform
+/// virtual address. The relay must also check its local interfaces.
+pub fn public_ipv4(ip: Ipv4Addr) -> bool {
+    !matches!(
+        ip.octets(),
+        [0 | 10 | 127 | 224..=255, ..]
+            | [100, 64..=127, ..]
+            | [169, 254, ..]
+            | [172, 16..=31, ..]
+            | [192, 168, ..]
+            | [192, 0, 0 | 2, _]
+            | [192, 31, 196, _]
+            | [192, 52, 193, _]
+            | [192, 88, 99, _]
+            | [192, 175, 48, _]
+            | [198, 18..=19, ..]
+            | [198, 51, 100, _]
+            | [203, 0, 113, _]
+            | [168, 63, 129, 16]
+    )
+}
 
 /// Supported single-user Shadowsocks 2022 methods. Never negotiate a fallback.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -143,6 +165,34 @@ struct Settings<'a> {
     // Preserve the exact bytes hashed by the installer for the original method.
     #[serde(default, skip_serializing_if = "Method::is_default")]
     method: Method,
+    #[serde(borrow, default, skip_serializing_if = "Route::is_direct")]
+    route: Route<'a>,
+}
+
+// Missing route is the original format. Explicit null, unknown variants
+// and a route carrying both roles must never downgrade to a direct relay.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "lowercase")]
+enum Route<'a> {
+    #[default]
+    #[serde(skip)]
+    Direct,
+    Exit {
+        source: Ipv4Addr,
+    },
+    Entry {
+        server: Ipv4Addr,
+        port: u16,
+        key: &'a str,
+        #[serde(default, skip_serializing_if = "Method::is_default")]
+        method: Method,
+    },
+}
+
+impl Route<'_> {
+    fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct)
+    }
 }
 
 impl Settings<'_> {
@@ -170,15 +220,58 @@ impl Settings<'_> {
     }
 }
 
-/// Parse the shared relay file format. No hostnames or plugins.
-pub fn relay_config(input: &[u8]) -> Result<ServerConfig, Error> {
-    // Serde also accepts positional arrays for structs. Require named fields.
-    if !input.trim_ascii_start().starts_with(b"{") {
+/// Contains one or two keys. Do not log or persist these library objects.
+pub struct RelayPlan {
+    pub listener: ServerConfig,
+    pub role: RelayRole,
+}
+
+pub enum RelayRole {
+    Direct,
+    Entry { upstream: Box<ServerConfig> },
+    Exit { source: Ipv4Addr },
+}
+
+/// Parse a complete private relay file. Only a fixed numeric peer is allowed.
+pub fn relay_plan(input: &[u8]) -> Result<RelayPlan, Error> {
+    // Serde also accepts positional arrays for nested structs. No valid key,
+    // method, field name or IPv4 address contains a left square bracket.
+    if input.contains(&b'[') {
         return Err(Error::Config);
     }
-    serde_json::from_slice::<Settings<'_>>(input)
-        .map_err(|_| Error::Config)?
-        .config(Ipv4Addr::UNSPECIFIED)
+    let settings = serde_json::from_slice::<Settings<'_>>(input).map_err(|_| Error::Config)?;
+    let listener = settings.config(Ipv4Addr::UNSPECIFIED)?;
+    let role = match settings.route {
+        Route::Direct => RelayRole::Direct,
+        Route::Exit { source } if public_ipv4(source) => RelayRole::Exit { source },
+        Route::Entry {
+            server,
+            port,
+            key,
+            method,
+        } if public_ipv4(server) && key != settings.key => {
+            let upstream = Settings {
+                port,
+                key,
+                method,
+                route: Route::Direct,
+            };
+            RelayRole::Entry {
+                upstream: Box::new(upstream.config(server)?),
+            }
+        }
+        _ => return Err(Error::Config),
+    };
+    Ok(RelayPlan { listener, role })
+}
+
+/// A direct-only caller must never discard an entry or exit restriction.
+pub fn relay_config(input: &[u8]) -> Result<ServerConfig, Error> {
+    let plan = relay_plan(input)?;
+    match plan.role {
+        RelayRole::Direct => Ok(plan.listener),
+        _ => Err(Error::Config),
+    }
 }
 
 impl Endpoint {
@@ -226,6 +319,7 @@ impl Endpoint {
             port: self.port,
             key: self.key.expose_secret(),
             method: self.method,
+            route: Route::Direct,
         };
         settings.validate()?;
         Ok(settings)
@@ -236,9 +330,42 @@ impl Endpoint {
     }
 
     pub fn config_json(&self) -> Result<SecretString, Error> {
-        serde_json::to_string(&self.settings()?)
+        self.serialize_route(Route::Direct)
+    }
+
+    fn serialize_route(&self, route: Route<'_>) -> Result<SecretString, Error> {
+        let mut settings = self.settings()?;
+        settings.route = route;
+        serde_json::to_string(&settings)
             .map(Into::into)
             .map_err(|_| Error::Config)
+    }
+
+    /// Dedicated exit B permits only the explicitly confirmed source of A.
+    pub fn exit_config_json(&self, source: Ipv4Addr) -> Result<SecretString, Error> {
+        if !public_ipv4(self.server) || !public_ipv4(source) || source == self.server {
+            return Err(Error::Config);
+        }
+        self.serialize_route(Route::Exit { source })
+    }
+
+    /// Entry A always forwards to its own exit B using a separate credential.
+    pub fn entry_config_json(&self, upstream: &Endpoint) -> Result<SecretString, Error> {
+        let server = upstream.server;
+        let peer = upstream.settings()?;
+        if !public_ipv4(self.server)
+            || !public_ipv4(server)
+            || server == self.server
+            || peer.key == self.key.expose_secret()
+        {
+            return Err(Error::Config);
+        }
+        self.serialize_route(Route::Entry {
+            server,
+            port: peer.port,
+            key: peer.key,
+            method: peer.method,
+        })
     }
 
     /// The returned library object contains key material. Do not log or persist it.
@@ -312,6 +439,81 @@ async fn probe_udp(ctx: SharedContext, config: &ServerConfig) -> Result<(), Erro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dedicated_exit_and_entry_round_trip_without_direct_fallback() {
+        let a = Ipv4Addr::new(100, 63, 0, 1);
+        let b = Ipv4Addr::new(100, 128, 0, 1);
+        for method in Method::ALL {
+            let entry = Endpoint::generate(a, 9001).unwrap();
+            let exit = Endpoint::generate_with_method(b, 9002, method).unwrap();
+            let file = exit.exit_config_json(a).unwrap();
+            assert!(!file.expose_secret().contains(entry.key.expose_secret()));
+            let config = file.expose_secret().as_bytes();
+            assert!(relay_config(config).is_err());
+            let plan = relay_plan(config).unwrap();
+            assert!(matches!(plan.role, RelayRole::Exit { source } if source == a));
+            let json = entry.entry_config_json(&exit).unwrap();
+            let config = json.expose_secret().as_bytes();
+            assert!(relay_config(config).is_err());
+            let pair = relay_plan(config).unwrap();
+            let RelayRole::Entry { upstream } = pair.role else {
+                panic!("expected entry");
+            };
+            assert_eq!(upstream.addr().host(), b.to_string());
+            assert_eq!(upstream.addr().port(), exit.port);
+            assert_eq!(upstream.method(), method.cipher());
+            assert!(upstream.key() == plan.listener.key());
+            assert!(pair.listener.key() == entry.server_config().unwrap().key());
+        }
+    }
+
+    #[test]
+    fn reject_invalid_roles_and_peer_settings() {
+        let a = Ipv4Addr::new(100, 63, 0, 1);
+        let b = Ipv4Addr::new(100, 128, 0, 1);
+        let entry = Endpoint::generate(a, 9001).unwrap();
+        let mut exit = Endpoint::generate(b, 9002).unwrap();
+        assert!(entry.entry_config_json(&entry).is_err());
+        assert!(entry.exit_config_json(a).is_err());
+        exit.key = entry.key.clone();
+        assert!(entry.entry_config_json(&exit).is_err());
+        let key = entry.key.expose_secret();
+        for route in [
+            "null",
+            r#""direct""#,
+            r#"{"exit":null}"#,
+            r#"{"exit":{"source":"10.0.0.1"}}"#,
+            r#"{"exit":["100.63.0.1"]}"#,
+            r#"{"exit":{"source":"100.63.0.1","key":"x"}}"#,
+            r#"{"exit":{"source":"100.63.0.1"},"entry":{}}"#,
+            r#"{"entry":{"server":"100.63.0.1"}}"#,
+            &format!(r#"{{"entry":{{"server":"{b}","port":9002,"key":"{key}"}}}}"#),
+        ] {
+            let json = format!(r#"{{"port":9001,"key":"{key}","route":{route}}}"#);
+            assert!(relay_plan(json.as_bytes()).is_err());
+        }
+        exit = Endpoint::generate(b, 9002).unwrap();
+        let valid = entry.entry_config_json(&exit).unwrap();
+        for invalid in [
+            "10.1.1.1",
+            "127.0.0.1",
+            "192.0.2.1",
+            "168.63.129.16",
+            "localhost",
+            "::1",
+        ] {
+            assert!(
+                relay_plan(
+                    valid
+                        .expose_secret()
+                        .replace(&b.to_string(), invalid)
+                        .as_bytes()
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn canonical_methods_and_exact_installation_bytes() {

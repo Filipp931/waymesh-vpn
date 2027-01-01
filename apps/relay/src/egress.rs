@@ -1,12 +1,105 @@
-use std::net::{Ipv4Addr, SocketAddr};
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::Arc,
+};
+
+use shadowsocks::{
+    ServerAddr, ServerConfig,
+    config::ServerType,
+    context::{Context, SharedContext},
+};
+use waymesh_link::{RelayRole, public_ipv4};
+
+// Only an exit handles this internal destination. Both directions carry a
+// versioned address inside the second authenticated Shadowsocks stream.
+pub const EXIT_ADDR: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 2));
+pub const HEADER_LEN: usize = 7;
+
+pub enum Frame {
+    Request = 1,
+    Reply = 0x81,
+}
+
+impl Frame {
+    pub fn header(self, addr: SocketAddr) -> io::Result<[u8; HEADER_LEN]> {
+        let SocketAddr::V4(target) = addr else {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        };
+        if addr == EXIT_ADDR || addr.port() == 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let [a, b, c, d] = target.ip().octets();
+        let [hi, lo] = target.port().to_be_bytes();
+        Ok([self as u8, a, b, c, d, hi, lo])
+    }
+
+    pub fn address(self, header: &[u8]) -> io::Result<SocketAddr> {
+        let &[kind, a, b, c, d, hi, lo] = header else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        let addr = SocketAddr::from(([a, b, c, d], u16::from_be_bytes([hi, lo])));
+        if kind != self as u8 || addr == EXIT_ADDR || addr.port() == 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(addr)
+    }
+}
+
+pub struct Route {
+    pub role: RelayRole,
+    pub policy: Egress,
+    pub client: SharedContext,
+}
+
+impl Route {
+    pub fn new(role: RelayRole, policy: Egress) -> Arc<Self> {
+        Arc::new(Self {
+            role,
+            policy,
+            client: Context::new_shared(ServerType::Local),
+        })
+    }
+
+    pub fn accepts(&self, peer: SocketAddr) -> bool {
+        match self.role {
+            RelayRole::Exit { source } => peer.ip() == source,
+            _ => true,
+        }
+    }
+
+    // Recheck local addresses before opening each new connection or association.
+    // Only the two terminal roles may open a socket to the destination.
+    pub fn upstream(&self) -> io::Result<Option<&ServerConfig>> {
+        match &self.role {
+            RelayRole::Entry { upstream } => match upstream.addr() {
+                ServerAddr::SocketAddr(addr) if self.policy.allows_upstream(*addr) => {
+                    Ok(Some(upstream))
+                }
+                _ => Err(io::ErrorKind::PermissionDenied.into()),
+            },
+            RelayRole::Direct | RelayRole::Exit { .. } => Ok(None),
+        }
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 pub struct Egress {
     #[cfg(test)]
     pub fixture: Option<SocketAddr>,
+    #[cfg(test)]
+    pub upstream: Option<SocketAddr>,
 }
 
 impl Egress {
+    fn allows_upstream(self, addr: SocketAddr) -> bool {
+        #[cfg(test)]
+        if let Some(fixture) = self.upstream {
+            return fixture.ip().is_loopback() && addr == fixture;
+        }
+        self.allows(addr)
+    }
+
     pub fn allows(self, addr: SocketAddr) -> bool {
         #[cfg(test)]
         if let Some(fixture) = self.fixture {
@@ -15,30 +108,8 @@ impl Egress {
         let SocketAddr::V4(addr) = addr else {
             return false;
         };
-        addr.port() != 0 && public(*addr.ip()) && off_host(*addr.ip())
+        addr.port() != 0 && public_ipv4(*addr.ip()) && off_host(*addr.ip())
     }
-}
-
-// Exclude the full IANA IPv4 special-purpose registry, multicast and the
-// Azure platform virtual address. Do not rely on is_private alone.
-fn public(ip: Ipv4Addr) -> bool {
-    !matches!(
-        ip.octets(),
-        [0 | 10 | 127 | 224..=255, ..]
-            | [100, 64..=127, ..]
-            | [169, 254, ..]
-            | [172, 16..=31, ..]
-            | [192, 168, ..]
-            | [192, 0, 0 | 2, _]
-            | [192, 31, 196, _]
-            | [192, 52, 193, _]
-            | [192, 88, 99, _]
-            | [192, 175, 48, _]
-            | [198, 18..=19, ..]
-            | [198, 51, 100, _]
-            | [203, 0, 113, _]
-            | [168, 63, 129, 16]
-    )
 }
 
 #[cfg(target_os = "linux")]
@@ -103,7 +174,7 @@ mod tests {
             "255.255.255.255",
             "168.63.129.16",
         ] {
-            assert!(!public(ip.parse().unwrap()), "{ip}");
+            assert!(!public_ipv4(ip.parse().unwrap()), "{ip}");
         }
         for ip in [
             "1.1.1.1",
@@ -112,7 +183,7 @@ mod tests {
             "172.32.0.1",
             "198.20.1.1",
         ] {
-            assert!(public(ip.parse().unwrap()), "{ip}");
+            assert!(public_ipv4(ip.parse().unwrap()), "{ip}");
         }
         for addr in [
             "[::1]:80",

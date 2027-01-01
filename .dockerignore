@@ -6,7 +6,9 @@
 !apps/relay/Cargo.toml
 !apps/relay/src/egress.rs
 !apps/relay/src/main.rs
+!apps/relay/src/tcp.rs
 !apps/relay/src/tests.rs
+!apps/relay/src/tests/chain.rs
 !apps/relay/src/udp.rs
 !apps/vpn/Cargo.toml
 !apps/vpn/build.rs
@@ -19,8 +21,12 @@
 !apps/vpn/src/main.rs
 !apps/vpn/src/routes.rs
 !apps/vpn/src/vps.rs
+!apps/vpn/src/vps/inspect.rs
+!apps/vpn/src/vps/plans.rs
 !apps/vpn/src/vps/store.rs
 !apps/vpn/src/vps/tests.rs
+!apps/vpn/src/vps/tests/chain.rs
+!apps/vpn/src/vps/tests/resume.rs
 !apps/vpn/src/vps/worker.rs
 !apps/vpn/src/vps/worker/tests.rs
 !apps/vpn/tests/console.rs
@@ -70,9 +76,13 @@
 !crates/policy/tests/isolation.rs
 !crates/policy/tests/routes.rs
 !crates/provision/Cargo.toml
+!crates/provision/src/common.sh
 !crates/provision/src/install.sh
 !crates/provision/src/lib.rs
 !crates/provision/src/mock.sh
+!crates/provision/src/packages.sh
+!crates/provision/src/preflight.rs
+!crates/provision/src/preflight.sh
 !crates/provision/src/ssh.rs
 !crates/provision/src/tests.rs
 !crates/provision/src/transactions.rs
@@ -104,6 +114,7 @@
 !crates/tunnel/src/pool.rs
 !crates/tunnel/src/pool/tests.rs
 !crates/tunnel/src/proxy.rs
+!crates/tunnel/src/proxy/tests.rs
 !crates/tunnel/src/split.rs
 !crates/tunnel/src/split/tests.rs
 !crates/tunnel/src/windows/driver.rs

@@ -1,8 +1,20 @@
 use super::*;
+use crate::tcp::{bind as bind_tcp, connect_target, forward};
+use shadowsocks::relay::socks5::Address;
 use shadowsocks::{ProxyClientStream, relay::udprelay::options::UdpSocketControlData};
-use std::net::{Ipv4Addr, SocketAddr};
-use tokio::net::{TcpListener, UdpSocket};
-use waymesh_link::{Endpoint, Method};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    task::JoinSet,
+    time::timeout,
+};
+use waymesh_link::{Endpoint, Method, RelayRole};
+
+mod chain;
 
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const MAX_PORT_ATTEMPTS: usize = 128;
@@ -106,7 +118,7 @@ async fn authenticated_probe_requires_both_protocols() {
 
 async fn probe_method(method: Method) {
     let (endpoint, relay) = fixture(method).await;
-    let task = tokio::spawn(relay.serve(Egress::default()));
+    let task = tokio::spawn(relay.serve(Route::new(RelayRole::Direct, Egress::default())));
     endpoint.probe().await.unwrap();
 
     let wrong = Endpoint::generate_with_method(LOCAL, endpoint.port, method).unwrap();
@@ -123,11 +135,11 @@ async fn probe_method(method: Method) {
 #[tokio::test]
 async fn egress_only_to_exact_fixture() {
     for method in Method::ALL {
-        egress_method(method).await;
+        egress_method(method, None).await;
     }
 }
 
-async fn egress_method(method: Method) {
+async fn egress_method(method: Method, via: Option<Method>) {
     timeout(Duration::from_secs(5), async {
         let (tcp, udp) = bind_pair(|| async {
             let tcp = TcpListener::bind((LOCAL, 0)).await.unwrap();
@@ -138,9 +150,23 @@ async fn egress_method(method: Method) {
         .unwrap();
         let target = tcp.local_addr().unwrap();
         let (endpoint, relay) = fixture(method).await;
-        let task = tokio::spawn(relay.serve(Egress {
-            fixture: Some(target),
-        }));
+        let mut tasks = JoinSet::new();
+        let route = if let Some(second) = via {
+            let (exit, server) = fixture(second).await;
+            assert!(endpoint.server_config().unwrap().key() != exit.server_config().unwrap().key());
+            tasks.spawn(server.serve(chain::exit_route(Some(target))));
+            chain::entry_route(&exit, Some(target))
+        } else {
+            Route::new(
+                RelayRole::Direct,
+                Egress {
+                    fixture: Some(target),
+                    ..Egress::default()
+                },
+            )
+        };
+        tasks.spawn(relay.serve(route));
+        endpoint.probe().await.unwrap();
         let client = Context::new_shared(ServerType::Local);
         let cfg = endpoint.server_config().unwrap();
         let mut stream = ProxyClientStream::connect(client.clone(), &cfg, target)
@@ -173,7 +199,9 @@ async fn egress_method(method: Method) {
         let first = reply.unwrap();
         assert_eq!(first.client_session_id, control.client_session_id);
         assert_ne!(first.server_session_id, control.client_session_id);
-        task.abort();
+        if via.is_some() {
+            chain::server_first(&endpoint, &tcp).await;
+        }
     })
     .await
     .unwrap();
@@ -195,7 +223,9 @@ async fn denies_loopback_and_names_after_handshake() {
                 .unwrap();
             stream.write_all(b"test").await.unwrap();
             let (incoming, _) = relay.tcp.accept().await.unwrap();
-            let err = forward(incoming, Egress::default()).await.unwrap_err();
+            let err = forward(incoming, Route::new(RelayRole::Direct, Egress::default()))
+                .await
+                .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         }
     })
