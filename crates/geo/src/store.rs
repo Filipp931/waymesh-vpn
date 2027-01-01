@@ -169,7 +169,7 @@ impl GeoStore {
     }
 
     pub(super) fn writer(&self) -> Result<File, Error> {
-        let mut builder = DirBuilder::new();
+        let builder = &mut DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
