@@ -60,16 +60,26 @@ fn key_at(path: &Path) -> Result<BackupKey> {
     Ok(BackupKey::from_bytes(*key))
 }
 
+struct DirectoryLock(File);
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can briefly share the open file
+        // description. Closing our descriptor alone can leave it locked.
+        let _ = self.0.unlock();
+    }
+}
+
 // One local adapter owns both connections. This also serializes ACL checks
 // and policy edits across processes using the same private data directory.
-fn lock_directory(dir: &Path) -> Result<File> {
+fn lock_directory(dir: &Path) -> Result<DirectoryLock> {
     let file = File::options()
         .create(true)
         .truncate(false)
         .write(true)
         .open(dir.join("control.lock"))?;
     file.try_lock().map_err(|_| Error::Conflict)?;
-    Ok(file)
+    Ok(DirectoryLock(file))
 }
 
 fn routing_connection(path: &Path) -> Result<Connection> {
@@ -97,7 +107,8 @@ pub struct Control {
     pub db: Connection,
     pub profile_after: i64,
     directory: PathBuf,
-    _lock: File,
+    // Drop last, after both SQLite connections close.
+    _lock: DirectoryLock,
 }
 
 #[derive(Serialize)]
@@ -248,4 +259,19 @@ impl Control {
         Routing::read(&routing_connection(&path)?)?;
         Ok(())
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn directory_owner_releases_lock_even_with_an_inherited_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = lock_directory(dir.path()).unwrap();
+    let inherited = owner.0.try_clone().unwrap();
+    assert!(matches!(lock_directory(dir.path()), Err(Error::Conflict)));
+    drop(owner);
+    let next = lock_directory(dir.path()).unwrap();
+    drop(inherited);
+    assert!(matches!(lock_directory(dir.path()), Err(Error::Conflict)));
+    drop(next);
+    assert!(lock_directory(dir.path()).is_ok());
 }
