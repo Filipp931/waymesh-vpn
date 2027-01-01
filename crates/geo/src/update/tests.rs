@@ -19,13 +19,15 @@ fn revalidation_is_bound_to_prior_bytes_and_cannot_extend_the_deadline() {
     let now = 1_767_308_401;
     let fresh = || response(Some(release().into_bytes()));
     let unchanged = || response(None);
-    let old = agree(None, fresh(), fresh(), now).unwrap();
+    let (old, hints) = agree(None, fresh(), fresh(), now).unwrap();
+    assert!(hints.is_some());
     let expiry = old.index.expires_at();
     let refresh = |a, b| agree(Some(&old), a, b, now + 1);
-    let next = refresh(unchanged(), unchanged()).unwrap();
+    let (next, hints) = refresh(unchanged(), unchanged()).unwrap();
+    assert!(hints.is_none());
     assert_eq!(next.index.expires_at(), expiry);
     assert_eq!(next.index.checked_at(), now + 1);
-    assert_eq!(refresh(fresh(), unchanged()).unwrap().index, next.index);
+    assert_eq!(refresh(fresh(), unchanged()).unwrap().0.index, next.index);
     let mismatch = || response(Some(b"different".to_vec()));
     assert!(matches!(
         refresh(fresh(), mismatch()),

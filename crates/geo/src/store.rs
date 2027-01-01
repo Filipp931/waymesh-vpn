@@ -6,6 +6,7 @@ use ring::{
 use std::{
     fs::{DirBuilder, File, Metadata, OpenOptions},
     io::{ErrorKind, Read, Write},
+    net::Ipv4Addr,
     path::PathBuf,
 };
 use tempfile::NamedTempFile;
@@ -16,6 +17,39 @@ const KEY: &str = "cache.key";
 const TAG_LIMIT: usize = 128;
 const MAC_LEN: usize = 32;
 const MAX_FILE: usize = MAC_LEN + MAX_ENCODED_LEN + 2 * (TAG_LIMIT + 1);
+const HINTS: &str = "registry.cache";
+// Domain separation from ru.cache, whose first byte is a bounded tag length.
+const HINTS_MAGIC: &[u8] = b"\xffWRC1";
+const HINTS_LIMIT: usize = HINTS_MAGIC.len() + 32 + registry::MAX_RECORDS as usize * 10 + MAC_LEN;
+
+/// Desktop-only metadata. It has no role in routing decisions or worker IPC.
+#[derive(Debug, PartialEq)]
+pub struct Registrations {
+    pub(super) digest: [u8; 32],
+    pub(super) ranges: Vec<(u32, u32, [u8; 2])>,
+}
+
+impl Registrations {
+    /// Registration code for a public IPv4 allocation in this exact release.
+    /// This does not establish a server's physical location.
+    pub fn country(&self, index: &GeoRu, ip: Ipv4Addr, now: u64) -> Option<&str> {
+        let ip = u32::from(ip);
+        if self.digest != index.digest
+            || !index.is_fresh(now)
+            || crate::SPECIAL
+                .iter()
+                .any(|&(lo, hi)| (lo..=hi).contains(&ip))
+        {
+            return None;
+        }
+        let i = self.ranges.partition_point(|&(_, end, _)| end < ip);
+        let (start, _, code) = self.ranges.get(i)?;
+        if *start > ip || matches!(code, b"ZZ" | b"EU" | b"AP" | b"XX") {
+            return None;
+        }
+        str::from_utf8(code).ok()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct GeoStore {
@@ -189,13 +223,17 @@ impl GeoStore {
         Ok(lock)
     }
 
-    pub(super) fn read(&self) -> Result<Option<Snapshot>, Error> {
+    fn cached_file(&self, name: &str) -> Result<Option<File>, Error> {
         match self.dir.symlink_metadata() {
             Ok(meta) => private(&meta, true)?,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(Error::Storage),
         }
-        let Some(file) = self.file(CACHE, false)? else {
+        self.file(name, false)
+    }
+
+    pub(super) fn read(&self) -> Result<Option<Snapshot>, Error> {
+        let Some(file) = self.cached_file(CACHE)? else {
             return Ok(None);
         };
         let mut bytes = Vec::new();
@@ -210,6 +248,62 @@ impl GeoStore {
     /// until the consumer has checked its deadline.
     pub fn load(&self) -> Result<Option<GeoRu>, Error> {
         self.read().map(|snapshot| snapshot.map(|s| s.index))
+    }
+
+    // Both files share the writer lease. An interrupted or failed write can
+    // leave an older sidecar, which country() excludes by release digest.
+    pub(super) fn save_registrations(&self, hints: &Registrations) -> Result<(), Error> {
+        private(&self.dir.symlink_metadata()?, true)?;
+        let mut bytes =
+            Vec::with_capacity(HINTS_MAGIC.len() + 32 + hints.ranges.len() * 10 + MAC_LEN);
+        bytes.extend_from_slice(HINTS_MAGIC);
+        bytes.extend_from_slice(&hints.digest);
+        for &(lo, hi, country) in &hints.ranges {
+            bytes.extend_from_slice(&lo.to_be_bytes());
+            bytes.extend_from_slice(&hi.to_be_bytes());
+            bytes.extend_from_slice(&country);
+        }
+        bytes.extend_from_slice(hmac::sign(&self.key(false)?, &bytes).as_ref());
+        self.write(HINTS, &bytes, true)
+    }
+
+    /// Load the optional, separately authenticated desktop hints. A failure
+    /// does not affect the previous format or the GeoRU cache.
+    pub fn registrations(&self) -> Result<Option<Registrations>, Error> {
+        let Some(file) = self.cached_file(HINTS)? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        file.take(HINTS_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+        if !(HINTS_MAGIC.len() + 32 + MAC_LEN..=HINTS_LIMIT).contains(&bytes.len()) {
+            return Err(Error::Size);
+        }
+        let (payload, tag) = bytes.split_at(bytes.len() - MAC_LEN);
+        hmac::verify(&self.key(false)?, payload, tag).map_err(|_| Error::Integrity)?;
+        let data = payload.strip_prefix(HINTS_MAGIC).ok_or(Error::Integrity)?;
+        let (digest, data) = data.split_at(32);
+        if !data.len().is_multiple_of(10) {
+            return Err(Error::Invalid);
+        }
+        let mut ranges = Vec::with_capacity(data.len() / 10);
+        let mut previous = None;
+        for record in data.chunks_exact(10) {
+            let lo = u32::from_be_bytes(record[..4].try_into().unwrap());
+            let hi = u32::from_be_bytes(record[4..8].try_into().unwrap());
+            let cc = [record[8], record[9]];
+            if lo > hi
+                || previous.is_some_and(|last| lo <= last)
+                || !cc.iter().all(u8::is_ascii_uppercase)
+            {
+                return Err(Error::Invalid);
+            }
+            previous = Some(hi);
+            ranges.push((lo, hi, cc));
+        }
+        Ok(Some(Registrations {
+            digest: digest.try_into().unwrap(),
+            ranges,
+        }))
     }
 
     // Only the update task holding the writer lock can reach this path.

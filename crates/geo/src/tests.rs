@@ -116,7 +116,7 @@ pub(crate) mod desktop {
     #[test]
     fn unsorted_non_cidr_ranges_merge_only_when_adjacent_and_ru() {
         let input = release();
-        let parse = |s: &str| registry::parse(s.as_bytes(), [42; 32], JAN_1 + 2);
+        let parse = |s: &str| registry::parse(s.as_bytes(), [42; 32], JAN_1 + 2).map(|p| p.0);
         assert_eq!(parse(&input).unwrap(), generated(JAN_1));
         for (original, changed) in [
             ("2|ripencc", "2|other"),
@@ -131,6 +131,7 @@ pub(crate) mod desktop {
             ("32.0.0.0|5", "255.255.255.254|5"),
             ("|5|2022", "|0|2022"),
             ("ZZ|ipv4", "RU|ipv4"),
+            ("RU|ipv4", "ru|ipv4"),
             ("|assigned", "|reserved"),
             ("|assigned", "|assigned|extra"),
             ("20220228", "20220230"),
@@ -156,6 +157,85 @@ pub(crate) mod desktop {
             index: generated(day),
             tags: ["\"origin\"".into(), "\"mirror\"".into()],
         }
+    }
+
+    #[test]
+    fn missing_or_unreadable_registration_data_is_independent_of_routes() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().join("geo");
+        let store = GeoStore::new(dir.clone());
+        assert_eq!(store.load(), Ok(None));
+        assert_eq!(store.registrations(), Ok(None));
+        assert!(!dir.exists());
+        let _guard = store.writer().unwrap();
+        let index = store.commit(None, None, snapshot(JAN_1)).unwrap();
+        fs::create_dir(dir.join("registry.cache")).unwrap();
+        assert_eq!(store.registrations(), Err(Error::Storage));
+        assert_eq!(store.load(), Ok(Some(index)));
+    }
+
+    #[test]
+    fn registration_hints_skip_special_addresses_and_non_country_codes() {
+        let now = JAN_1 + 2;
+        let original = release();
+        for (code, ip) in [
+            ("ZZ", "40.0.0.3"),
+            ("AP", "40.0.0.3"),
+            ("EU", "40.0.0.3"),
+            ("XX", "40.0.0.3"),
+            ("DE", "192.0.2.3"),
+            ("DE", "10.0.0.3"),
+        ] {
+            let record = format!("{code}|ipv4|{ip}|1");
+            let text = original.replace("ZZ|ipv4|192.0.2.0|256", &record);
+            let (index, hints) = registry::parse(text.as_bytes(), [42; 32], now).unwrap();
+            assert_eq!(hints.country(&index, ip.parse().unwrap(), now), None);
+            assert_eq!(index, generated(JAN_1));
+        }
+    }
+
+    #[test]
+    fn optional_codes_are_authenticated_bound_to_the_release_and_do_not_change_georu() {
+        let text = release().replace("ZZ|ipv4|192.0.2.0|256", "DE|ipv4|40.0.0.3|7");
+        let now = JAN_1 + 2;
+        let (index, hints) = registry::parse(text.as_bytes(), [42; 32], now).unwrap();
+        assert_eq!(index.encode(), generated(JAN_1).encode());
+        let temp = tempdir().unwrap();
+        let dir = temp.path().join("geo");
+        let store = GeoStore::new(dir.clone());
+        let _guard = store.writer().unwrap();
+        store.commit(None, None, snapshot(JAN_1)).unwrap();
+        assert_eq!(store.registrations(), Ok(None));
+        let original = fs::read(dir.join("ru.cache")).unwrap();
+        store.save_registrations(&hints).unwrap();
+        let stored = GeoStore::new(dir.clone()).registrations().unwrap().unwrap();
+        assert_eq!(stored, hints);
+        let ip = |octet| Ipv4Addr::new(40, 0, 0, octet);
+        for n in [3, 5, 9] {
+            assert_eq!(stored.country(&index, ip(n), now), Some("DE"));
+            assert!(!index.contains(ip(n)));
+        }
+        for n in [2, 10] {
+            assert_eq!(stored.country(&index, ip(n), now), None);
+        }
+        assert_eq!(stored.country(&index, START.into(), now), Some("RU"));
+        assert_eq!(stored.country(&index, ip(3), now - 1), None);
+        assert_eq!(stored.country(&index, ip(3), index.expires_at()), None);
+        let mut other = index.clone();
+        other.digest[0] ^= 1;
+        assert_eq!(stored.country(&other, ip(3), now), None);
+
+        let path = dir.join("registry.cache");
+        let mut content = fs::read(&path).unwrap();
+        content[100] ^= 1;
+        fs::write(&path, content).unwrap();
+        assert_eq!(store.registrations(), Err(Error::Integrity));
+        fs::write(&path, &original).unwrap();
+        assert_eq!(store.registrations(), Err(Error::Integrity));
+        fs::write(&path, vec![0; 3_100_000]).unwrap();
+        assert_eq!(store.registrations(), Err(Error::Size));
+        assert_eq!(fs::read(dir.join("ru.cache")).unwrap(), original);
+        assert_eq!(store.load(), Ok(Some(index)));
     }
 
     #[test]

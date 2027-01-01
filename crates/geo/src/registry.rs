@@ -1,9 +1,9 @@
 //! Strict subset of the RIPE NCC v2 delegated statistics exchange format.
-use super::{Error, GeoRu, publication};
+use super::{Error, GeoRu, Registrations, publication};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use time::{Date, Month};
 
-const MAX_RECORDS: u32 = 300_000;
+pub(super) const MAX_RECORDS: u32 = 300_000;
 
 fn fields<const N: usize>(line: &str) -> Result<[&str; N], Error> {
     let mut parts = line.split('|');
@@ -46,7 +46,11 @@ fn kind(field: &str) -> Result<usize, Error> {
     }
 }
 
-pub(super) fn parse(bytes: &[u8], digest: [u8; 32], now: u64) -> Result<GeoRu, Error> {
+pub(super) fn parse(
+    bytes: &[u8],
+    digest: [u8; 32],
+    now: u64,
+) -> Result<(GeoRu, Registrations), Error> {
     if !bytes.ends_with(b"\n") || !bytes.is_ascii() {
         return Err(Error::Invalid);
     }
@@ -118,7 +122,7 @@ pub(super) fn parse(bytes: &[u8], digest: [u8; 32], now: u64) -> Result<GeoRu, E
             "ipv4" => {
                 let lo = u32::from(start.parse::<Ipv4Addr>().map_err(|_| Error::Invalid)?);
                 let hi = lo.checked_add(value - 1).ok_or(Error::Invalid)?;
-                ipv4.push((lo, hi, cc == "RU"));
+                ipv4.push((lo, hi, [cc.as_bytes()[0], cc.as_bytes()[1]]));
             }
             "ipv6" if value <= 128 => {
                 start.parse::<Ipv6Addr>().map_err(|_| Error::Invalid)?;
@@ -140,8 +144,8 @@ pub(super) fn parse(bytes: &[u8], digest: [u8; 32], now: u64) -> Result<GeoRu, E
         return Err(Error::Invalid);
     }
     let mut ranges: Vec<(u32, u32)> = Vec::new();
-    for (lo, hi, ru) in ipv4 {
-        if !ru {
+    for &(lo, hi, country) in &ipv4 {
+        if &country != b"RU" {
             continue;
         }
         if let Some((_, last)) = ranges.last_mut()
@@ -152,7 +156,14 @@ pub(super) fn parse(bytes: &[u8], digest: [u8; 32], now: u64) -> Result<GeoRu, E
             ranges.push((lo, hi));
         }
     }
-    GeoRu::new(serial, now, digest, ranges)
+    let index = GeoRu::new(serial, now, digest, ranges)?;
+    Ok((
+        index,
+        Registrations {
+            digest,
+            ranges: ipv4,
+        },
+    ))
 }
 
 // Compare exact address coverage. Equal-size substitutions must also count.

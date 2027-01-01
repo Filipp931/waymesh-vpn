@@ -13,7 +13,7 @@ mod store;
 #[cfg(feature = "desktop")]
 mod update;
 #[cfg(feature = "desktop")]
-pub use store::GeoStore;
+pub use store::{GeoStore, Registrations};
 #[cfg(test)]
 mod tests;
 

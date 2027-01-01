@@ -1,5 +1,5 @@
 use crate::{
-    Error, GeoRu, GeoStore, registry,
+    Error, GeoRu, GeoStore, Registrations, registry,
     store::{Snapshot, valid_tag},
 };
 use reqwest::{
@@ -89,12 +89,13 @@ fn agree(
     a: CopyFromOrigin,
     b: CopyFromOrigin,
     now: u64,
-) -> Result<Snapshot, Error> {
+) -> Result<(Snapshot, Option<Registrations>), Error> {
     let tags = [a.tag, b.tag];
-    let index = match (a.body, b.body) {
+    let (index, hints) = match (a.body, b.body) {
         (Some(left), Some(right)) if left == right => {
             let hash = digest(&SHA256, &left);
-            registry::parse(&left, hash.as_ref().try_into().unwrap(), now)?
+            let (index, hints) = registry::parse(&left, hash.as_ref().try_into().unwrap(), now)?;
+            (index, Some(hints))
         }
         (Some(_), Some(_)) => return Err(Error::Disagreement),
         (left, right) => {
@@ -108,10 +109,10 @@ fn agree(
                 return Err(Error::Time);
             }
             cached.checked = now;
-            cached
+            (cached, None)
         }
     };
-    Ok(Snapshot { index, tags })
+    Ok((Snapshot { index, tags }, hints))
 }
 
 impl GeoStore {
@@ -143,8 +144,14 @@ impl GeoStore {
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| Error::Time)?
                 .as_secs();
-            let next = agree(old.as_ref(), a, b, now)?;
-            store.commit(old.as_ref(), previous.as_ref(), next)
+            let (next, hints) = agree(old.as_ref(), a, b, now)?;
+            let index = store.commit(old.as_ref(), previous.as_ref(), next)?;
+            // Metadata is optional. Its absence cannot block a routing update
+            // or trigger another download. Keep it outside the worker frame.
+            if let Some(hints) = hints {
+                let _ = store.save_registrations(&hints);
+            }
+            Ok(index)
         })
         .await
         .map_err(|_| Error::Storage)?

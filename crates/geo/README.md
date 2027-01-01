@@ -34,6 +34,22 @@ intervals or 32–56 million addresses. Older versions, differing bytes at the
 same version and additions plus removals above 2% of previous coverage fail
 closed. These application limits can also reject legitimate changes.
 
+## Registration hints
+
+When both mirrors return identical complete releases and the GeoRU update
+succeeds, the desktop updater also saves public IPv4 registration codes
+in `registry.cache`. This optional file has its own format and HMAC bound
+to the release digest. The routing cache and worker frame remain unchanged.
+An interrupted or failed write cannot authorize routes. A stale, damaged,
+missing or mismatched file supplies no additional labels. An older RU-only
+cache can still supply an RU label until its original expiry.
+
+The Pro board reads this metadata in memory. A lookup never sends the VPS
+address to a registry or starts an update. A 304 response can leave the
+additional codes unavailable until the next complete release. The reported
+code describes the resource holder at registration. It is an editable hint
+and cannot prove a server's location or influence route selection.
+
 ## Recovery
 
 Use a dedicated subdirectory inside the owner's private data directory.
