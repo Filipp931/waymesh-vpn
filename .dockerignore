@@ -23,6 +23,7 @@
 !apps/vpn/tests/console.rs
 !apps/vpn/ui/index.html
 !apps/vpn/ui/invite.js
+!apps/vpn/ui/outage.js
 !apps/vpn/ui/vps.js
 !crates/access/Cargo.toml
 !crates/access/README.md

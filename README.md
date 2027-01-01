@@ -7,9 +7,10 @@ Linux relay and Wintun DLL in one executable. **VPN** can install and remove
 the relay over SSH. Connecting creates a temporary Windows adapter and
 changes routes, DNS and traffic filters for the session.
 
-**Routes** is a separate simulator. Its multi-hop policies, health values and
-failure previews have no effect on the live single-relay tunnel. **Access**
-manages membership and device approval independently of live relay keys.
+**Routes** is a separate simulator. Try [Outages & versions](apps/vpn/README.md#outages--versions)
+to preview an update with only one entry and one exit online.
+Simulated policies and failures have no effect on the live single-relay tunnel.
+**Access** manages membership and device approval independently of live relay keys.
 
 The [VPS replacement guide](docs/replacement.md) shows how a device can
 discover a replacement over HTTPS and switch new connections after checking

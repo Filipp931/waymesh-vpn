@@ -101,6 +101,68 @@ main.frame{padding:30px 0 42px;gap:20px}
 .failure{font-size:13px;padding:8px 10px;overflow-wrap:anywhere;max-width:100%}
 .failure:before{content:"";width:7px;height:7px;background:var(--wire);border-radius:50%;flex-shrink:0}
 .failure[aria-pressed=true]:before{background:var(--red)}
+.outage{--amber:#865300;--sand:#fff4d8;gap:18px;font-variant-numeric:tabular-nums}
+.dark .outage{--amber:#ffce81;--sand:#3a3124}
+.outage p,.outage button,.o-owner label{font-size:13px}
+.o-owner label{cursor:pointer}
+.outage .banner{font-size:14px}
+.outage .cols{gap:18px}
+.outage .pad{grid-template-rows:auto 1fr auto;gap:13px}
+.o-path{background:linear-gradient(115deg,var(--surface) 30%,var(--tint))}
+.o-path[data-status=denied]{background:var(--surface)}
+.o-path[data-status=denied] .badge{color:var(--red);background:var(--rose)}
+.o-flow{min-height:75px;display:flex;align-items:center;justify-content:center;text-align:center;font-size:13px;font-weight:600}
+.o-flow span{display:grid;justify-items:center;gap:6px;min-width:60px}
+.o-flow span i{display:grid;place-items:center;width:42px;height:42px;border-radius:50%;border:1px solid var(--border);background:var(--surface);color:var(--accent)}
+.o-flow span:nth-child(3) i,.o-flow span:nth-child(5) i,.outage .selected{background:var(--accent);color:var(--on);border-color:var(--accent)}
+.o-flow .wire{height:2px;background:var(--wire);position:relative;flex:1;margin-bottom:25px}
+.o-flow .wire:after{content:"";position:absolute;right:1px;top:-3px;width:6px;height:6px;transform:rotate(45deg);border:solid var(--wire);border-width:2px 2px 0 0}
+.o-stats{display:grid;grid-template-columns:repeat(3,1fr);align-content:center}
+.o-stats div{display:grid;align-content:space-between}
+.o-stats div+div{border-left:1px solid var(--border);padding-left:clamp(8px,2vw,28px)}
+.o-stats b{font-size:clamp(19px,2vw,26px);font-weight:620;letter-spacing:-.03em}
+.o-stats div:first-child b{color:var(--accent)}
+.o-pools{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,3fr);gap:30px;background:var(--panel);padding:17px 21px 20px;border-block:1px solid var(--border)}
+.o-pools section{gap:11px;align-content:start}
+.o-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+.o-pools section+section .o-grid{grid-template-columns:repeat(6,minmax(0,1fr))}
+.o-node{padding:10px 8px;gap:5px;flex-wrap:wrap;font-size:13px}
+.o-node svg,.o-key .ready{color:var(--accent)}
+.o-node span{font-size:12px;font-weight:500;color:var(--muted);margin-left:auto}
+.o-node.down{background:var(--surface);color:var(--muted);border-style:dashed}
+.o-node.down svg,.o-key .down{color:var(--red)}
+.o-node.sync,.o-check.waiting{background:var(--sand)}
+.o-node.sync,.o-key .sync,.o-check.waiting b,.o-check.waiting p{color:var(--amber)}
+.o-node.selected :is(span,svg),.o-node.sync :is(span,svg){color:inherit}
+.o-key{gap:14px;font-size:12px}
+.o-key span{display:inline-flex;gap:4px;align-items:center}
+.o-key .selected{padding:3px 7px;border-radius:6px}
+.o-check{border-top:1px solid var(--border);padding:15px 21px;border-radius:0 0 17px 17px}
+@media(max-width:1090px){
+ .o-pools{gap:16px;padding:15px}
+ .o-node{flex-direction:column;position:relative;padding:8px 2px;gap:1px}
+ .o-node svg{position:absolute;top:50%;left:5px;transform:translateY(-50%)}
+ .o-node span{margin-left:0}
+ .o-node b{margin-left:13px}
+}
+@media(max-width:900px){
+ .o-pools{grid-template-columns:minmax(0,1fr)}
+ .o-pools .o-grid,.o-pools section+section .o-grid{grid-template-columns:repeat(5,minmax(0,1fr))}
+ .o-check{padding:15px}
+ .outage .cols,.outage{gap:12px}
+}
+@media(max-width:560px){
+ .o-flow span{font-size:11px;min-width:0}
+ .o-flow .wire{margin-inline:2px}
+ .o-node svg{position:static;transform:none}
+ .o-node b{font-size:11px;margin:0}
+ .o-pools{padding:12px 9px}
+ .o-grid{gap:4px}
+ .o-key{gap:9px}
+ .o-map .boardtop .row{display:grid;grid-template-columns:1fr 1fr;width:100%}
+ .o-map button{padding:8px 3px}
+ .o-map .boardtop .row button:last-child,.o-check button{grid-column:1/-1;width:100%}
+}
 .hero{padding:20px;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top,var(--tint),transparent 72%)}
 .auth{width:min(100%,430px);padding:clamp(22px,6vw,36px);gap:25px}
 .auth h1{font-size:25px}
@@ -277,7 +339,7 @@ function setBusy(value){
  modal.inert=value;
 }
 function invalidateOwnerView(){
- ownerEpoch++;serial++;setBusy(false);closeModal();vpnPage.reset();
+ ownerEpoch++;serial++;setBusy(false);closeModal();vpnPage.reset();outagePage.reset();
 }
 // Serialize owner operations, including Escape and changes made via Enter.
 // Simulations have their own serial since they never replace a draft.
@@ -407,11 +469,13 @@ function channelRow(m,i){
  <span class="${count?'percent':'muted'}">${count==null?'—':count+'%'}</span></button>`;
 }
 function board(){
+ if(outagePage.active())return outagePage.view();
  const g=route(),v=state.policy.revision;
  return `<div class="split">
  <div><div class="row"><h1>${t('Route planner','Маршруты')}</h1><span class="badge">${changed()?t('Draft','Черновик'):t('Revision ','Версия ')+v}</span></div>
  <p class="banner">${t('Simulation only. No VPN traffic is sent.','Только моделирование. VPN-трафик не передаётся.')}</p></div>
- <div class="row">${ib('reload',t('Reload saved policy','Загрузить сохранённую версию'),'refresh')}${btn('json','JSON','code')}${btn('preview',t('Review policy','Проверить политику'),'check','primary')}</div>
+ <div class="row">${btn('outage',t('Outages & versions','Отказы и версии'),'pulse','','open')}
+ ${ib('reload',t('Reload saved policy','Загрузить сохранённую версию'),'refresh')}${btn('json','JSON','code')}${btn('preview',t('Review policy','Проверить политику'),'check','primary')}</div>
  </div>
  <section class="card">
  <div class="split boardtop"><div class="row tight">
@@ -691,6 +755,10 @@ function access(){
 }
 async function refreshAccess(){
  const data=await api('state');
+ // Leave the previous view intact if loading Access fails.
+ if(page==='vpn')vpnPage.leave();
+ outagePage.reset();
+ page='access';
  serial++;
  const keepDraft=changed();
  if(!keepDraft){
@@ -811,7 +879,9 @@ async function logout(){
  try{await api('logout',{})}finally{if(epoch===ownerEpoch)reset()}
 }
 function act(action,value){
+ if(['vpn','routes'].includes(action))outagePage.reset();
  switch(action){
+ case 'outage':return outagePage.action(value);
  case 'close':return closeModal();
  case 'language':ru=!ru;return render();
  case 'theme':dark=!dark;return render();
@@ -820,8 +890,8 @@ function act(action,value){
   return logout();
  case 'reload':if(confirmDiscard())return reload();return;
  case 'vpn':serial++;page='vpn';render();vpnPage.refresh();return;
- case 'routes':page='routes';return simulate();
- case 'access':page='access';return refreshAccess();
+ case 'routes':if(page==='vpn')vpnPage.leave();page='routes';return simulate();
+ case 'access':return refreshAccess();
  case 'preview':return preview();
  case 'stage':return openStage(+value);
  case 'new-stage':return openStage(route().stages.length);
@@ -857,7 +927,6 @@ document.addEventListener('click',event=>{
   if(!busy)vpnPage.action(button.dataset.action,button.dataset.value);
   return;
  }
- if(page==='vpn'&&['routes','access'].includes(button.dataset.action))vpnPage.leave();
  perform(()=>act(button.dataset.action,button.dataset.value));
 });
 document.addEventListener('submit',event=>{
@@ -899,6 +968,7 @@ window.addEventListener('beforeunload',event=>{
  if(changed()){event.preventDefault();event.returnValue=true}
 });
 /* Device flow */
+/* Outage simulation */
 /* VPS flow */
 render();
 </script>

@@ -60,6 +60,16 @@ Disconnect leaves the VPS intact. Remove requires a fresh SSH login and the orig
 
 The guest profile contains membership and revision metadata. Approval does not issue a relay credential. Revocation in Access has no effect on separately exported relay keys or existing tunnels.
 
+### Outages & versions
+
+Open **Routes → Outages & versions** for a temporary example with 10 entries and 30 exits. Each entry can reach every exit. The console sends synthetic inputs to `/api/simulate` to select a path for a new connection. Losing the last entry or exit blocks the connection. **Back to planner** returns to the original draft and failure toggles.
+
+Choose **Keep only 1 + 1** and **Add demo user**. The owner's PC signs a new snapshot without a relay vote. Healthy VPS apply it immediately unless you select **Delay activation**. In this example the new snapshot stays separate from the active one. Existing, authorized profiles can still use v1 while the new user waits for v2. A revoked or invalid grant cannot use the older version to regain access.
+
+Click an offline VPS to bring it back. It receives the latest snapshot and waits outside the eligible pool. **Simulate successful checks** models confirmation of the signed contents, application and a successful channel check. Equal version numbers alone cannot establish that the contents match.
+
+Only route evaluation runs on the server. Signing, delivery, activation and checks are simulated in the tab. They do not create an account, change a policy or contact a VPS.
+
 ## Optional guest endpoint
 
 ```text

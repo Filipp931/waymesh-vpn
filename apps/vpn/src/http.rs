@@ -121,6 +121,7 @@ async fn index() -> Response {
     let nonce = Uuid::new_v4().simple().to_string();
     let page = include_str!("../ui/index.html")
         .replace("/* Device flow */", include_str!("../ui/invite.js"))
+        .replace("/* Outage simulation */", include_str!("../ui/outage.js"))
         .replace("/* VPS flow */", include_str!("../ui/vps.js"))
         .replace("<script>", &format!("<script nonce=\"{nonce}\">"));
     let csp = format!(
