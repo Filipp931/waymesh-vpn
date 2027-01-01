@@ -24,6 +24,7 @@ use crate::{
 
 const MAX_CONNECTIONS: usize = 512;
 const HANDSHAKE: Duration = Duration::from_secs(10);
+type ExitStream = ProxyClientStream<shadowsocks::net::TcpStream>;
 
 pub async fn bind(context: SharedContext, config: &ServerConfig) -> io::Result<ProxyListener> {
     let mut opts = AcceptOpts::default();
@@ -60,7 +61,7 @@ pub async fn connect_exit(
     context: SharedContext,
     config: &ServerConfig,
     addr: SocketAddr,
-) -> io::Result<ProxyClientStream<shadowsocks::net::TcpStream>> {
+) -> io::Result<ExitStream> {
     let header = Frame::Request.header(addr)?;
     let mut opts = ConnectOpts::default();
     opts.tcp.nodelay = true;
@@ -98,9 +99,15 @@ async fn destination(
     Frame::Request.address(&header)
 }
 
-pub async fn forward(
+pub async fn forward(stream: ProxyServerStream<TcpStream>, route: Arc<Route>) -> io::Result<()> {
+    forward_with(stream, route, connect_exit, connect_target).await
+}
+
+pub(super) async fn forward_with(
     mut stream: ProxyServerStream<TcpStream>,
     route: Arc<Route>,
+    connect_exit: impl AsyncFnOnce(SharedContext, &ServerConfig, SocketAddr) -> io::Result<ExitStream>,
+    connect_target: impl AsyncFnOnce(SocketAddr) -> io::Result<TcpStream>,
 ) -> io::Result<()> {
     let target = timeout(HANDSHAKE, destination(&mut stream, &route.role)).await??;
     if target != PROBE_ADDR && !route.policy.allows(target) {

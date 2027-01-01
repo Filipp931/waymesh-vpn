@@ -314,30 +314,69 @@ async fn exit_requires_framed_udp_even_with_the_right_source_and_key() {
 
 #[tokio::test]
 async fn wrong_exit_key_and_unavailable_exit_never_fall_back_to_direct_tcp() {
+    use io::ErrorKind::{
+        ConnectionAborted, ConnectionRefused, ConnectionReset, Other, UnexpectedEof,
+    };
+
     timeout(LIMIT, async {
         let target = TcpListener::bind((LOCAL, 0)).await.unwrap();
         let addr = target.local_addr().unwrap();
-        let (exit, relay) = fixture(Method::default()).await;
+        let (entry, relay) = fixture(Method::default()).await;
+        let config = entry.server_config().unwrap();
+        let (exit, mock) = fixture(Method::default()).await;
         let wrong = Endpoint::generate(LOCAL, exit.port).unwrap();
-        let server = tokio::spawn(relay.serve(exit_route(Some(addr))));
-        // Keep a non-listening socket bound so parallel tests cannot reuse it.
-        let down = tokio::net::TcpSocket::new_v4().unwrap();
-        down.bind((LOCAL, 0).into()).unwrap();
-        let unavailable = Endpoint::generate(LOCAL, down.local_addr().unwrap().port()).unwrap();
-        for peer in [&wrong, &unavailable] {
-            let (entry, relay) = fixture(Method::default()).await;
-            let task = tokio::spawn(relay.serve(entry_route(peer, Some(addr))));
-            let config = entry.server_config().unwrap();
+        let exit_config = exit.server_config().unwrap();
+        assert!(wrong.server_config().unwrap().key() != exit_config.key());
+        let no_direct = async |_| -> io::Result<TcpStream> { panic!("entry attempted DIRECT") };
+        for (peer, wrong_key) in [(&wrong, true), (&exit, false)] {
+            let route = entry_route(peer, Some(addr));
             for dest in [PROBE_ADDR, addr] {
-                let mut stream = ProxyClientStream::connect(Context::new_shared(ServerType::Local), &config, dest).await.unwrap();
+                let mut stream = ProxyClientStream::connect(
+                    Context::new_shared(ServerType::Local),
+                    &config,
+                    dest,
+                )
+                .await
+                .unwrap();
                 stream.write_all(&[3; PROBE_LEN]).await.unwrap();
-                assert!(!matches!(stream.read(&mut [0]).await, Ok(n) if n > 0));
+                let (incoming, _) = relay.tcp.accept().await.unwrap();
+                if wrong_key {
+                    let (result, _exit) = tokio::join!(
+                        tcp::forward_with(incoming, route.clone(), tcp::connect_exit, no_direct),
+                        async {
+                            let (mut socket, _) = mock.tcp.accept().await.unwrap();
+                            assert_eq!(socket.handshake().await.unwrap_err().kind(), Other);
+                            // Send FIN and hold the read half open until entry observes EOF.
+                            socket.shutdown().await.unwrap();
+                            socket
+                        }
+                    );
+                    assert_eq!(result.unwrap_err().kind(), UnexpectedEof);
+                } else {
+                    // A bound, non-listening socket need not refuse a SYN promptly.
+                    let mut attempted = false;
+                    let refuse = async |_, upstream: &ServerConfig, requested| {
+                        assert_eq!(upstream.addr(), exit_config.addr());
+                        assert_eq!(requested, dest);
+                        attempted = true;
+                        Err(ConnectionRefused.into())
+                    };
+                    let result = tcp::forward_with(incoming, route.clone(), refuse, no_direct).await;
+                    assert!(attempted);
+                    assert_eq!(result.unwrap_err().kind(), ConnectionRefused);
+                }
+                match stream.read(&mut [0]).await {
+                    Ok(n) => assert_eq!(n, 0),
+                    Err(e) => assert!(matches!(e.kind(), ConnectionReset | ConnectionAborted)),
+                }
             }
-            task.abort();
         }
-        server.abort();
-        assert!(matches!(target.into_std().unwrap().accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
-    }).await.unwrap();
+        assert!(
+            matches!(target.into_std().unwrap().accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
