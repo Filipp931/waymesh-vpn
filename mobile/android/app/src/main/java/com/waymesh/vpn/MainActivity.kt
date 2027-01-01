@@ -137,7 +137,8 @@ class MainActivity : Activity() {
     private fun render() {
         state.setText(Client.phase.label)
         server.text = if (Client.reading) getString(R.string.reading)
-            else Client.endpoint ?: getString(R.string.empty)
+            else Client.endpoint?.let { getString(R.string.endpoint, it.address, it.method.label) }
+                ?: getString(R.string.empty)
         error.visibility = if (Client.error != 0) View.VISIBLE else View.GONE
         if (Client.error != 0) error.setText(Client.error)
         val idle = Client.phase == Phase.OFF

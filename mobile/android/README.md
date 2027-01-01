@@ -9,9 +9,9 @@ another key. Keep your original profile safe before switching builds. Removing
 the app erases its local profile. No build step removes a previous installation.
 
 1. Check the artifact's `SHA256SUMS`, then install the APK on a test device.
-2. Import a local `.waymesh` file from a trusted administrator. Use the
-   [four-field format](../core/README.md), a literal unicast IPv4 address
-   outside 0/8 and 127/8, and a file no larger than 4096 bytes. The console's
+2. Import a local `.waymesh` file from a trusted administrator. Check the
+   displayed address and channel. The [device profile](../core/README.md#device-profiles)
+   selects AES-256-GCM for v1 or the explicit method for v2. The console's
    policy metadata cannot connect a device.
 3. Choose **Connect**, review the routing prompt and grant Android VPN access.
    Allow notifications to see the disconnect action in the notification shade.
@@ -44,9 +44,9 @@ gradle -Pabi=arm64-v8a app:lintDebug app:testDebugUnitTest app:assembleDebug app
 The APK is at `app/build/outputs/apk/debug/app-debug.apk`. CI checks the APK
 signature, native payload and page alignment. On a clean x86_64 API 35 emulator
 it runs `gradle -Pabi=x86_64 app:connectedDebugAndroidTest`. Tests exercise
-JNI with an invalid descriptor and check encrypted profile storage with a
-synthetic key. They never authorize a VPN or connect to a relay. Real device
-routing, background survival and handover require separate testing.
+JNI with an invalid descriptor and check encrypted storage with synthetic
+profiles for each method. They never authorize a VPN or connect to a relay.
+Real device routing, background survival and handover require separate testing.
 
 The foreground service starts only after VPN preparation. Android lists VPNs
 as eligible for [systemExempted](https://developer.android.com/develop/background-work/services/fgs/service-types#system-exempted).

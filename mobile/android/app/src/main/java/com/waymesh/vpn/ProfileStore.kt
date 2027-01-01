@@ -17,6 +17,7 @@ import javax.crypto.spec.GCMParameterSpec
 internal class ProfileStore(private val context: Context) {
     private val file = AtomicFile(File(context.noBackupFilesDir, "profile.enc"))
     private val store by lazy { KeyStore.getInstance("AndroidKeyStore").apply { load(null) } }
+    // The local encryption key is independent of the imported profile version.
     private val alias = "waymesh.profile.v1"
 
     fun exists() = file.baseFile.exists()
@@ -72,7 +73,7 @@ internal class ProfileStore(private val context: Context) {
             throw e
         }
         check(file.readFully().contentEquals(iv + encrypted))
-        return endpoint
+        return endpoint.address
     }
 
     fun <T> withProfile(block: (ByteArray) -> T): T {

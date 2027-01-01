@@ -85,13 +85,20 @@ fn dns_shares_a_resolver_without_mixing_clients_or_reusing_ids() {
     assert!(pending.answer(&mut expired, later).is_none());
 }
 
-fn settings(endpoint: &Endpoint) -> String {
-    format!(
-        r#"{{"format":"waymesh-client/v1","server":"{}","port":{},"key":"{}"}}"#,
-        endpoint.server,
-        endpoint.port,
-        endpoint.key.expose_secret()
-    )
+fn settings(endpoint: &Endpoint, legacy: bool) -> String {
+    let mut json = serde_json::json!({
+        "format": "waymesh-client/v1",
+        "server": endpoint.server,
+        "port": endpoint.port,
+        "key": endpoint.key.expose_secret()
+    });
+    if legacy {
+        assert_eq!(endpoint.method, Method::Aes256Gcm);
+    } else {
+        json["format"] = "waymesh-client/v2".into();
+        json["method"] = serde_json::to_value(endpoint.method).unwrap();
+    }
+    json.to_string()
 }
 
 async fn udp_relay() -> (ProxySocket<shadowsocks::net::UdpSocket>, Arc<Relay>) {
@@ -292,22 +299,70 @@ async fn udp_recovers_from_relay_restart_without_accepting_stale_replies() {
 
 #[test]
 fn profile_is_strict() {
-    let source = Endpoint::generate(Ipv4Addr::LOCALHOST, 13000).unwrap();
-    let json = settings(&source);
-    assert!(profile(json.as_bytes()).is_some());
+    let source = Endpoint::generate(Ipv4Addr::new(192, 0, 2, 9), 13000).unwrap();
+    let json = settings(&source, true);
+    let legacy = profile(json.as_bytes()).unwrap();
+    assert_eq!(legacy.method, Method::Aes256Gcm);
     assert!(profile(json.replace('/', "\\/").as_bytes()).is_some());
     for bad in [
+        format!(
+            r#"["waymesh-client/v1","192.0.2.9",13000,"{}"]"#,
+            source.key.expose_secret()
+        ),
+        json.replace("\"waymesh-client/v1\"", "0"),
+        json.replace("\"waymesh-client/v1\"", r#"{"waymesh-client/v1":null}"#),
         json.replace("client/v1", "client/v2"),
-        json.replace("127.0.0.1", "localhost"),
-        json.replace("127.0.0.1", "::1"),
-        json.replace("\"127.0.0.1\"", "[127,0,0,1]"),
+        json.replace("192.0.2.9", "localhost"),
+        json.replace("192.0.2.9", "::1"),
+        json.replace("192.0.2.9", "192.00.2.9"),
+        json.replace("192.0.2.9", "0.1.2.3"),
+        json.replace("192.0.2.9", "240.1.2.3"),
+        json.replace("\"192.0.2.9\"", "[192,0,2,9]"),
         json.replace("13000", "1023"),
+        json.replace("13000", "13000.0"),
         json.replace('}', ",\"port\":13000}"),
         json.replace('}', ",\"direct\":true}"),
+        json.replace('}', ",\"method\":null}"),
+        json.replace(source.key.expose_secret(), &format!("{}=", "A".repeat(43))),
         json.replace('=', ""),
         format!("{json}{}", " ".repeat(MAX_PROFILE)),
     ] {
         assert!(profile(bad.as_bytes()).is_none());
+    }
+}
+
+#[test]
+fn v2_requires_one_supported_method_and_a_matching_key() {
+    for method in Method::ALL {
+        let server = Ipv4Addr::new(192, 0, 2, 9);
+        let source = Endpoint::generate_with_method(server, 12345, method).unwrap();
+        let json = settings(&source, false);
+        let parsed = profile(json.as_bytes()).unwrap();
+        assert_eq!(parsed.method, method);
+        assert!(parsed.key.expose_secret() == source.key.expose_secret());
+        let name = serde_json::to_string(&method).unwrap();
+        let (other, zero) = if method == Method::Aes128Gcm {
+            (Method::Aes256Gcm, format!("{}==", "A".repeat(22)))
+        } else {
+            (Method::Aes128Gcm, format!("{}=", "A".repeat(43)))
+        };
+        let wrong = Endpoint::generate_with_method(server, 12345, other).unwrap();
+        for bad in [
+            json.replace("client/v2", "client/v1"),
+            json.replace("client/v2", "client/v3"),
+            json.replace(&name, "null"),
+            json.replace(&name, "1"),
+            json.replace(&name, &format!("{{{name}:null}}")),
+            json.replace(&name, "\"aes-256-gcm\""),
+            json.replace(&name, &name.to_uppercase()),
+            json.replace('}', &format!(",\"method\":{name}}}")),
+            json.replace('}', ",\"format\":\"waymesh-client/v1\"}"),
+            json.replace('}', ",\"extra\":false}"),
+            json.replace(source.key.expose_secret(), wrong.key.expose_secret()),
+            json.replace(source.key.expose_secret(), &zero),
+        ] {
+            assert!(profile(bad.as_bytes()).is_none());
+        }
     }
 }
 
@@ -401,10 +456,18 @@ async fn wait_status(expected: i32) {
 // Only the encrypted wire listeners bind loopback sockets. No connection
 // to the synthetic documentation address is ever made by either side.
 #[tokio::test]
-async fn native_session_probes_and_proxies_raw_packets() {
+async fn native_session_probes_and_proxies_raw_packets_for_all_methods() {
+    // The FFI owns a singleton. Exercise each profile sequentially.
+    native_session(Method::Aes256Gcm, true).await;
+    for method in Method::ALL {
+        native_session(method, false).await;
+    }
+}
+
+async fn native_session(method: Method, legacy: bool) {
     timeout(Duration::from_secs(10), async {
         let local = Ipv4Addr::LOCALHOST;
-        let mut endpoint = Endpoint::generate(local, 1024).unwrap();
+        let mut endpoint = Endpoint::generate_with_method(local, 1024, method).unwrap();
         let mut config = endpoint.server_config().unwrap();
         config.set_addr(SocketAddr::from((local, 0)));
         let context = Context::new_shared(ServerType::Server);
@@ -415,7 +478,10 @@ async fn native_session_probes_and_proxies_raw_packets() {
             .unwrap();
 
         // A live listener with a different key must never admit a packet.
-        let wrong = settings(&Endpoint::generate(local, endpoint.port).unwrap());
+        let wrong = settings(
+            &Endpoint::generate_with_method(local, endpoint.port, method).unwrap(),
+            legacy,
+        );
         let (_app, tun) = UnixDatagram::pair().unwrap();
         assert_eq!(ffi::start_via_abi(tun.as_raw_fd(), wrong.as_bytes()), 0);
         let (mut rejected, _) = tcp.accept().await.unwrap();
@@ -485,7 +551,7 @@ async fn native_session_probes_and_proxies_raw_packets() {
         });
 
         let (app, tun) = UnixDatagram::pair().unwrap();
-        let json = settings(&endpoint);
+        let json = settings(&endpoint, legacy);
         assert_eq!(ffi::start_via_abi(-1, json.as_bytes()), INVALID_FD);
         assert_eq!(ffi::start_via_abi(tun.as_raw_fd(), b"{}"), INVALID_PROFILE);
         assert_eq!(ffi::start_via_abi(tun.as_raw_fd(), json.as_bytes()), 0);

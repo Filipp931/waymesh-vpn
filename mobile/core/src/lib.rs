@@ -33,7 +33,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinSet,
 };
-use waymesh_link::Endpoint;
+use waymesh_link::{Endpoint, Method};
 
 use packet::{Flow, Packet};
 
@@ -60,21 +60,42 @@ struct Session {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Profile {
-    format: String,
-    server: String,
-    port: u16,
-    key: String,
+#[serde(tag = "format", deny_unknown_fields)]
+enum Profile {
+    #[serde(rename = "waymesh-client/v1")]
+    Legacy {
+        server: String,
+        port: u16,
+        key: String,
+    },
+    #[serde(rename = "waymesh-client/v2")]
+    Explicit {
+        server: String,
+        port: u16,
+        key: String,
+        method: Method,
+    },
 }
 
 fn profile(json: &[u8]) -> Option<Endpoint> {
-    if json.len() > MAX_PROFILE {
+    if json.len() > MAX_PROFILE || !json.trim_ascii_start().starts_with(b"{") {
         return None;
     }
-    let p = serde_json::from_slice::<Profile>(json).ok()?;
-    let endpoint = Endpoint::new(p.server.parse().ok()?, p.port, p.key.into()).ok()?;
-    (p.format == "waymesh-client/v1").then_some(endpoint)
+    let (server, port, key, method) = match serde_json::from_slice::<Profile>(json).ok()? {
+        Profile::Legacy { server, port, key } => (server, port, key, Method::Aes256Gcm),
+        Profile::Explicit {
+            server,
+            port,
+            key,
+            method,
+        } => (server, port, key, method),
+    };
+    let address = server.parse::<std::net::Ipv4Addr>().ok()?;
+    // Only the isolated test relay binds loopback.
+    if !(1..224).contains(&address.octets()[0]) || (!cfg!(test) && address.is_loopback()) {
+        return None;
+    }
+    Endpoint::with_method(address, port, key.into(), method).ok()
 }
 
 fn start(fd: i32, json: &[u8]) -> i32 {

@@ -11,10 +11,12 @@ import java.util.Base64
 
 @RunWith(AndroidJUnit4::class)
 class NativeSmokeTest {
-    private fun synthetic(): ByteArray {
-        val secret = ByteArray(32).also { SecureRandom().nextBytes(it) }
+    private fun synthetic(method: Profile.Method? = null): ByteArray {
+        val secret = ByteArray(method?.keyBytes ?: 32).also { SecureRandom().nextBytes(it) }
         val key = Base64.getEncoder().encodeToString(secret)
-        return """{"format":"waymesh-client/v1","server":"192.0.2.9","port":2048,"key":"$key"}""".toByteArray()
+        val version = if (method == null) "v1" else "v2"
+        val field = method?.let { ""","method":"${it.wire}"""" } ?: ""
+        return """{"format":"waymesh-client/$version","server":"192.0.2.9","port":2048,"key":"$key"$field}""".toByteArray()
     }
 
     @Test fun nativeBoundaryWithoutNetwork() {
@@ -32,6 +34,15 @@ class NativeSmokeTest {
         check(!store.exists()) // Only run on a clean emulator.
         val profile = synthetic()
         try {
+            for (method in Profile.Method.entries) {
+                val explicit = synthetic(method)
+                store.save(explicit)
+                ProfileStore(context).withProfile {
+                    assertTrue(it.contentEquals(explicit))
+                    assertEquals(method, Profile.endpoint(it).method)
+                    assertEquals(-2, NativeBridge.start(-1, it))
+                }
+            }
             assertEquals("192.0.2.9:2048", store.save(profile))
             val path = File(context.noBackupFilesDir, "profile.enc")
             val encrypted = path.readBytes()

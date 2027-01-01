@@ -18,7 +18,7 @@ internal object Client {
     val listeners = mutableSetOf<() -> Unit>()
     var phase = Phase.OFF
         private set
-    var endpoint: String? = null
+    var endpoint: Profile.Endpoint? = null
         private set
     var hasFile = false
         private set

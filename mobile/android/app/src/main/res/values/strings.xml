@@ -8,6 +8,7 @@
     <string name="connect">Connect</string>
     <string name="disconnect">Disconnect</string>
     <string name="empty">Choose a .waymesh file to begin</string>
+    <string name="endpoint">%1$s\nChannel · %2$s</string>
     <string name="reading">Reading profile…</string>
     <string name="import_file">Import profile</string>
     <string name="replace">Replace profile</string>

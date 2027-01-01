@@ -7,7 +7,8 @@ import java.io.ByteArrayInputStream
 import java.util.Base64
 
 class ProfileTest {
-    private val key = Base64.getEncoder().encodeToString(ByteArray(32) { it.toByte() })
+    private fun encodedKey(size: Int) = Base64.getEncoder().encodeToString(ByteArray(size) { it.toByte() })
+    private val key = encodedKey(32)
     private val json = """{"server":"192.0.2.9","port":1024,"key":"$key","format":"waymesh-client/v1"}"""
 
     private fun reject(value: String) {
@@ -15,8 +16,35 @@ class ProfileTest {
     }
 
     @Test fun canonicalInput() {
-        assertEquals("192.0.2.9:1024", Profile.endpoint(json.padEnd(4096).toByteArray()))
-        assertEquals("192.0.2.9:65535", Profile.endpoint(json.replace("1024", "65535").toByteArray()))
+        val endpoint = Profile.endpoint(json.padEnd(4096).toByteArray())
+        assertEquals("192.0.2.9:1024", endpoint.address)
+        assertEquals(Profile.Method.AES256, endpoint.method)
+        assertEquals("192.0.2.9:65535", Profile.endpoint(json.replace("1024", "65535").toByteArray()).address)
+        reject(json.replace(key, encodedKey(16)))
+        reject(json.replace(key, Base64.getEncoder().encodeToString(ByteArray(32))))
+    }
+
+    @Test fun explicitMethodAndKeyMustMatch() {
+        for ((wire, size) in listOf(
+            "2022-blake3-aes-128-gcm" to 16,
+            "2022-blake3-aes-256-gcm" to 32,
+            "2022-blake3-chacha20-poly1305" to 32
+        )) {
+            val secret = encodedKey(size)
+            val v2 = json.replace(key, secret).replace("v1", "v2").replace("}", ""","method":"$wire"}""")
+            val endpoint = Profile.endpoint(v2.toByteArray())
+            assertEquals("192.0.2.9:1024", endpoint.address)
+            assertEquals(wire, endpoint.method.wire)
+            listOf(
+                v2.replace("v2", "v1"), v2.replace("v2", "v3"),
+                v2.replace(wire, wire.uppercase()), v2.replace(wire, "aes-256-gcm"),
+                v2.replace("\"$wire\"", "null"), v2.replace("}", ""","method":"$wire"}"""),
+                v2.replace("}", ""","extra":"unknown"}"""),
+                v2.replace(secret, encodedKey(if (size == 16) 32 else 16)),
+                v2.replace(secret, Base64.getEncoder().encodeToString(ByteArray(size))),
+                v2.replace(secret, secret.trimEnd('='))
+            ).forEach(::reject)
+        }
     }
 
     @Test fun strictDocument() {

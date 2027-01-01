@@ -8,14 +8,27 @@ description. The caller owns the original and may close it after start.
 
 Use [the C header](include/waymesh_mobile.h) or the static JNI methods on
 `com.waymesh.vpn.NativeBridge` in `libwaymesh_mobile`. Start accepts an fd
-and up to 4096 bytes of UTF-8 JSON with exactly four fields.
+and a private `.waymesh` profile of at most 4096 UTF-8 bytes.
 
-| Field | Value |
+## Device profiles
+
+The JSON object must contain exactly `format`, `server`, `port` and `key`
+for `waymesh-client/v1`. Its only channel is AES-256-GCM. The
+`waymesh-client/v2` format also requires `method`. The client uses that
+method for both probes and all traffic, without negotiation or fallback.
+
+| Shadowsocks 2022 method | Random key bytes |
 | --- | --- |
-| format | `waymesh-client/v1` |
-| server | IPv4 address string |
-| port | Integer from 1024 through 65535 |
-| key | 32 random bytes in standard padded Base64 |
+| `2022-blake3-aes-256-gcm` | 32 |
+| `2022-blake3-aes-128-gcm` | 16 |
+| `2022-blake3-chacha20-poly1305` | 32 |
+
+Use a canonical dotted-decimal unicast IPv4 address outside 0/8 and 127/8,
+an integer port from 1024 through 65535 and standard padded Base64 for
+`key`. Clients reject duplicate fields, unknown fields and all-zero keys.
+To change the channel, import a new profile matching the relay.
+
+## Session
 
 A zero start result means a worker was launched. Status 1 means starting.
 Status 2 requires successful encrypted TCP and UDP challenges to the
@@ -68,8 +81,8 @@ cargo test --workspace --frozen --all-features
 ```
 
 Tests use synthetic keys, a Unix datagram pair and encrypted loopback
-listeners. They check the C entry point, wrong keys, dropped UDP replays
-and raw TCP and UDP replies. Tests also cover 256 concurrent queries
-with identical IDs, reordered replies and DNS when all 64 ordinary UDP
-flows are occupied. Native routing, signing, background operation
+listeners. The C entry point tests check wrong keys, dropped UDP replays
+and raw TCP and UDP replies for v1 and every v2 method. Tests also cover
+256 concurrent queries with identical IDs, reordered replies and DNS when
+all 64 ordinary UDP flows are occupied. Native routing, signing, background operation
 and device resource limits require separate platform checks.

@@ -10,6 +10,14 @@ import java.util.Base64
 internal object Profile {
     const val LIMIT = 4096
 
+    enum class Method(val wire: String, val keyBytes: Int, val label: String) {
+        AES256("2022-blake3-aes-256-gcm", 32, "AES-256-GCM"),
+        AES128("2022-blake3-aes-128-gcm", 16, "AES-128-GCM"),
+        CHACHA20("2022-blake3-chacha20-poly1305", 32, "ChaCha20-Poly1305")
+    }
+
+    class Endpoint(val address: String, val method: Method)
+
     fun read(input: InputStream): ByteArray {
         val buffer = ByteArray(LIMIT + 1)
         try {
@@ -28,15 +36,18 @@ internal object Profile {
     }
 
     // Only the display endpoint escapes validation. Pass the original bytes to Rust.
-    fun endpoint(bytes: ByteArray): String {
+    fun endpoint(bytes: ByteArray): Endpoint {
         require(bytes.size in 1..LIMIT)
         val json = bytes.decodeToString(throwOnInvalidSequence = true)
         require(!json.startsWith('\uFEFF'))
         JsonReader(StringReader(json)).use { reader ->
             reader.strictness = Strictness.STRICT
             val seen = mutableSetOf<String>()
+            var format = ""
             var server = ""
             var port = 0
+            var method: Method? = null
+            var keyBytes = 0
             reader.beginObject()
             while (reader.hasNext()) {
                 val name = reader.nextName()
@@ -45,7 +56,8 @@ internal object Profile {
                 require(reader.peek() == type)
                 val value = reader.nextString()
                 when (name) {
-                    "format" -> require(value == "waymesh-client/v1")
+                    "format" -> format = value
+                    "method" -> method = Method.entries.single { it.wire == value }
                     "server" -> {
                         val parts = value.split('.')
                         require(parts.size == 4 && parts.all {
@@ -60,10 +72,10 @@ internal object Profile {
                         require(port in 1024..65535 && port.toString() == value)
                     }
                     "key" -> {
-                        require(value.length == 44)
                         val key = Base64.getDecoder().decode(value)
                         try {
-                            require(key.size == 32 && Base64.getEncoder().encodeToString(key) == value)
+                            require(key.any { it != 0.toByte() } && Base64.getEncoder().encodeToString(key) == value)
+                            keyBytes = key.size
                         } finally {
                             key.fill(0)
                         }
@@ -72,8 +84,20 @@ internal object Profile {
                 }
             }
             reader.endObject()
-            require(seen.size == 4 && reader.peek() == JsonToken.END_DOCUMENT)
-            return "$server:$port"
+            require(reader.peek() == JsonToken.END_DOCUMENT)
+            val selected = when (format) {
+                "waymesh-client/v1" -> {
+                    require(seen.size == 4 && method == null)
+                    Method.AES256
+                }
+                "waymesh-client/v2" -> {
+                    require(seen.size == 5)
+                    requireNotNull(method)
+                }
+                else -> throw IllegalArgumentException()
+            }
+            require(keyBytes == selected.keyBytes)
+            return Endpoint("$server:$port", selected)
         }
     }
 }

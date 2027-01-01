@@ -4,8 +4,18 @@ import Combine
 
 @MainActor
 final class VPNClient: ObservableObject {
+    struct Endpoint {
+        let address: String
+        let method: Profile.Method
+
+        init(_ profile: Profile) {
+            address = "\(profile.server):\(profile.port)"
+            method = profile.method
+        }
+    }
+
     @Published private(set) var status = NEVPNStatus.disconnected
-    @Published private(set) var endpoint: String?
+    @Published private(set) var endpoint: Endpoint?
     @Published private(set) var busy = false
     @Published private(set) var automatic = false
     @Published var requestAutomatic = false
@@ -34,7 +44,7 @@ final class VPNClient: ObservableObject {
         busy = true
         defer { busy = false }
         do {
-            endpoint = try ProfileStore.load().map { "\($0.server):\($0.port)" }
+            endpoint = try ProfileStore.load().map(Endpoint.init)
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             manager = managers.first {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == providerID
@@ -55,7 +65,7 @@ final class VPNClient: ObservableObject {
             let profile = try await Task.detached { try Profile.read(url) }.value
             guard !active && !automatic else { throw ClientError.configuration }
             try ProfileStore.save(profile)
-            endpoint = "\(profile.server):\(profile.port)"
+            endpoint = Endpoint(profile)
         } catch {
             problem = error as? ClientError ?? .invalidProfile
         }

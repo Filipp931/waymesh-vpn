@@ -9,6 +9,7 @@ enum ProfileStore {
             kSecClass as String: kSecClassGenericPassword,
             kSecUseDataProtectionKeychain as String: true,
             kSecAttrAccessGroup as String: group,
+            // Keep the original Keychain slot for both profile versions.
             kSecAttrService as String: "waymesh-client/v1",
             kSecAttrAccount as String: "active"
         ]

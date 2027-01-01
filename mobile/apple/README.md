@@ -7,13 +7,11 @@ and automatic system defaults are available in the main window.
 
 ## Profile and connection
 
-1. Obtain a private `.waymesh` file for a compatible Waymesh relay. The
-   UTF-8 JSON object has four fields, at most 4096 bytes in total.
-   `format` is `waymesh-client/v1`, `server` is a unicast IPv4 literal,
-   `port` is an integer from 1024 through 65535, and `key` is 32 random
-   bytes in padded standard Base64. Use a secure channel for transfer.
-2. Select **Import profile** and check the displayed address. The app keeps
-   one profile in its [shared Keychain group](https://developer.apple.com/documentation/xcode/configuring-keychain-sharing)
+1. Obtain a private `.waymesh` file for a compatible Waymesh relay over a
+   secure channel. The [device profile](../core/README.md#device-profiles)
+   selects AES-256-GCM for v1 or the explicit method for v2.
+2. Select **Import profile** and check the displayed address and channel.
+   The app keeps one profile in its [shared Keychain group](https://developer.apple.com/documentation/xcode/configuring-keychain-sharing)
    on this device, accessible after first unlock. The original file remains
    wherever you saved it. Protect or delete that file separately.
 3. Optionally select **Connect on demand** before connecting. Confirm

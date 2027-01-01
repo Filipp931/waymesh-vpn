@@ -117,9 +117,13 @@ private struct Dashboard: View {
                 .foregroundStyle(vpn.status == .connected ? Color.mint : Color.white)
                 .accessibilityHidden(true)
             Text(state).font(.title2.bold())
-            Text(vpn.endpoint ?? tr("Import a profile to begin", "Для начала импортируйте профиль"))
+            Text(vpn.endpoint?.address ?? tr("Import a profile to begin", "Для начала импортируйте профиль"))
                 .font(.callout.monospacedDigit()).opacity(0.85)
                 .privacySensitive()
+            if let endpoint = vpn.endpoint {
+                Text(tr("Channel", "Канал") + " · " + endpoint.method.label)
+                    .font(.callout).opacity(0.85)
+            }
             Button {
                 if stop { Task { await vpn.disconnect() } }
                 else if vpn.endpoint == nil { choosing = true }
