@@ -21,7 +21,8 @@ A normal desktop or `serve` launch pins the image and its directory chain.
 `available()` reports whether that launch can request elevation. It does
 not predict UAC approval, driver availability or route compatibility.
 
-1. `run(endpoint, shutdown, ready)` requests Windows consent with
+1. `run(endpoint, shutdown, ready)` and
+   `run_pool(endpoints, mode, shutdown, ready, status)` request Windows consent with
    [ShellExecuteExW](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw).
    The bootstrap starts with System32 as its working directory. Cancelling
    while the dialog is open closes the session pipe. The Windows prompt may
@@ -41,13 +42,23 @@ not predict UAC approval, driver availability or route compatibility.
    process image and matching SHA-256. Remote connections are disabled and
    clients request anonymous impersonation level. Local Administrators and
    the original console process are trusted.
-4. The request starts with an 11-byte header containing the `WMW2` version
-   tag, numeric IPv4 address, port and method code. The method determines
-   the exact key length of 24 or 44 padded base64 characters. Unknown
-   versions and method codes fail closed. Credentials stay off the
-   command line, environment, disk configuration and logs. Status and stop
-   messages use fixed one-byte codes. The controller forwards readiness
-   only after the tunnel's TCP and UDP checks.
+4. Both authenticated hops use `WMW3`. A six-byte header holds the version,
+   selection mode and count. Each of 1–6 ordered records contains a numeric
+   IPv4, port, method code and exactly 24 or 44 padded base64 characters
+   according to the method. A final marker closes the request (313 bytes
+   maximum). Both peers check the whole list, including duplicate endpoints,
+   desktop address exclusions and keys. Credentials stay off the command
+   line, environment, disk configuration and logs.
+   Readiness requires a valid initial report after authenticated TCP and
+   UDP checks. Nine-byte readiness and update frames carry a one-based
+   selected index (zero during outage), health bits, elapsed probe
+   milliseconds and a cumulative switch count. The first channel uses bit
+   zero. The bootstrap forwards the initial report before reading a queued
+   update. A different channel after outage requires an increased switch
+   count unless the counter has saturated. Stop, completion and failures
+   use one-byte codes. Each hop drains reports crossing a stop request
+   before accepting completion. Even an early stop keeps the pipe open
+   until the controller releases its end or the final deadline expires.
 5. Send or drop the shutdown sender and await `run`. Pipe loss, malformed
    commands and parent exit request cooperative shutdown. The bootstrap
    waits for the dedicated process to exit and removes only its two files

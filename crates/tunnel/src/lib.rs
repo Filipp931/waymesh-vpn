@@ -1,12 +1,55 @@
 //! One Windows TUN adapter and its network changes, scoped to a worker.
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use waymesh_link::Endpoint;
 
 #[cfg(any(test, windows))]
 mod plan;
+#[cfg(any(test, windows))]
+mod pool;
+#[cfg(any(windows, all(test, target_os = "linux")))]
+mod proxy;
+pub mod split;
 #[cfg(windows)]
 mod windows;
+
+pub const MAX_ENDPOINTS: usize = 6;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PoolMode {
+    Quality,
+    Priority,
+    /// Rotate the preferred server periodically, never per packet or per flow.
+    RoundRobin,
+}
+
+/// Indices and bit positions refer to the caller's original endpoint order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PoolStatus {
+    pub active: Option<u8>,
+    pub healthy_mask: u8,
+    /// Latest elapsed time for both authenticated probes on the active path.
+    pub latency_ms: Option<u16>,
+    /// Confirmed changes since readiness. An outage alone is not a switch.
+    pub switches: u32,
+}
+
+pub fn validate_pool(endpoints: &[Endpoint]) -> Result<(), Error> {
+    if !(1..=MAX_ENDPOINTS).contains(&endpoints.len()) {
+        return Err(Error::Conflict);
+    }
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        endpoint.validate().map_err(|_| Error::Relay)?;
+        if !waymesh_link::desktop::supports_server(endpoint.server)
+            || endpoints[..index]
+                .iter()
+                .any(|other| other.server == endpoint.server && other.port == endpoint.port)
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum Error {
@@ -37,13 +80,34 @@ pub async fn run(
     shutdown: oneshot::Receiver<()>,
     ready: oneshot::Sender<()>,
 ) -> Result<(), Error> {
+    run_pool(
+        vec![endpoint],
+        PoolMode::Priority,
+        shutdown,
+        ready,
+        watch::channel(None).0,
+    )
+    .await
+}
+
+/// Run one protected adapter. Publish the initial health snapshot before
+/// readiness, then replace it after each round. Readers should copy the
+/// snapshot before awaiting another operation.
+pub async fn run_pool(
+    endpoints: Vec<Endpoint>,
+    mode: PoolMode,
+    shutdown: oneshot::Receiver<()>,
+    ready: oneshot::Sender<()>,
+    status: watch::Sender<Option<PoolStatus>>,
+) -> Result<(), Error> {
     #[cfg(windows)]
     {
-        windows::run(endpoint, shutdown, ready).await
+        validate_pool(&endpoints)?;
+        windows::run(endpoints, mode, shutdown, ready, status).await
     }
     #[cfg(not(windows))]
     {
-        drop((endpoint, shutdown, ready));
+        drop((endpoints, mode, shutdown, ready, status));
         Err(Error::Unsupported)
     }
 }

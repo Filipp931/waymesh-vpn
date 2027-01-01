@@ -97,6 +97,11 @@
 !crates/tunnel/src/lib.rs
 !crates/tunnel/src/plan.rs
 !crates/tunnel/src/plan/tests.rs
+!crates/tunnel/src/pool.rs
+!crates/tunnel/src/pool/tests.rs
+!crates/tunnel/src/proxy.rs
+!crates/tunnel/src/split.rs
+!crates/tunnel/src/split/tests.rs
 !crates/tunnel/src/windows/driver.rs
 !crates/tunnel/src/windows/filters.rs
 !crates/tunnel/src/windows/mod.rs
@@ -105,6 +110,7 @@
 !crates/worker/build.rs
 !crates/worker/src/lib.rs
 !crates/worker/src/protocol.rs
+!crates/worker/src/protocol/tests.rs
 !crates/worker/src/win/mod.rs
 !crates/worker/src/win/security.rs
 !crates/worker/src/win/stage.rs

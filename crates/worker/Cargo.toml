@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 waymesh-link = { path = "../link" }
+waymesh-tunnel = { path = "../tunnel" }
 tokio.workspace = true
 thiserror.workspace = true
 secrecy.workspace = true
@@ -16,7 +17,6 @@ zeroize.workspace = true
 sha2 = "0.10"
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
-waymesh-tunnel = { path = "../tunnel" }
 sha2 = "0.10"
 uuid.workspace = true
 windows-sys = { version = "0.101", features = [

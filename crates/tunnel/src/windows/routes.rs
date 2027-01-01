@@ -8,6 +8,7 @@ use std::{
     ptr::{null, null_mut},
 };
 use uuid::Uuid;
+use waymesh_link::Endpoint;
 use windows_sys::Win32::{
     Foundation::ERROR_NOT_FOUND,
     NetworkManagement::{
@@ -20,17 +21,15 @@ use windows_sys::Win32::{
 pub(super) struct System {
     filters: Option<Filters>,
     metric: u32,
-    port: u16,
 }
 
 impl System {
-    pub fn new(port: u16) -> Self {
+    pub fn new() -> Self {
         // Per-session marker in addition to the complete route key. Prefix
         // length takes precedence over this offset.
         Self {
             filters: None,
             metric: 100 + (Uuid::new_v4().as_u128() % 9900) as u32,
-            port,
         }
     }
 
@@ -152,13 +151,19 @@ fn snapshot() -> Result<Vec<Route>, Error> {
     }
 }
 
-pub(super) fn survey(server: Ipv4Addr) -> Result<Plan, Error> {
-    let uplink = best(server)?;
+pub(super) fn survey(endpoints: &[Endpoint]) -> Result<Plan, Error> {
+    let uplink = best(endpoints.first().ok_or(Error::Conflict)?.server)?;
     let table = snapshot()?;
-    if uplink.bits != 0 || !table.contains(&uplink) {
+    let plan = Plan::survey(endpoints, &table, hardware(uplink.luid)?)?;
+    if uplink != plan.uplink {
         return Err(Error::Conflict);
     }
-    Plan::survey(server, &table, hardware(uplink.luid)?)
+    for &host in plan.relays.keys() {
+        if best(host)? != uplink {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(plan)
 }
 
 pub(super) fn find(name: &str) -> Option<u64> {
@@ -179,8 +184,8 @@ pub(super) fn preferred(tun: u64) -> bool {
 }
 
 impl Network for System {
-    fn protect(&mut self, tun: u64, relay: Route) -> Result<(), Error> {
-        self.filters = Some(Filters::install(tun, relay, self.port)?);
+    fn protect(&mut self, tun: u64, plan: &Plan) -> Result<(), Error> {
+        self.filters = Some(Filters::install(tun, plan)?);
         Ok(())
     }
 
@@ -219,19 +224,23 @@ impl Network for System {
 
     fn verify(&mut self, routes: &[Route]) -> Result<(), Error> {
         self.filters.as_ref().ok_or(Error::Filtering)?.verify()?;
-        let [relay, lower, upper] = routes else {
+        let [relays @ .., lower, upper] = routes else {
             return Err(Error::Routing);
         };
+        let first = relays.first().ok_or(Error::Routing)?;
         let mut table = snapshot()?;
-        table.retain(|route| route.luid != lower.luid && route != relay);
-        let current = Plan::survey(relay.network, &table, hardware(relay.luid)?)?;
+        table.retain(|route| route.luid != lower.luid && !relays.contains(route));
+        let current = Plan::default_route(&table, hardware(first.luid)?)?;
+        for relay in relays {
+            if current.luid != relay.luid
+                || current.via != relay.via
+                || best(relay.network)? != *relay
+            {
+                return Err(Error::Routing);
+            }
+        }
         let upper_sample = Ipv4Addr::new(192, 0, 2, 1);
-        if current.relay != *relay
-            || best(relay.network)? != *relay
-            || best(DNS)? != *lower
-            || best(upper_sample)? != *upper
-            || !preferred(lower.luid)
-        {
+        if best(DNS)? != *lower || best(upper_sample)? != *upper || !preferred(lower.luid) {
             return Err(Error::Routing);
         }
         Ok(())

@@ -4,5 +4,7 @@
 - Never pass endpoint details in arguments, environment variables, files or diagnostics.
 - Keep the GUI unelevated. Launch a single tunnel per worker and await teardown.
 - Reject unknown IPC versions and methods. Check every supported key length on both sides.
+- Validate the complete ordered pool on both hops. Forward readiness with the initial health report. Drain crossing reports before acknowledging cleanup.
+- Exercise buffered readiness followed by an immediate outage. Validate switches against the last selected channel across outages.
 - Exercise the protocol with in-memory streams only. Never invoke UAC, the installer,
   a driver or Windows networking in tests. Run the offline Docker checks in README.md.

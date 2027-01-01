@@ -3971,6 +3971,7 @@ dependencies = [
  "tokio",
  "tun",
  "uuid",
+ "waymesh-geo",
  "waymesh-link",
  "windows-sys 0.101.0",
 ]

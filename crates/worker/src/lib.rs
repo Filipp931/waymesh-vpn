@@ -1,8 +1,9 @@
 //! One explicit Windows elevation per tunnel. No installed service.
 
 use std::process::ExitCode;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use waymesh_link::Endpoint;
+use waymesh_tunnel::{PoolMode, PoolStatus};
 
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 mod protocol;
@@ -116,10 +117,36 @@ pub async fn run(
     shutdown: oneshot::Receiver<()>,
     ready: oneshot::Sender<()>,
 ) -> Result<(), Error> {
+    run_pool(
+        vec![endpoint],
+        PoolMode::Priority,
+        shutdown,
+        ready,
+        watch::channel(None).0,
+    )
+    .await
+}
+
+/// One consent, one worker and one adapter for the complete ordered list.
+/// The first health snapshot precedes readiness. Await exit after cancellation.
+pub async fn run_pool(
+    endpoints: Vec<Endpoint>,
+    mode: PoolMode,
+    shutdown: oneshot::Receiver<()>,
+    ready: oneshot::Sender<()>,
+    status: watch::Sender<Option<PoolStatus>>,
+) -> Result<(), Error> {
+    waymesh_tunnel::validate_pool(&endpoints).map_err(|_| Error::Conflict)?;
     #[cfg(all(windows, target_arch = "x86_64"))]
     if available() {
-        return win::launch(endpoint, shutdown, ready).await;
+        return win::launch(
+            protocol::Request { endpoints, mode },
+            shutdown,
+            ready,
+            status,
+        )
+        .await;
     }
-    drop((endpoint, shutdown, ready));
+    drop((endpoints, mode, shutdown, ready, status));
     Err(Error::Unavailable)
 }

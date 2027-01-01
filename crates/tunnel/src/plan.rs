@@ -1,27 +1,56 @@
-use crate::Error;
-use std::net::Ipv4Addr;
+use crate::{Error, validate_pool};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::Ipv4Addr,
+};
 pub(crate) use waymesh_link::desktop::{DNS, TUN_IP};
-use waymesh_link::desktop::{LOCAL, supports_server};
+use waymesh_link::{Endpoint, desktop::LOCAL};
 
 pub(crate) const LEASE: u32 = 60;
 
-/// All addresses requiring the TUN except the single relay IP.
+/// Block all protocols except TCP and UDP on each relay address.
+pub(crate) const BLOCK_PROTOCOLS: [(u8, u8); 3] = [(0, 5), (7, 16), (18, 255)];
+
+/// Single-relay comparison used by the split preview fixture.
+#[cfg(test)]
 pub(crate) fn protected_ranges(server: Ipv4Addr) -> Vec<(u32, u32)> {
-    let mut result = Vec::new();
-    let relay = u32::from(server);
+    public_ranges(std::iter::once(server))
+}
+
+/// Partition public IPv4 around the exact, sorted relay addresses.
+fn public_ranges(relays: impl Iterator<Item = Ipv4Addr> + Clone) -> Vec<(u32, u32)> {
+    let mut ranges = Vec::new();
     for pair in LOCAL.windows(2) {
-        let start = pair[0].1 + 1;
+        let mut start = pair[0].1 + 1;
         let end = pair[1].0 - 1;
-        if (start..=end).contains(&relay) {
-            if relay > start {
-                result.push((start, relay - 1));
+        for relay in relays.clone().map(u32::from) {
+            if (start..=end).contains(&relay) {
+                if start < relay {
+                    ranges.push((start, relay - 1));
+                }
+                start = relay + 1;
             }
-            if relay < end {
-                result.push((relay + 1, end));
-            }
-        } else {
-            result.push((start, end));
         }
+        if start <= end {
+            ranges.push((start, end));
+        }
+    }
+    ranges
+}
+
+/// Disjoint inclusive gaps in one host's sorted port set. A wider cursor
+/// represents the end sentinel after port 65535 without wrapping.
+pub(crate) fn blocked_ports(ports: &BTreeSet<u16>) -> Vec<(u16, u16)> {
+    let mut result = Vec::new();
+    let mut start = 0u32;
+    for &port in ports {
+        if start < u32::from(port) {
+            result.push((start as u16, port - 1));
+        }
+        start = u32::from(port) + 1;
+    }
+    if let Ok(start) = u16::try_from(start) {
+        result.push((start, u16::MAX));
     }
     result
 }
@@ -34,23 +63,36 @@ pub(crate) struct Route {
     pub via: Ipv4Addr,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct Plan {
-    pub relay: Route,
+    pub uplink: Route,
+    pub relays: BTreeMap<Ipv4Addr, BTreeSet<u16>>,
 }
 
 impl Plan {
-    pub fn survey(server: Ipv4Addr, routes: &[Route], physical: bool) -> Result<Self, Error> {
-        if !physical || !supports_server(server) {
+    pub fn survey(endpoints: &[Endpoint], routes: &[Route], physical: bool) -> Result<Self, Error> {
+        validate_pool(endpoints)?;
+        let uplink = Self::default_route(routes, physical)?;
+        let mut relays = BTreeMap::<_, BTreeSet<_>>::new();
+        for endpoint in endpoints {
+            if endpoint.server == uplink.via {
+                return Err(Error::Conflict);
+            }
+            relays
+                .entry(endpoint.server)
+                .or_default()
+                .insert(endpoint.port);
+        }
+        Ok(Self { uplink, relays })
+    }
+
+    pub fn default_route(routes: &[Route], physical: bool) -> Result<Route, Error> {
+        if !physical {
             return Err(Error::Conflict);
         }
         let mut default = None;
         for &route in routes {
             if route.bits == 0 {
-                if default.replace(route).is_some()
-                    || route.luid == 0
-                    || route.via.is_unspecified()
-                    || route.via == server
+                if default.replace(route).is_some() || route.luid == 0 || route.via.is_unspecified()
                 {
                     return Err(Error::Conflict);
                 }
@@ -70,36 +112,39 @@ impl Plan {
                 return Err(Error::Conflict);
             }
         }
-        let default = default.ok_or(Error::Conflict)?;
-        Ok(Self {
-            relay: Route {
-                network: server,
-                bits: 32,
-                ..default
-            },
-        })
+        default.ok_or(Error::Conflict)
     }
 
-    fn changes(self, tun: u64) -> [Route; 3] {
+    pub fn protected_ranges(&self) -> Vec<(u32, u32)> {
+        public_ranges(self.relays.keys().copied())
+    }
+
+    fn changes(&self, tun: u64) -> impl Iterator<Item = Route> {
         let lower = Route {
             network: Ipv4Addr::UNSPECIFIED,
             bits: 1,
             luid: tun,
             via: Ipv4Addr::UNSPECIFIED,
         };
-        [
-            self.relay,
-            lower,
-            Route {
-                network: Ipv4Addr::new(128, 0, 0, 0),
-                ..lower
-            },
-        ]
+        self.relays
+            .keys()
+            .map(|&network| Route {
+                network,
+                bits: 32,
+                ..self.uplink
+            })
+            .chain([
+                lower,
+                Route {
+                    network: Ipv4Addr::new(128, 0, 0, 0),
+                    ..lower
+                },
+            ])
     }
 }
 
 pub(crate) trait Network {
-    fn protect(&mut self, tun: u64, relay: Route) -> Result<(), Error>;
+    fn protect(&mut self, tun: u64, plan: &Plan) -> Result<(), Error>;
     fn configure_adapter(&mut self, tun: u64, dns: Ipv4Addr) -> Result<(), Error>;
     fn insert(&mut self, route: Route, seconds: u32) -> Result<(), Error>;
     fn verify(&mut self, routes: &[Route]) -> Result<(), Error>;
@@ -116,15 +161,15 @@ pub(crate) struct Session<N: Network> {
 
 impl<N: Network> Session<N> {
     pub fn arm(network: N, plan: Plan, tun: u64) -> Result<Self, Error> {
-        if tun == 0 || tun == plan.relay.luid {
+        if tun == 0 || tun == plan.uplink.luid {
             return Err(Error::Conflict);
         }
         let mut session = Self {
             network,
-            owned: Vec::with_capacity(3),
+            owned: Vec::with_capacity(plan.relays.len() + 2),
             protected: false,
         };
-        session.network.protect(tun, plan.relay)?;
+        session.network.protect(tun, &plan)?;
         session.protected = true;
         let result = (|| {
             // The adapter and its DNS settings belong to the enclosing TUN handle.

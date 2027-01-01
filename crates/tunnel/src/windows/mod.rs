@@ -3,37 +3,43 @@ mod filters;
 mod routes;
 
 use crate::{
-    Error,
-    plan::{Session, TUN_IP},
+    Error, PoolMode, PoolStatus,
+    plan::{Plan, Session, TUN_IP},
+    pool::{self, Pool, Samples},
+    proxy::{Probes, Proxy},
 };
 use shadowsocks_service::{
-    config::ServerInstanceConfig,
-    local::{
-        context::ServiceContext,
-        loadbalancing::PingBalancerBuilder,
-        tun::{Tun, TunBuilder},
-    },
+    local::tun::{Tun, TunBuilder},
     shadowsocks::config::Mode,
 };
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpSocket, UdpSocket},
-    sync::oneshot,
+    sync::{oneshot, watch},
     time::{sleep, timeout},
 };
 use uuid::Uuid;
 use waymesh_link::{Endpoint, PROBE_ADDR, PROBE_LEN};
 
 pub(super) async fn run(
-    endpoint: Endpoint,
+    endpoints: Vec<Endpoint>,
+    mode: PoolMode,
     mut shutdown: oneshot::Receiver<()>,
     ready: oneshot::Sender<()>,
+    status: watch::Sender<Option<PoolStatus>>,
 ) -> Result<(), Error> {
-    let (tun, luid, plan) = tokio::select! {
+    let mut pool = Pool::new(mode);
+    let Prepared {
+        tun,
+        luid,
+        plan,
+        probes,
+        initial,
+    } = tokio::select! {
         biased;
         _ = &mut shutdown => return Ok(()),
-        result = prepare(&endpoint) => result?,
+        result = prepare(&endpoints, &pool) => result?,
     };
     if shutdown.try_recv() != Err(oneshot::error::TryRecvError::Empty) {
         return Ok(());
@@ -41,48 +47,53 @@ pub(super) async fn run(
 
     let data = tun.run();
     tokio::pin!(data);
-    let mut session = Session::arm(routes::System::new(endpoint.port), plan, luid)?;
-    let control = async {
-        // Both echoes use ordinary sockets bound to the Wintun address.
-        // They exercise injection, forwarding, relay authentication and return.
-        timeout(Duration::from_secs(8), echo())
-            .await
-            .map_err(|_| Error::Relay)?
-            .map_err(|_| Error::Relay)?;
-        session.maintain()?;
-        if ready.send(()).is_err() {
-            return Ok(());
-        }
-        loop {
-            sleep(Duration::from_secs(10)).await;
-            session.maintain()?;
-        }
-    };
-    let result = tokio::select! {
-        biased;
-        _ = shutdown => Ok(()),
-        _ = &mut data => Err(Error::Stopped),
-        result = control => result,
-    };
+    let mut session = Session::arm(routes::System::new(), plan, luid)?;
+    let probes = &probes;
+    let control = pool.supervise(
+        || pool::measure(&endpoints),
+        initial,
+        ready,
+        status,
+        || session.maintain(),
+        |index| async move {
+            let Ok(socket) = probes.select(index).await else {
+                return false;
+            };
+            matches!(
+                timeout(Duration::from_secs(8), echo(socket)).await,
+                Ok(Ok(()))
+            )
+        },
+    );
+    let result = pool::drive(shutdown, control, &mut data).await;
     session.close()?;
     result
 }
 
-async fn prepare(endpoint: &Endpoint) -> Result<(Tun, u64, crate::plan::Plan), Error> {
+struct Prepared<'a> {
+    tun: Tun,
+    luid: u64,
+    plan: Plan,
+    probes: Probes<'a, UdpSocket>,
+    initial: Samples,
+}
+
+async fn prepare<'a>(endpoints: &'a [Endpoint], pool: &Pool) -> Result<Prepared<'a>, Error> {
     let locked_driver = driver::lock()?;
-    let plan = routes::survey(endpoint.server)?;
-    endpoint.probe().await.map_err(|_| Error::Relay)?;
+    let plan = routes::survey(endpoints)?;
+    let initial = pool::measure(endpoints).await;
+    let first = pool
+        .candidates(&initial)
+        .first()
+        .copied()
+        .ok_or(Error::Relay)?;
     let name = format!("Waymesh-{}", Uuid::new_v4().simple());
     if routes::find(&name).is_some() {
         return Err(Error::Conflict);
     }
-    let mut server = endpoint.server_config().map_err(|_| Error::Relay)?;
-    server.set_mode(Mode::TcpAndUdp);
-    let context = Arc::new(ServiceContext::new());
-    let mut pool = PingBalancerBuilder::new(context.clone(), Mode::TcpAndUdp);
-    pool.add_server(ServerInstanceConfig::with_server_config(server));
-    let balancer = pool.build().await.map_err(|_| Error::Relay)?;
-    let mut builder = TunBuilder::new(context, balancer);
+    let proxy = Proxy::new(endpoints, first).await?;
+    let balancer = proxy.handle();
+    let mut builder = TunBuilder::new(balancer.context(), balancer);
     builder.mode(Mode::TcpAndUdp);
     builder.udp_capacity(1024);
     builder.name(&name);
@@ -102,7 +113,16 @@ async fn prepare(endpoint: &Endpoint) -> Result<(Tun, u64, crate::plan::Plan), E
     })
     .await
     .map_err(|_| Error::Interface)?;
-    Ok((tun, luid, plan))
+    let probes = proxy
+        .bind_probes(async || UdpSocket::bind((TUN_IP, 0)).await)
+        .await?;
+    Ok(Prepared {
+        tun,
+        luid,
+        plan,
+        probes,
+        initial,
+    })
 }
 
 fn nonce() -> [u8; PROBE_LEN] {
@@ -113,7 +133,7 @@ fn nonce() -> [u8; PROBE_LEN] {
     buf
 }
 
-async fn echo() -> io::Result<()> {
+async fn echo(socket: &UdpSocket) -> io::Result<()> {
     let bind = SocketAddr::from((TUN_IP, 0));
     let tcp = async {
         let socket = TcpSocket::new_v4()?;
@@ -129,17 +149,19 @@ async fn echo() -> io::Result<()> {
         Ok(())
     };
     let udp = async {
-        let socket = UdpSocket::bind(bind).await?;
-        socket.connect(PROBE_ADDR).await?;
         let sent = nonce();
-        socket.send(&sent).await?;
+        socket.send_to(&sent, PROBE_ADDR).await?;
         let mut buf = [0; PROBE_LEN + 1];
-        let len = socket.recv(&mut buf).await?;
-        if buf[..len] != sent {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        loop {
+            // A late reply to an earlier challenge must neither confirm nor
+            // fail this round. The outer deadline still bounds the wait.
+            let (len, from) = socket.recv_from(&mut buf).await?;
+            if from == PROBE_ADDR && buf[..len] == sent {
+                return Ok::<(), io::Error>(());
+            }
         }
-        Ok(())
     };
-    tokio::try_join!(tcp, udp)?;
-    Ok(())
+    // Let both sends finish on the same selection, even on an early TCP error.
+    let (tcp, udp) = tokio::join!(tcp, udp);
+    tcp.and(udp)
 }

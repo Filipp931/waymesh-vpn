@@ -1,7 +1,7 @@
 //! Temporary block rules attached to a dynamic WFP session.
 use crate::{
     Error,
-    plan::{Route, protected_ranges},
+    plan::{BLOCK_PROTOCOLS, Plan, blocked_ports},
 };
 use std::ptr::{null, null_mut};
 use windows_sys::{
@@ -18,7 +18,7 @@ pub(super) struct Filters(usize);
 const GUARD: GUID = GUID::from_u128(0x058c_b8d6_2c3c_4a5b_8727_66b7_bb21_4522);
 
 impl Filters {
-    pub fn install(mut tun: u64, mut relay: Route, port: u16) -> Result<Self, Error> {
+    pub fn install(mut tun: u64, plan: &Plan) -> Result<Self, Error> {
         let session = FWPM_SESSION0 {
             flags: FWPM_SESSION_FLAG_DYNAMIC,
             txnWaitTimeoutInMSec: 3000,
@@ -55,54 +55,59 @@ impl Filters {
         };
         // Block public IPv4 egress on other interfaces, including flows
         // bound to an existing NIC before the split defaults were installed.
-        for (start, end) in protected_ranges(relay.network) {
+        for (start, end) in plan.protected_ranges() {
             let value = |x| FWP_VALUE0 {
                 r#type: FWP_UINT32,
                 Anonymous: FWP_VALUE0_0 { uint32: x },
             };
-            let mut range = FWP_RANGE0 {
-                valueLow: value(start),
-                valueHigh: value(end),
-            };
-            let addresses = FWPM_FILTER_CONDITION0 {
+            filters.block_range(
+                outside,
+                FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                value(start),
+                value(end),
+            )?;
+        }
+        // Only TCP and UDP to each host's own port set via the original NIC.
+        // Block the complement instead of adding any permit that could win
+        // arbitration against a DNS block or another firewall's policy.
+        let mut uplink = plan.uplink.luid;
+        let mut other_interface = outside;
+        other_interface.conditionValue.Anonymous.uint64 = &mut uplink;
+        for (&ip, ports) in &plan.relays {
+            let host = FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                matchType: FWP_MATCH_RANGE,
+                matchType: FWP_MATCH_EQUAL,
                 conditionValue: FWP_CONDITION_VALUE0 {
-                    r#type: FWP_RANGE_TYPE,
+                    r#type: FWP_UINT32,
                     Anonymous: FWP_CONDITION_VALUE0_0 {
-                        rangeValue: &mut range,
+                        uint32: u32::from(ip),
                     },
                 },
             };
-            filters.block(FWPM_LAYER_OUTBOUND_TRANSPORT_V4, &mut [outside, addresses])?;
+            filters.block(
+                FWPM_LAYER_OUTBOUND_TRANSPORT_V4,
+                &mut [host, other_interface],
+            )?;
+            for (low, high) in BLOCK_PROTOCOLS {
+                let protocol = |uint8| FWP_VALUE0 {
+                    r#type: FWP_UINT8,
+                    Anonymous: FWP_VALUE0_0 { uint8 },
+                };
+                filters.block_range(
+                    host,
+                    FWPM_CONDITION_IP_PROTOCOL,
+                    protocol(low),
+                    protocol(high),
+                )?;
+            }
+            for (low, high) in blocked_ports(ports) {
+                let port = |uint16| FWP_VALUE0 {
+                    r#type: FWP_UINT16,
+                    Anonymous: FWP_VALUE0_0 { uint16 },
+                };
+                filters.block_range(host, FWPM_CONDITION_IP_REMOTE_PORT, port(low), port(high))?;
+            }
         }
-        // The /32 may only reach the configured port via the original NIC.
-        // Losing the host route must not loop the relay back into Wintun.
-        let host = FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-            matchType: FWP_MATCH_EQUAL,
-            conditionValue: FWP_CONDITION_VALUE0 {
-                r#type: FWP_UINT32,
-                Anonymous: FWP_CONDITION_VALUE0_0 {
-                    uint32: u32::from(relay.network),
-                },
-            },
-        };
-        let other_port = FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
-            matchType: FWP_MATCH_NOT_EQUAL,
-            conditionValue: FWP_CONDITION_VALUE0 {
-                r#type: FWP_UINT16,
-                Anonymous: FWP_CONDITION_VALUE0_0 { uint16: port },
-            },
-        };
-        let mut other_interface = outside;
-        other_interface.conditionValue.Anonymous.uint64 = &mut relay.luid;
-        filters.block(FWPM_LAYER_OUTBOUND_TRANSPORT_V4, &mut [host, other_port])?;
-        filters.block(
-            FWPM_LAYER_OUTBOUND_TRANSPORT_V4,
-            &mut [host, other_interface],
-        )?;
         // DNS client fallback can query a LAN resolver in parallel.
         let dns = FWPM_FILTER_CONDITION0 {
             fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
@@ -157,6 +162,30 @@ impl Filters {
         // SAFETY: transaction belongs to this live session.
         check(unsafe { FwpmTransactionCommit0(handle) })?;
         Ok(filters)
+    }
+
+    fn block_range(
+        &self,
+        scope: FWPM_FILTER_CONDITION0,
+        field: GUID,
+        low: FWP_VALUE0,
+        high: FWP_VALUE0,
+    ) -> Result<(), Error> {
+        let mut range = FWP_RANGE0 {
+            valueLow: low,
+            valueHigh: high,
+        };
+        let condition = FWPM_FILTER_CONDITION0 {
+            fieldKey: field,
+            matchType: FWP_MATCH_RANGE,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_RANGE_TYPE,
+                Anonymous: FWP_CONDITION_VALUE0_0 {
+                    rangeValue: &mut range,
+                },
+            },
+        };
+        self.block(FWPM_LAYER_OUTBOUND_TRANSPORT_V4, &mut [scope, condition])
     }
 
     fn block(&self, layer: GUID, conditions: &mut [FWPM_FILTER_CONDITION0]) -> Result<(), Error> {

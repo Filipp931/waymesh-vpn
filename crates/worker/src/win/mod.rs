@@ -1,7 +1,10 @@
 mod security;
 mod stage;
 
-use crate::{Error, protocol};
+use crate::{
+    Error,
+    protocol::{self, Reports, Request},
+};
 use security::{Descriptor, Image, elevated, running, wide};
 use stage::Stage;
 use std::{
@@ -25,7 +28,6 @@ use tokio::{
     time::{sleep, timeout},
 };
 use uuid::Uuid;
-use waymesh_link::Endpoint;
 use windows_sys::Win32::{
     Storage::FileSystem::SECURITY_ANONYMOUS,
     System::{
@@ -86,8 +88,8 @@ impl Listener {
                 .first_pipe_instance(true)
                 .max_instances(1)
                 .reject_remote_clients(true)
-                .in_buffer_size(128)
-                .out_buffer_size(128)
+                .in_buffer_size(512)
+                .out_buffer_size(512)
                 .create_with_security_attributes_raw(pipe_name(id), (&raw mut attributes).cast())
         }
         .map_err(|_| Error::Pipe)?;
@@ -97,9 +99,10 @@ impl Listener {
     async fn control(
         self,
         child: OwnedHandle,
-        endpoint: Endpoint,
+        request: Request,
         mut shutdown: oneshot::Receiver<()>,
         ready: oneshot::Sender<()>,
+        reports: Reports,
     ) -> Result<(), Error> {
         // SAFETY: the held process handle prevents PID reuse.
         let expected = unsafe { GetProcessId(child.as_raw_handle()) };
@@ -123,7 +126,7 @@ impl Listener {
             {
                 return Err(Error::Identity);
             }
-            protocol::control(self.pipe, endpoint, shutdown, ready).await
+            protocol::control(self.pipe, request, shutdown, ready, reports).await
         }
         .await;
         // A terminal status alone does not release the child's image or driver.
@@ -178,9 +181,10 @@ fn elevate(id: Uuid) -> Result<OwnedHandle, Error> {
 }
 
 pub(super) async fn launch(
-    endpoint: Endpoint,
+    request: Request,
     mut shutdown: oneshot::Receiver<()>,
     ready: oneshot::Sender<()>,
+    reports: Reports,
 ) -> Result<(), Error> {
     let listener = Listener::new()?;
     let id = listener.id;
@@ -200,14 +204,17 @@ pub(super) async fn launch(
         _ = &mut shutdown => return Ok(()),
         result = consent => result?,
     };
-    listener.control(child, endpoint, shutdown, ready).await
+    listener
+        .control(child, request, shutdown, ready, reports)
+        .await
 }
 
 async fn bootstrap(
     image: Image,
-    endpoint: Endpoint,
+    request: Request,
     mut shutdown: oneshot::Receiver<()>,
     ready: oneshot::Sender<()>,
+    reports: Reports,
 ) -> Result<(), Error> {
     if shutdown.try_recv() != Err(oneshot::error::TryRecvError::Empty) {
         return Ok(());
@@ -236,7 +243,7 @@ async fn bootstrap(
             .spawn()
             .map_err(|_| Error::Install)?;
         listener
-            .control(child.into(), endpoint, shutdown, ready)
+            .control(child.into(), request, shutdown, ready, reports)
             .await
     }
     .await;
@@ -282,14 +289,14 @@ async fn worker(install: bool, pid: u32, id: Uuid) -> Result<(), Error> {
     if !install {
         stage::verify_location(&image.path)?;
     }
-    protocol::serve(pipe, |endpoint, mut shutdown, ready| async move {
+    protocol::serve(pipe, |request, mut shutdown, ready, reports| async move {
         // A retained duplicate of the pipe must never outlive its owner.
         let (stop, closed) = oneshot::channel();
         let task = async {
             if install {
-                bootstrap(image, endpoint, closed, ready).await
+                bootstrap(image, request, closed, ready, reports).await
             } else {
-                waymesh_tunnel::run(endpoint, closed, ready)
+                waymesh_tunnel::run_pool(request.endpoints, request.mode, closed, ready, reports)
                     .await
                     .map_err(tunnel_error)
             }

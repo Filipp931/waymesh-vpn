@@ -1,7 +1,9 @@
 # Windows tunnel
 
-`waymesh_tunnel::run(endpoint, shutdown, ready)` owns one Wintun adapter, one
-Shadowsocks 2022 relay and the temporary routing and filtering state. TCP and
+`waymesh_tunnel::run_pool(endpoints, mode, shutdown, ready, status)` owns one
+Wintun adapter and the temporary routing and filtering state for one to six
+distinct IPv4 and port pairs. Each pair can use a separate key and cipher.
+`run(endpoint, shutdown, ready)` is the single-relay wrapper. TCP and
 UDP use the Rust `shadowsocks-service` 1.25.0 TUN engine and
 the [method selected for the endpoint](../link/README.md). The process starts no third-party VPN executable.
 Other operating systems return `Error::Unsupported`.
@@ -42,14 +44,19 @@ full license before redistribution. This crate contains no driver binary.
    adapter. Reject virtual uplinks, multiple defaults, existing public exceptions,
    a pre-existing relay host route, and address conflicts. This deliberately
    excludes networks with publicly addressed LANs and some managed networks.
-   Authenticate the numeric relay directly over TCP and UDP.
+   Verify that every relay uses the same gateway and physical interface.
+   Probe both protocols on every selected endpoint concurrently. Require
+   at least one authenticated response pair before creating the adapter.
 2. Create a fresh Wintun interface at `198.18.237.1/30`. Add a
    [dynamic Windows Filtering Platform session](https://learn.microsoft.com/en-us/windows/win32/api/fwpmtypes/ns-fwpmtypes-fwpm_session0)
    before inserting routes. One transaction blocks off-tunnel public IPv4
-   transport and restricts the relay exception to its configured destination
-   port and original interface. **Disconnect before SSH, provisioning or other
-   management on the same VPS.** This is a machine-wide destination exception.
-   Other applications can also send to the relay port.
+   transport and confines each relay IP to its own selected TCP and UDP ports
+   on the original interface. The guard blocks the complement of each set
+   using [inclusive ranges](https://learn.microsoft.com/en-us/windows/win32/api/fwptypes/ns-fwptypes-fwp_range0)
+   and [integer conditions](https://learn.microsoft.com/en-us/windows-hardware/drivers/network/filtering-condition-data-types).
+   **Disconnect before SSH, provisioning or other management on a selected VPS.**
+   Exceptions apply machine-wide. Other applications can also send to these
+   exact relay ports, including those of standby channels.
 3. Preserve existing local routes. Block external IPv6 transport while
    connected, including NAT64, while retaining loopback, ULA, link-local and
    multicast. IPv6 has no relay path. Configure
@@ -58,17 +65,21 @@ full license before redistribution. This crate contains no driver binary.
    is blocked, including local resolvers. LAN-only DNS names may fail. These
    rules cover ordinary host transport, with no inspection of application
    protocols such as DNS-over-HTTPS or traffic forwarded for other machines.
-4. Insert the relay `/32` via the original gateway first, then `0.0.0.0/1`
-   and `128.0.0.0/1` on Wintun. Verify the selected paths. Bind fresh TCP
-   and UDP sockets to the TUN address and verify separate random echoes from
-   the relay's synthetic `192.0.2.1:1` endpoint. Only then send `ready`.
+4. Insert one `/32` per relay IP via the original gateway, then `0.0.0.0/1`
+   and `128.0.0.0/1` on Wintun. Verify the selected paths. Use a fresh TCP
+   socket and the channel's reserved UDP socket bound to the TUN address.
+   Verify separate random echoes from the relay's synthetic `192.0.2.1:1`
+   endpoint. Try another authenticated
+   candidate if either echo fails. Recheck routes, publish the first status
+   and send `ready`. If all candidates fail during startup, roll back.
    No third-party connectivity check runs. The pinned single-server balancer
    skips initial and periodic external probes. Readiness covers the tunnel
    round trip. It does not establish public DNS availability or exit reachability.
 5. Every ten seconds check the filtering session, interface and route choices
-   and renew the three [60-second route lifetimes](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_ipforward_row2).
-   A changed topology or failed renewal ends the session. A silent relay
-   outage can stall traffic until the worker is stopped.
+   and renew all [60-second route lifetimes](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_ipforward_row2).
+   A changed topology or failed renewal ends the session. Checks continue
+   during relay outages, independent of probe retries. Each wake handles
+   cancellation and maintenance before polling the TUN packet loop.
 6. Send or drop the shutdown sender on user disconnect or parent loss, then
    await `run`. Rollback removes successful inserts in reverse order after
    checking route identity, metric, protocol and lifetime. It closes the
@@ -84,6 +95,99 @@ expiry and inspect adapter and route state before retrying. Never clear the
 machine route table or reset unrelated interfaces. Windows may retain the
 installed driver package.
 
+## Live channel selection
+
+The [selector](src/pool.rs) waits ten seconds between healthy rounds.
+Each `Endpoint::probe` has a five-second deadline for both encrypted echoes.
+The preferred path also gets a fresh TCP and UDP check through Wintun
+with an eight-second deadline. Try the next candidate as soon as the pair
+finishes unsuccessfully or its deadline expires.
+When every channel fails **after readiness**, the worker retains the adapter,
+filters, routes and a nonempty proxy configuration. It retries after 2, 4,
+8, 16 and then 30 seconds between rounds. Recovery needs no new consent.
+
+| Mode | Selection while the current channel works |
+| --- | --- |
+| Quality | Lowest combined probe time. Change after the same candidate wins by at least 20 ms and 20% for three consecutive rounds. |
+| Priority | First healthy channel in request order. Return to an earlier channel after three consecutive wins. |
+| RoundRobin | Rotate to the next healthy channel on the first round at least 60 seconds after the last confirmed selection. |
+
+[Proxy](src/proxy.rs) keeps exactly one server in the shared
+`PingBalancer`. In version 1.25.0, an empty balancer can connect directly
+and multiple entries can trigger external checks. Replacing the sole entry
+via `reset_servers` affects new TCP connections and new UDP associations
+only. Existing flows can stall or break. Rotation is periodic. It cannot
+combine channel bandwidth or guarantee distribution per connection.
+Only candidates that passed both direct probes are installed. During their
+TUN check they can already receive new flows.
+
+The pinned engine caches UDP associations by source address and port for
+up to five idle minutes. Rebinding a previously used port could test a
+different relay. Before activating routes the worker binds one UDP probe
+socket per channel and holds all of them until teardown. Returning to a
+channel may reuse its own UDP association. Every round still uses fresh
+random challenges and independent direct TCP and UDP probes. Late replies
+to older challenges are ignored within the same eight-second deadline.
+
+The encrypted TCP connection from the TUN engine to each selected relay
+uses `TCP_NODELAY`, including after a switch. This lets the engine send
+the last fragment of a request immediately. The application and the TUN
+engine still control acknowledgments on their own TCP connection.
+
+`PoolStatus` carries a zero-based active index, a health bit per requested
+channel, elapsed milliseconds for the active channel's parallel TCP and UDP
+probes, and a count of confirmed channel changes. A set bit means the two
+direct probes passed and no TUN check failed for that channel this round.
+Standbys need a TUN check when selected. An outage reports no active index,
+no latency and a zero mask. Probe time does not measure throughput or
+general internet availability.
+
+## GeoRU preview
+
+The Windows worker still runs a full tunnel. [Preview](src/split.rs) evaluates
+numeric TCP or UDP destinations in memory. Selecting a fresh [GeoRU
+snapshot](../geo/) explicitly enables the simulation for that image. A missing,
+expired or future image gives no RU exceptions. Registration with an RU holder
+does not establish where a machine is located.
+
+- `ru_direct` is a candidate for a future exception. The running guard still
+  covers these addresses. No per-range routes, lease renewals or WFP filters
+  are added. A refresh cannot change a preview already in progress.
+- Local policy and external IPv6 blocking are preserved. The configured relay
+  IP is reserved. The probe, adapter subnet, tunnel DNS server and supplied
+  control addresses cannot qualify. Public ports 53, 853, 5353 and 5355,
+  plus UDP 784 and 8853, stay in the tunnel. Port 53 to local resolvers is
+  blocked. [DoH may share HTTPS connections](https://www.rfc-editor.org/rfc/rfc8484.html#section-8.1).
+  An IP and port alone cannot distinguish arbitrary DoH from other HTTPS.
+- Lookup checks the clock supplied by the caller and binary searches both
+  sorted control addresses and GeoRU ranges. It allocates nothing and takes
+  no locks. The updater and the preview stay outside the packet loop.
+
+### Conditions for a live Windows implementation
+
+1. Require owner consent for the exact snapshot and relay at Connect, in
+   addition to UAC. Version both authenticated pipe hops together. Bound the
+   frame size before allocation and validate mode, version, digest, ranges,
+   freshness and protected addresses again in the worker. Reject partial,
+   stale, conflicting or unknown frames before activation. WMW3 currently
+   carries only the full-tunnel request.
+2. Keep the relay host routes and two Wintun defaults. An ACL
+   and [outgoing interface selection](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options)
+   alone cannot authorize physical egress. The current [outbound transport
+   layer](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-conditions-available-at-each-filtering-layer)
+   lacks an application ID condition. Require independently verified worker
+   identity at ALE and a bounded transport exception tied to the exact socket,
+   protocol, local and remote addresses and ports, and verified physical
+   interface. Recheck each UDP destination. Review [filter arbitration](https://learn.microsoft.com/en-us/windows/win32/fwp/filter-arbitration)
+   so DNS, relay and third-party blocks still win. Keep management and
+   resolver traffic protected, including encrypted DNS, before enabling this.
+3. Revoke exceptions before socket reuse, on expiry or topology change, and
+   during cancellation or rollback. Never open a direct path on a relay
+   error. On a disposable Windows machine verify both interfaces with synthetic
+   traffic, including prebound sockets, port reuse, mixed UDP destinations,
+   VPN loss, failed filter installation, parent loss, worker crash, route
+   expiry and reconnect. Verify cleanup independently of echo success.
+
 ## Checks
 
 From the workspace root with Rust 1.96.0, run the following in isolated CI.
@@ -92,9 +196,30 @@ From the workspace root with Rust 1.96.0, run the following in isolated CI.
 cargo fmt -p waymesh-tunnel --check
 cargo clippy --locked -p waymesh-tunnel --all-targets -- -D warnings
 cargo test --locked -p waymesh-tunnel
+cargo test --release --frozen -p waymesh-tunnel split::tests::classification_load -- --ignored --nocapture
 ```
 
-Tests use synthetic routes and a fake network on every platform. They never
-load Wintun or edit machine settings. A separate disposable Windows machine
+The release benchmark warms up and checks every batch against the expected
+match count. Each case uses 21 batches of 50,000 shuffled lookups across
+11,518 synthetic intervals with 0%, 50% or 100% membership. The full-mode
+comparison uses the 50% input. Reported p50 and p95 are percentiles of batch
+averages. Timing excludes parsing, clock reads for freshness, encryption,
+sockets, WFP and Wintun. There is no CI latency threshold.
+
+Measure tunnel throughput, UDP loss, CPU, peak memory and connection latency
+separately under concurrent flows and reconnects. In the pinned
+`shadowsocks-service` 1.25.0, `src/local/tun/tcp.rs` allocates four buffers
+of 128 KiB per TCP connection by default and scans the socket set in the
+poll loop. Resident memory needs separate measurement. UDP
+associations can reuse one socket for multiple destinations
+(`src/local/net/udp/association.rs`).
+
+Tests use synthetic routes, virtual time and a fake network. Linux and
+Windows tests also replace the real pinned balancer entry and inspect both
+protocol handles. They never load Wintun or edit machine settings.
+A separate disposable Windows machine
 is required to validate installation, real TCP and UDP, DNS selection,
-IPv6 blocking, LAN access, driver teardown and crash recovery.
+IPv6 blocking, LAN access, driver teardown and crash recovery. Check
+per-host exceptions on both interfaces, including different ports on the
+same host, lost UDP only, all relays down for longer than a route lease,
+recovery and cancellation during a switch.
