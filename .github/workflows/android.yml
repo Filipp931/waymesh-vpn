@@ -45,16 +45,36 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Select JDK 17 and the runner's Android SDK
+        run: |
+          cli="${ANDROID_HOME:?}/cmdline-tools/latest/bin"
+          test -x "${JAVA_HOME_17_X64:?}/bin/javac"
+          test -x "$cli/sdkmanager"
+          test -x "$cli/avdmanager"
+          {
+            echo "JAVA_HOME=$JAVA_HOME_17_X64"
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK"
+            echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK"
+            echo "ANDROID_NDK=$ANDROID_HOME/ndk/$NDK"
+          } >> "$GITHUB_ENV"
+          printf '%s\n' "$JAVA_HOME_17_X64/bin" "$cli" "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+
       - name: Install Android and Gradle tools
         run: |
-          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
-          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK" >> "$GITHUB_ENV"
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;$NDK" emulator platform-tools "$IMAGE"
+          df -h "$ANDROID_HOME" "$RUNNER_TEMP"
+          sdkmanager --version
+          # Only prompt for licenses of the requested packages. Preserve sdkmanager's exit status.
+          sdkmanager --sdk_root="$ANDROID_HOME" "platforms;android-35" "build-tools;35.0.0" \
+            "ndk;$NDK" emulator platform-tools "$IMAGE" < <(yes)
+          test -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          test -x "$ANDROID_HOME/emulator/emulator"
+          test -f "$ANDROID_HOME/${IMAGE//;/\/}/system.img"
+          adb version
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 https://downloads.gradle.org/distributions/gradle-8.11.1-bin.zip -o gradle.zip
           echo "$GRADLE_SHA256  gradle.zip" | sha256sum --check
           unzip -q gradle.zip
+          rm gradle.zip
           echo "$RUNNER_TEMP/gradle-8.11.1/bin" >> "$GITHUB_PATH"
 
       - name: Compile the locked Rust core and check all three JNI exports
@@ -63,6 +83,8 @@ jobs:
             --target aarch64-linux-android,x86_64-linux-android
           cargo fetch --locked --manifest-path ../core/Cargo.toml
           bash build-native.sh
+          # The stripped JNI copies live outside Cargo's target directory. Leave space for the AVD.
+          cargo clean --manifest-path ../core/Cargo.toml
 
       - name: Test profiles and assemble the ARM64 debug APK
         run: |
@@ -83,15 +105,18 @@ jobs:
           if [[ ! -w /dev/kvm ]]; then
             sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           fi
-          echo no | avdmanager create avd --name smoke --package "$IMAGE"
-          "$ANDROID_HOME/emulator/emulator" -avd smoke -no-window -no-audio -no-snapshot \
+          df -h "$HOME"
+          emulator="$ANDROID_HOME/emulator/emulator"
+          "$emulator" -accel-check
+          avdmanager create avd --name smoke --package "$IMAGE" <<< no
+          "$emulator" -avd smoke -accel on -no-window -no-audio -no-snapshot \
             -no-boot-anim -gpu software -no-metrics > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator_pid=$!
           trap 'adb emu kill || true' EXIT
-          timeout 180 adb wait-for-device
           deadline=$((SECONDS + 180))
-          until [[ $(adb shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; do
-            if (( SECONDS >= deadline )); then
-              tail -30 "$RUNNER_TEMP/emulator.log"
+          until timeout 10 adb wait-for-device shell getprop sys.boot_completed | tr -d "\r" | grep -qx 1; do
+            if ! kill -0 "$emulator_pid" || (( SECONDS >= deadline )); then
+              tail -60 "$RUNNER_TEMP/emulator.log"
               exit 1
             fi
             sleep 2

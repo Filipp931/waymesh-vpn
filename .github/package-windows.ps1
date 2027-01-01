@@ -35,7 +35,8 @@ if ($signature.Status -ne 'Valid' -or
 $env:WAYMESH_WINTUN_PATH = $dll.FullName
 $env:WAYMESH_RELAY_PATH = $relay.FullName
 $env:AWS_LC_SYS_PREBUILT_NASM = '1'
-cargo fetch --target $target --locked
+# Frozen notice generation also resolves metadata for the full workspace.
+cargo fetch --locked
 cargo build --target $target --release --frozen -p vpn
 $package = New-Item -ItemType Directory -Path 'target/package'
 $notices = New-Item -ItemType Directory -Path 'target/package/notices'
