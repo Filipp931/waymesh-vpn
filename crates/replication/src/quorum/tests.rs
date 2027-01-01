@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::Path,
+};
 
 use super::*;
 use crate::Change;
@@ -25,10 +28,15 @@ struct Cluster {
 
 impl Cluster {
     fn new(voters: &[u64]) -> Self {
-        let nodes = voters
-            .iter()
-            .map(|&id| (id, Replica::new(NETWORK, id, voters).unwrap()))
-            .collect();
+        Self::with_nodes(
+            voters
+                .iter()
+                .map(|&id| (id, Replica::new(NETWORK, id, voters).unwrap()))
+                .collect(),
+        )
+    }
+
+    fn with_nodes(nodes: BTreeMap<u64, Replica>) -> Self {
         Self {
             nodes,
             isolated: BTreeSet::new(),
@@ -93,11 +101,7 @@ impl Cluster {
     }
 }
 
-#[test]
-fn committed_policy_assignment_and_revocation_replay_like_an_independent_primary_snapshot() {
-    let mut group = Cluster::new(&[1, 2, 3]);
-    group.elect(1);
-    let mut primary = crate::PrimaryGroup::new(NETWORK, 1, None).unwrap();
+fn lifecycle(device: Uuid) -> [Change; 3] {
     let policy = serde_json::from_value(serde_json::json!({
         "revision": 1,
         "channels": [{"id": 1, "tag": "local", "node": "edge", "name": "Edge", "enabled": true}],
@@ -107,16 +111,25 @@ fn committed_policy_assignment_and_revocation_replay_like_an_independent_primary
         }]}]
     }))
     .unwrap();
-    let device = Uuid::from_u128(77);
     let assign = Change::Assign {
         device,
         policy_group: "home".into(),
     };
-    for (expected_version, change) in [
-        (0, Change::PublishPolicy { policy }),
-        (1, assign.clone()),
-        (2, Change::Revoke { device }),
-    ] {
+    [
+        Change::PublishPolicy { policy },
+        assign,
+        Change::Revoke { device },
+    ]
+}
+
+#[test]
+fn committed_policy_assignment_and_revocation_replay_like_an_independent_primary_snapshot() {
+    let mut group = Cluster::new(&[1, 2, 3]);
+    group.elect(1);
+    let mut primary = crate::PrimaryGroup::new(NETWORK, 1, None).unwrap();
+    let device = Uuid::from_u128(77);
+    let [publish, assign, revoke] = lifecycle(device);
+    for (expected_version, change) in [(0, publish), (1, assign.clone()), (2, revoke)] {
         let command = Command {
             network_id: NETWORK,
             expected_version,
@@ -297,4 +310,214 @@ fn malformed_membership_and_foreign_messages_fail_closed() {
     let message = outgoing.pop().unwrap();
     let mut other = Replica::new(NETWORK, message.to(), &[1, 2, 3, 4]).unwrap();
     assert_eq!(other.receive(message), Err(Error::Membership));
+}
+
+const VOTERS: &[u64] = &[1, 2, 3];
+
+fn durable(dir: &Path) -> Cluster {
+    Cluster::with_nodes(
+        VOTERS
+            .iter()
+            .map(|&id| {
+                let member =
+                    Replica::create(dir.join(id.to_string()), NETWORK, id, VOTERS).unwrap();
+                (id, member)
+            })
+            .collect(),
+    )
+}
+
+fn migrate(group: Cluster, old: &Path, new: &Path) -> Cluster {
+    let mut saved = Vec::new();
+    for (id, member) in group.nodes {
+        saved.push((
+            id,
+            member.checkpoint().unwrap(),
+            member.node.raft.hard_state(),
+        ));
+    }
+    // Every replica and its MemStorage has now been dropped.
+    Cluster::with_nodes(
+        saved
+            .into_iter()
+            .map(|(id, trusted, hard)| {
+                let path = new.join(id.to_string());
+                std::fs::copy(old.join(id.to_string()), &path).unwrap();
+                let mut member = Replica::reopen(&path, NETWORK, id, &[3, 1, 2], trusted).unwrap();
+                assert_eq!(member.node.raft.hard_state(), hard);
+                assert!(member.drain().unwrap().applied.is_empty());
+                (id, member)
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn closed_stores_recover_on_new_paths_and_replace_only_an_uncommitted_suffix() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let third = tempfile::tempdir().unwrap();
+    let device = Uuid::from_u128(77);
+    let [publish, assign, revoke_device] = lifecycle(device);
+    let mut group = durable(first.path());
+    group.elect(1);
+    for (expected_version, change) in [(0, publish), (1, assign.clone())] {
+        group
+            .node(1)
+            .propose(Command {
+                network_id: NETWORK,
+                expected_version,
+                change,
+            })
+            .unwrap();
+        group.pump();
+    }
+    group.isolated.insert(1);
+    let orphan = group.node(1).propose(revoke(2, 99)).unwrap();
+    group.pump();
+    let mut group = migrate(group, first.path(), second.path());
+    assert_eq!(group.node(1).node.raft.raft_log.last_index(), orphan.index);
+    assert_eq!(group.node(1).configuration().version(), 2);
+    group.elect(2);
+    group
+        .node(2)
+        .propose(Command {
+            network_id: NETWORK,
+            expected_version: 2,
+            change: revoke_device,
+        })
+        .unwrap();
+    group.pump();
+    let mut group = migrate(group, second.path(), third.path());
+    for (&id, member) in &group.nodes {
+        let view = member.configuration();
+        assert_eq!(view.version(), 3);
+        assert!(view.is_revoked(device));
+        assert_eq!(view.group(device), None);
+        assert!(!view.is_revoked(Uuid::from_u128(99)));
+        assert!(matches!(
+            Replica::reopen(
+                first.path().join(id.to_string()),
+                NETWORK,
+                id,
+                VOTERS,
+                member.checkpoint().unwrap()
+            ),
+            Err(Error::Rollback)
+        ));
+    }
+    group.elect(3);
+    assert_eq!(
+        group.node(3).propose(Command {
+            network_id: NETWORK,
+            expected_version: 3,
+            change: assign
+        }),
+        Err(Error::Revoked)
+    );
+}
+
+#[test]
+fn durable_open_is_exclusive_and_never_bootstraps_or_relabels_a_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("voter");
+    let created = Replica::create(&path, NETWORK, 1, VOTERS).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
+    let anchor = created.checkpoint().unwrap();
+    let open = || Replica::reopen(&path, NETWORK, 1, VOTERS, anchor);
+    assert!(matches!(open(), Err(Error::Store)));
+    drop(created);
+    assert!(Replica::create(&path, NETWORK, 1, VOTERS).is_err());
+    for (network, id, voters) in [
+        (Uuid::from_u128(43), 1, VOTERS),
+        (NETWORK, 2, VOTERS),
+        (NETWORK, 1, &[1, 2, 4]),
+    ] {
+        assert!(matches!(
+            Replica::reopen(&path, network, id, voters, anchor),
+            Err(Error::Membership)
+        ));
+    }
+    let reopened = open().unwrap();
+    assert!(matches!(open(), Err(Error::Store)));
+    drop(reopened);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE batches SET body = zeroblob(4)", [])
+        .unwrap();
+    assert!(matches!(open(), Err(Error::Store)));
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(open(), Err(Error::Store)));
+    assert!(!path.exists());
+}
+
+#[test]
+fn failed_storage_suppresses_events_and_stops_the_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut group = durable(dir.path());
+    group.elect(1);
+    let leader = group.node(1);
+    let saved = leader.checkpoint().unwrap();
+    leader.disk.as_mut().unwrap().disable_writes();
+    leader.propose(revoke(0, 100)).unwrap();
+    assert!(matches!(leader.drain(), Err(Error::Store)));
+    assert_eq!(leader.checkpoint(), Some(saved));
+    assert!(!leader.is_leader());
+    assert!(matches!(leader.drain(), Err(Error::Store)));
+    assert_eq!(leader.propose(revoke(0, 100)), Err(Error::Store));
+    drop(group);
+    let member = Replica::reopen(dir.path().join("1"), NETWORK, 1, VOTERS, saved).unwrap();
+    assert_eq!(member.configuration().version(), 0);
+    assert_eq!(member.checkpoint(), Some(saved));
+}
+
+#[test]
+fn failed_commit_write_does_not_acknowledge_or_replay_a_proposal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut group = durable(dir.path());
+    group.elect(1);
+    let leader = group.node(1);
+    let before = leader.checkpoint().unwrap();
+    let proposal = leader.propose(revoke(0, 100)).unwrap();
+    let append = leader.drain().unwrap().messages.pop().unwrap();
+    let persisted = leader.checkpoint().unwrap();
+    assert_ne!(before, persisted);
+    let follower = group.node(append.to());
+    follower.receive(append).unwrap();
+    let response = follower.drain().unwrap().messages.pop().unwrap();
+    let leader = group.node(1);
+    leader.receive(response).unwrap();
+    assert_eq!(leader.node.raft.raft_log.committed, proposal.index);
+    leader.disk.as_mut().unwrap().disable_writes();
+    assert!(matches!(leader.drain(), Err(Error::Store)));
+    assert_eq!(leader.configuration().version(), 0);
+    drop(group);
+
+    // The local journal can be ahead of an independently saved checkpoint.
+    // The append survived, but no commit marker did.
+    let member = Replica::reopen(dir.path().join("1"), NETWORK, 1, VOTERS, before).unwrap();
+    assert_eq!(member.checkpoint(), Some(persisted));
+    assert_eq!(member.node.raft.raft_log.last_index(), proposal.index);
+    assert_eq!(member.configuration().version(), 0);
+}
+
+#[test]
+fn valid_batch_hash_cannot_make_an_out_of_range_commit_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("voter");
+    let mut member = Replica::create(&path, NETWORK, 1, VOTERS).unwrap();
+    let mut hard = member.node.raft.hard_state();
+    hard.term = 1;
+    hard.commit = 1;
+    member.disk.as_mut().unwrap().persist(&hard, &[]).unwrap();
+    let trusted = member.checkpoint().unwrap();
+    drop(member);
+    assert!(matches!(
+        Replica::reopen(path, NETWORK, 1, VOTERS, trusted),
+        Err(Error::Store)
+    ));
 }

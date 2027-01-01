@@ -59,6 +59,8 @@ pub enum Error {
     NotLeader,
     #[error("Raft operation failed")]
     Raft,
+    #[error("Raft store unavailable, locked or invalid")]
+    Store,
     #[error("invalid encoding")]
     Encoding,
 }

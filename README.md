@@ -54,7 +54,7 @@ directory outside the checkout for both.
 | [Console](apps/vpn/README.md) | Local CLI, embedded UI, HTTP API and [browser enrollment](apps/vpn/ui/DEVICE.md) |
 | [Access](crates/access/README.md) | Owner authentication, groups, device proofs, revocation and backups |
 | [Policy](crates/policy/src/route.rs) | Deterministic path selection within an authorized group |
-| [Replication](crates/replication/README.md) | Separate library for fenced writers and in-memory Raft tests. The console runs on a single local store. |
+| [Replication](crates/replication/README.md) | Separate library for fenced writers and Raft replication. The console runs on a single local store. |
 
 ## Development checks
 

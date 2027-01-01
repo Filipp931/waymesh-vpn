@@ -1,7 +1,8 @@
 # waymesh-replication
 
 This library applies changes to a network's routing policy, device assignments
-and permanent revocations. It has no sockets, timers, database or credentials.
+and permanent revocations. It has no sockets, timers or credentials. Raft
+members can optionally keep their journals in separate local SQLite files.
 
 The network UUID and expected configuration version must match exactly.
 Each successful change increments the configuration version once. Policy
@@ -75,10 +76,65 @@ A proposal is pending until an applied result with its exact term and index
 arrives. Match both inside the same network. A concurrent change can still
 fail compare-and-set at commit. A minority may retain a stale view and must
 never authorize access from that view alone. The driver has no linearizable
-read interface, authenticated transport, membership changes, log compaction
-or durable store. Its restart method replays only the committed prefix of a
-retained in-memory log. A process exit loses that log. The primary snapshot
-format cannot restore Raft hard state.
+read interface, authenticated transport, membership changes or log compaction.
+`Replica::new` is volatile. `restart` tests replay from retained memory.
+The primary snapshot format cannot restore Raft hard state.
+
+### Durable members and offline migration
+
+Use one local file per voter in a directory restricted to the service
+account. Protect the parent and its journal files with host permissions
+(including Windows ACLs). On Unix, `create` requests mode `0600` for the
+database. It refuses existing files.
+`reopen` requires the original network UUID, voter ID, fixed voter set and
+the latest independently protected [quorum::MemberCheckpoint] for that voter.
+
+```rust
+use uuid::Uuid;
+use waymesh_replication::quorum::Replica;
+
+let dir = tempfile::tempdir()?;
+let path = dir.path().join("voter-1.sqlite");
+let network = Uuid::from_u128(42);
+let voters = &[1, 2, 3];
+let member = Replica::create(&path, network, 1, voters)?;
+let trusted = member.checkpoint().unwrap(); // held in memory only for this example
+drop(member);
+let recovered = Replica::reopen(&path, network, 1, voters, trusted)?;
+assert_eq!(recovered.configuration().version(), 0);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+1. Save each checkpoint on creation and after every successful `drain`
+   before forwarding messages or reporting results. The host must provide
+   independent, rollback-resistant storage for these values. Stop on any
+   error. A failed drain suppresses events and disables that replica.
+2. To move a member, stop and fence the old instance, close its database
+   cleanly and transfer the file using a trusted channel. Retrieve the latest
+   checkpoint separately. Never run two copies with the same voter ID.
+3. Use `reopen` on the destination. It verifies the journal chain, including
+   the trusted checkpoint, restores term, vote and log, and applies only the
+   committed prefix. Replayed results are discarded. Keep access disabled if
+   any required file or checkpoint is missing, mismatched or behind. Never
+   recreate an existing member from an empty file.
+
+One SQLite insert atomically saves the Raft hard state and any replacement
+suffix before messages leave the driver. A later commit index from
+`LightReady` also reaches disk before its results return. Writes are
+synchronous with SQLite's rollback journal, `synchronous=EXTRA` and an
+exclusive lock held until close. This assumes a local filesystem with
+working locks and durable flushes. Files are unencrypted. Disk usage and
+replay time grow with all batches, including superseded suffixes. The
+current log is also held in memory.
+
+An unobserved local write can survive a crash before the host advances its
+checkpoint. Recovery accepts a valid extension of the witnessed prefix.
+The SHA-256 chain detects corruption and rollback behind that prefix.
+It cannot authenticate new batches or detect rollback of the checkpoint
+alongside the database. Only reopen trusted files. A recovered member can
+still lag the quorum. These local checks provide no production transport,
+freshness proof or high availability on a single host. The console uses a
+separate access database.
 
 The policy schema accepts public routing metadata. Keep all secrets, tokens,
 private keys and connection URLs outside the schema, including its names
@@ -95,5 +151,8 @@ concurrent proposals and membership isolation. A three-voter test publishes a
 policy, assigns a device and revokes it. After each member replays its own
 in-memory log, its configuration must match an independent primary recovered
 from a checked snapshot. The new leader also refuses reassignment of the
-revoked device. On non-Windows build hosts the
+revoked device. Disk tests also close all three voters, copy their stores
+to fresh directories, replace an orphaned proposal and verify revocation
+after a second recovery. Other tests cover locking, missing and stale files,
+corruption and failed writes. On non-Windows build hosts the
 protobuf build dependency compiles bundled C++ sources using autotools.

@@ -1678,11 +1678,14 @@ dependencies = [
 name = "waymesh-replication"
 version = "0.1.0"
 dependencies = [
+ "protobuf",
  "rmqtt-raft-core",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
  "slog",
+ "tempfile",
  "thiserror 2.0.30",
  "uuid",
  "waymesh-policy",
