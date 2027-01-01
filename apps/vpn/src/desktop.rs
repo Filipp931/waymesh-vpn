@@ -58,7 +58,8 @@ async fn launch(
     port: u16,
     browser: impl FnOnce(&str) -> io::Result<()> + Send + 'static,
 ) -> LaunchResult<()> {
-    http::serve(control, port, None, 0, |url| {
+    let automatic = !cfg!(test) && env::var_os("WAYMESH_GEORU_MANUAL").is_none();
+    http::serve(control, port, None, 0, automatic, |url| {
         println!("Sign in with your owner password. If no tab opens, visit the address above.");
         println!("Keep this window open. Press Ctrl+C to stop. Double-click vpn.exe to restart.");
         let url = url.to_owned();

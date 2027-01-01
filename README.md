@@ -1,7 +1,8 @@
 # Waymesh VPN
 
-Waymesh connects Windows x64, [Android, iPhone and Mac](#android-iphone-and-mac)
-to a relay on your own Linux VPS.
+Waymesh connects Windows x64 to a relay on your own Linux VPS or to a
+[pool of 2–6 channels](#windows-channel-pool). [Android, iPhone and Mac](#android-iphone-and-mac)
+use a separate single-channel profile per device.
 The [Windows package](docs/packaging.md) includes the browser console,
 Linux relay and Wintun DLL in one executable. **VPN** can install and remove
 the relay over SSH. Connecting creates a temporary Windows adapter and
@@ -9,7 +10,9 @@ changes routes, DNS and traffic filters for the session.
 
 **Routes** is a separate simulator. Try [Outages & versions](apps/vpn/README.md#outages--versions)
 to preview an update with only one entry and one exit online.
-Simulated policies and failures have no effect on the live single-relay tunnel.
+The live Windows tunnel uses the channels selected in **VPN**. The planner's
+policies, traffic weights, simulated failures and [GeoRU preview](#georu-preview)
+have no effect on it.
 **Access** manages membership and device approval independently of live relay keys.
 
 The [VPS replacement guide](docs/replacement.md) shows how a device can
@@ -34,7 +37,9 @@ use Linux amd64 loopback, temporary keys and local servers.
    the prompt. Wait for **VPN connected** and keep the console window open.
 4. Choose **Disconnect** and wait for confirmation before checking a relay,
    changing installations or closing the console. Disconnect leaves the VPS
-   running. **Remove** requires fresh SSH credentials.
+   running. **Remove** requires fresh SSH credentials. If removal is
+   unconfirmed, inspect the VPS and retry **Remove**. The console keeps the
+   encrypted key and blocks reinstallation on that port until confirmation.
 
 For [multiple channels](apps/vpn/README.md#multiple-channels), open **Advanced
 settings** under **This PC**. Choose a preset of 1, 3, 6 or 12 channels or
@@ -45,13 +50,55 @@ Windows tunnel at a time. For **Phone or Mac**, AES-256-GCM keeps the v1
 profile. The other ciphers require a native app that supports
 [v2 profiles](mobile/core/README.md#device-profiles).
 
+### Windows channel pool
+
+In **VPN → Channel pool**, select 2–6 verified **This PC** channels, arrange
+them in order and choose **Connect pool**. Approve the Windows prompt.
+Channels on one VPS share its network and fail together if the host goes down.
+
+| Mode | How the worker selects a channel |
+| --- | --- |
+| Quality | Starts with the fastest authenticated TCP and UDP check. Switching away from a working channel requires the same challenger to lead by at least 20 ms and 20% for three consecutive rounds. |
+| Priority | Prefers the first healthy channel in your list. Returns to an earlier one after three consecutive wins. |
+| Rotation | Tries the next healthy channel on the first round at least 60 seconds after the last selection. |
+
+All modes can switch on failure without replacing the Wintun adapter.
+The worker selects one channel for new TCP connections and UDP associations.
+Existing flows stay on their original path and can stall or break. Rotation
+does not combine bandwidth. A candidate can receive traffic during its
+Wintun check. The worker reports it as active only after both protocols pass.
+The displayed time measures direct relay checks, which cannot establish
+internet reachability or application latency.
+
+If no channel works at startup, the worker rolls back. If all channels fail
+after connection, the worker keeps the routes and filters while retrying.
+See [pool status and recovery](apps/vpn/README.md#channel-pool).
+
+### Windows routing limits
+
 The [Windows tunnel](crates/tunnel/README.md) requires Windows 10 version
 2004 or later and one physical Wi-Fi or Ethernet IPv4 default route.
 It carries IPv4 TCP and UDP, preserves local routes and blocks external IPv6
-while connected. There is no persistent kill switch. CI does not exercise a
-live VPS, Windows elevation, the driver or host networking. Read the
+while connected. The physical interface exceptions cover the selected TCP
+and UDP ports on each relay IP, including standbys. Other applications can
+also use these exceptions. There is no persistent kill switch. CI does not
+exercise a live VPS, Windows elevation, the driver or host networking. Read the
 [setup and recovery instructions](apps/vpn/README.md#set-up-a-live-relay)
 before using it.
+
+### GeoRU preview
+
+In **Routes → GeoRU**, enter a numeric IP, port and protocol to preview the
+decision locally. The preview never connects to that destination. An RU
+match describes IPv4 registration in RIPE NCC records. It cannot establish
+physical location or open a direct route through the Windows filters.
+
+Double-clicking the Windows app enables daily HTTPS checks against RIPE NCC
+and its APNIC mirror. Each sees the requester's egress IP. Set
+`WAYMESH_GEORU_MANUAL=1` before launch to disable automatic checks.
+`vpn serve` defaults to manual updates. The [GeoRU updater](apps/vpn/README.md#georu)
+runs while the console is open, independently of the tunnel worker. A release
+expires 72 hours after publication.
 
 ## Android, iPhone and Mac
 
@@ -131,6 +178,7 @@ directory outside the checkout for both.
 | [Provisioning](crates/provision/README.md) | Pinned SSH login, installation, rollback and removal |
 | [Relay](apps/relay/README.md) and [link](crates/link/README.md) | Linux Shadowsocks 2022 service, endpoint configuration and authenticated TCP and UDP checks |
 | [Worker](crates/worker/README.md) and [tunnel](crates/tunnel/README.md) | Windows elevation, protected staging, Wintun, routing and teardown |
+| [GeoRU](crates/geo/README.md) | IPv4 registration data, local cache and desktop refresh for route previews |
 | [Access](crates/access/README.md) | Owner authentication, groups, device proofs, revocation and backups |
 | [Policy](crates/policy/src/route.rs) | Deterministic path selection within an authorized group |
 | [Distribution](crates/distribution/README.md) | Signed server directories, HTTPS mirror selection and local freshness checks |

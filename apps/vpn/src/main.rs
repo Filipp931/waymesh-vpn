@@ -4,6 +4,7 @@ mod api;
 mod control;
 #[cfg(windows)]
 mod desktop;
+mod geo;
 mod http;
 mod routes;
 mod vps;
@@ -54,6 +55,9 @@ enum Command {
         public_origin: Option<String>,
         #[arg(long, requires = "public_origin")]
         guest_port: Option<u16>,
+        /// Check the GeoRU registry daily while this server runs.
+        #[arg(long)]
+        auto_georu: bool,
     },
     /// Recover into a new private directory using independently trusted metadata.
     Restore {
@@ -123,6 +127,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             port,
             public_origin,
             guest_port,
+            auto_georu,
         } => {
             let control = Control::open(data_directory(data_dir)?)?;
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -133,6 +138,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 port,
                 public_origin,
                 guest_port.unwrap_or(8788),
+                auto_georu,
                 |_| {},
             ))?;
         }

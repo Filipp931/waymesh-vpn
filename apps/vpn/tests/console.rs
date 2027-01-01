@@ -207,6 +207,7 @@ fn rejects_weak_setup_and_untrusted_origins() {
     assert!(home.headers.contains("frame-ancestors 'none'"));
     assert!(!home.body.contains("/* Device flow */"));
     assert!(!home.body.contains("/* VPS flow */"));
+    assert!(!home.body.contains("/* GeoRU preview */"));
     let mut forged = local.clone();
     forged.host = "evil.example.org".into();
     forged.call("/api/state", None, 403);
@@ -242,7 +243,12 @@ fn rejects_weak_setup_and_untrusted_origins() {
     );
     local.call("/api/backup", Some(json!({})), 401);
     local.call("/api/vps", None, 401);
+    local.call("/api/georu", None, 401);
+    for action in ["refresh", "auto", "preview"] {
+        local.call(&format!("/api/georu/{action}"), Some(json!({})), 401);
+    }
     local.call("/api/vps/batch", Some(json!({})), 401);
+    local.call("/api/vps/pool", Some(json!({})), 401);
     local.call("/api/vps/export", Some(json!({"id":Uuid::new_v4()})), 401);
     local.call(
         "/api/vps/discover",
@@ -278,11 +284,48 @@ fn enrollment_is_group_scoped_and_proofs_are_one_use() {
     proxy.call("/api/state", None, 404);
     proxy.call("/api/backup", Some(json!({})), 404);
     proxy.call("/api/vps", None, 404);
+    proxy.call("/api/georu", None, 404);
+    for action in ["refresh", "auto", "preview"] {
+        proxy.call(&format!("/api/georu/{action}"), Some(json!({})), 404);
+    }
+    let geo = local.call("/api/georu", None, 200);
+    assert_eq!(geo["automatic"], false);
+    assert_eq!(geo["fresh"], false);
+    assert!(geo["version"].is_null());
+    assert_eq!(local.post("/api/georu/auto", json!({"enabled":false})), geo);
+    for (ip, decision) in [
+        ("32.0.0.1", "tunnel"),
+        ("192.168.1.1", "local"),
+        ("2001:db8::1", "blocked"),
+    ] {
+        let response = local.post(
+            "/api/georu/preview",
+            json!({"ip":ip,"port":443,"transport":"tcp"}),
+        );
+        assert_eq!(response["decision"], decision);
+        assert_eq!(response["status"], geo);
+        assert!(!response.to_string().contains(ip));
+    }
+    for bad in [
+        json!({"ip":"invalid.example","port":443,"transport":"tcp"}),
+        json!({"ip":"32.0.0.1","port":0,"transport":"udp"}),
+        json!({"ip":"32.0.0.1","port":443,"transport":"icmp"}),
+    ] {
+        let reply = local.call("/api/georu/preview", Some(bad), 422);
+        assert!(!reply.to_string().contains("invalid.example"));
+    }
+    local.call(
+        "/api/georu/refresh",
+        Some(json!({"url":"https://invalid.example"})),
+        422,
+    );
+    assert!(!dir.join("geo").exists());
     for action in [
         "discover",
         "install",
         "batch",
         "connect",
+        "pool",
         "disconnect",
         "probe",
         "export",
@@ -310,6 +353,33 @@ fn enrollment_is_group_scoped_and_proofs_are_one_use() {
     assert!(!malformed.body.contains(&password));
     assert_eq!(vps["installations"], json!([]));
     assert_eq!(vps["connection"], "disconnected");
+    assert_eq!(vps.get("pool"), Some(&Value::Null));
+    let ids = [Uuid::new_v4(), Uuid::new_v4()];
+    for mode in ["quality", "priority", "round_robin"] {
+        local.call("/api/vps/pool", Some(json!({"ids":ids, "mode":mode})), 404);
+    }
+    for bad in [
+        json!({"ids":ids,"mode":"quality","key":password}),
+        json!({"ids":ids,"mode":"quality","server":"192.0.2.17"}),
+        json!({"ids":ids,"mode":password}),
+        json!({"ids":ids,"mode":{"quality":null}}),
+        json!({"ids":[password],"mode":"priority"}),
+        json!([ids, "quality"]),
+    ] {
+        let reply = local.send("/api/vps/pool", Some(&bad), "");
+        assert!(matches!(reply.status, 400 | 422));
+        assert!(!reply.body.contains(&password));
+    }
+    local.call(
+        "/api/vps/pool",
+        Some(json!({"ids":[ids[0], ids[0]],"mode":"priority"})),
+        400,
+    );
+    local.call(
+        "/api/vps/pool",
+        Some(json!({"ids":ids,"mode":"x".repeat(1024)})),
+        413,
+    );
     assert!(vps["active_id"].is_null() && vps["error"].is_null());
     assert!(vps["relay_available"].is_boolean() && vps["worker_available"].is_boolean());
     assert_eq!(vps["busy"], false);
@@ -338,6 +408,11 @@ fn enrollment_is_group_scoped_and_proofs_are_one_use() {
     let mut invalid = local.clone();
     invalid.auth = "Authorization: Bearer invalid\r\n".into();
     invalid.call("/api/vps", None, 401);
+    invalid.call(
+        "/api/vps/pool",
+        Some(json!({"ids":ids,"mode":"quality"})),
+        401,
+    );
     invalid.call(
         "/api/vps/remove",
         Some(json!({"id":Uuid::new_v4(),"fingerprint":"invalid","password":password})),

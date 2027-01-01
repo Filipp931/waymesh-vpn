@@ -95,6 +95,22 @@ main.frame{padding:30px 0 42px;gap:20px}
 .sim{display:grid;grid-template-columns:1fr 1fr}
 .sim>section+section{border-left:1px solid var(--border)}
 .sim .stack{align-content:start}
+.geo form{display:grid;grid-template-columns:minmax(135px,1fr) 92px 90px auto;gap:10px;align-items:end}
+.geo dl{margin:0;display:flex;flex-wrap:wrap;gap:10px 24px;font-variant-numeric:tabular-nums}
+.geo dt{font-size:12px;color:var(--muted)}
+.geo dd{font-weight:600;margin:3px 0 0}
+.geo .badge.stale{color:var(--red);background:var(--rose)}
+.geo .badge.empty{color:var(--muted);background:var(--panel)}
+.geo label{font-size:13px}
+.geo .row{flex-wrap:nowrap}
+.geo input,.geo select{height:39px;font-size:14px}
+.geo input[type=checkbox]{height:17px}
+.geo output{padding:10px 13px;border-radius:10px;background:var(--panel);font-weight:580}
+.geo output.accent,[data-action=geo-open][aria-expanded=true]{background:var(--tint);color:var(--accent)}
+@media(max-width:1090px){
+ .geo form{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+ .geo form :is(label:first-child,button){grid-column:1/-1}
+}
 .pathbar{border-radius:6px;overflow:hidden;height:7px;background:var(--border)}
 .pathbar div{height:100%;background:var(--wire)}
 .pathrow{display:grid;gap:8px}
@@ -227,6 +243,35 @@ body:has(dialog[open]){overflow:hidden}
 .vpn .plan label{font-size:13px}
 .vpn .plan .switch button{padding-inline:4px}
 .vpn .outcomes{max-height:230px;overflow:auto}
+.vpn .tunnel-wait{background:linear-gradient(115deg,var(--surface) 30%,var(--rose))}
+.vpn .tunnel-wait :is(h1,.tile){color:var(--red)}
+.vpn .pool{gap:13px;font-variant-numeric:tabular-nums}
+.vpn .pool h2 svg{color:var(--accent)}
+.vpn .pool .switch{max-width:100%;padding:3px}
+.vpn .pool .switch button{flex:1 1 auto;white-space:nowrap;padding-block:7px}
+.vpn .pool-setup{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(16px,3vw,40px);align-items:start}
+.vpn .pool-setup .split{margin-top:7px}
+.vpn .pool-member{gap:5px;border-bottom:1px solid var(--border);padding-block:2px}
+.vpn .pool-member small{margin-right:8px}
+.vpn .pool-member button{min-width:34px;padding:7px}
+.vpn .pool-member .counter,.vpn .pool-path .counter{color:var(--muted);background:var(--panel);border:1px solid var(--border)}
+.vpn .pool-paths{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(min(100%,276px),1fr))}
+@media(min-width:680px){
+ .vpn .pool-paths:has(>:nth-child(4):last-child){grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+.vpn .pool-path{border:1px solid var(--border);background:var(--panel);border-radius:11px;padding:12px 15px}
+.vpn .pool-path.live{border-color:var(--wire);background:var(--tint)}
+.vpn .pool-path.live .counter{background:var(--accent);color:var(--on);border-color:transparent}
+.vpn .pool-path .split{font-size:13px}
+.vpn .pool-event{border-left:3px solid var(--wire);padding:4px 11px}
+.vpn .pool-event:has(.error){border-left-color:var(--red)}
+#vpn-events[open]{width:100%}
+#vpn-events ol{list-style:none;padding:0;max-height:215px;overflow:auto;margin:0}
+#vpn-events li{border-top:1px solid var(--border);padding:9px 0}
+@media(max-width:980px){
+ .vpn .pool-member small{display:none}
+ .vpn .pool .primary{width:100%}
+}
 @media(max-width:1110px){
  .vpn .relay{grid-template-columns:1fr 1fr 1.3fr}
  .vpn .relay .actions{grid-column:1/-1;justify-content:start}
@@ -234,6 +279,13 @@ body:has(dialog[open]){overflow:hidden}
 @keyframes vpn-turn{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){.vpn .work svg{animation:none}}
 @media(max-width:720px){
+ .vpn .pool{padding:14px}
+ .vpn .pool-setup{grid-template-columns:minmax(0,1fr)}
+ .vpn .pool .switch{width:100%}
+ .vpn .pool-member{gap:2px;font-size:13px}
+ .vpn .pool-path{padding:9px 12px}
+ .vpn .pool-event .grow,#vpn-events .grow{flex-basis:100%}
+ .vpn .pool-event .row,#vpn-events .row{gap:4px 8px}
  .vpn .relay,.vpn .toolbar{grid-template-columns:minmax(0,1fr)}
  .vpn .relay{padding:15px;gap:10px}
  .vpn .plan{padding:10px}
@@ -339,7 +391,7 @@ function setBusy(value){
  modal.inert=value;
 }
 function invalidateOwnerView(){
- ownerEpoch++;serial++;setBusy(false);closeModal();vpnPage.reset();outagePage.reset();
+ ownerEpoch++;serial++;setBusy(false);closeModal();vpnPage.reset();outagePage.reset();geoPage.reset();
 }
 // Serialize owner operations, including Escape and changes made via Enter.
 // Simulations have their own serial since they never replace a draft.
@@ -364,7 +416,12 @@ async function api(path,body,token=session){
  if(token&&!['claim','preview','profile','login'].includes(path))headers.Authorization='Bearer '+token;
  const deadline=path==='vps/batch'?700000:path.startsWith('vps/')?400000:path==='vps'?8000:30000;
  const res=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers,body:JSON.stringify(body),cache:'no-store',redirect:'error',credentials:'omit',signal:AbortSignal.timeout(deadline)});
- const data=await res.json().catch(()=>({}));
+ const data=await res.json().catch(()=>{
+  // A dropped response can still have a 200 header. Never treat a partial
+  // body as a successful operation or expose fragments of private data.
+  if(res.ok)throw Error(t('Request interrupted. Check status before retrying.','Запрос прерван. Перед повтором проверьте состояние.'));
+  return {};
+ });
  if(epoch!==ownerEpoch||token!==session){
   // Hash navigation can abandon an invitation even with the dialog locked.
   if(path==='invites'&&data.id)await api('invites/cancel',{invite_id:data.id},token).catch(()=>{});
@@ -449,6 +506,7 @@ function render(){
   if(typeof renderDevice==='function')return renderDevice();
  }
  if(!session||!state)return login();
+ if(page!=='routes'||outagePage.active())geoPage.reset();
  const scroll=$('.canvas')?.scrollLeft||0;
  root.innerHTML=`<header class="bar"><div class="frame head">${brand()}<nav>
  ${btn('vpn','VPN','shield',page==='vpn'?'active':'')}
@@ -474,9 +532,10 @@ function board(){
  return `<div class="split">
  <div><div class="row"><h1>${t('Route planner','Маршруты')}</h1><span class="badge">${changed()?t('Draft','Черновик'):t('Revision ','Версия ')+v}</span></div>
  <p class="banner">${t('Simulation only. No VPN traffic is sent.','Только моделирование. VPN-трафик не передаётся.')}</p></div>
- <div class="row">${btn('outage',t('Outages & versions','Отказы и версии'),'pulse','','open')}
+ <div class="row">${geoPage.toggle()}${btn('outage',t('Outages & versions','Отказы и версии'),'pulse','','open')}
  ${ib('reload',t('Reload saved policy','Загрузить сохранённую версию'),'refresh')}${btn('json','JSON','code')}${btn('preview',t('Review policy','Проверить политику'),'check','primary')}</div>
  </div>
+ ${geoPage.view()}
  <section class="card">
  <div class="split boardtop"><div class="row tight">
  <label class="row">${t('Route group','Группа маршрутов')}<select id="group" class="group">${groupOptions(draft.policy.groups,g.id)}</select></label>
@@ -879,6 +938,7 @@ async function logout(){
  try{await api('logout',{})}finally{if(epoch===ownerEpoch)reset()}
 }
 function act(action,value){
+ if(action.startsWith('geo-'))return geoPage.action(action);
  if(['vpn','routes'].includes(action))outagePage.reset();
  switch(action){
  case 'outage':return outagePage.action(value);
@@ -931,6 +991,11 @@ document.addEventListener('click',event=>{
 });
 document.addEventListener('submit',event=>{
  const form=event.target;
+ if(form.id==='geo-check'){
+  event.preventDefault();
+  if(!busy&&!modal.open)geoPage.check(form);
+  return;
+ }
  if(form.matches('form[data-vps]')){
   event.preventDefault();
   if(!busy&&!modal.open)vpnPage.submit(form);
@@ -969,6 +1034,7 @@ window.addEventListener('beforeunload',event=>{
 });
 /* Device flow */
 /* Outage simulation */
+/* GeoRU preview */
 /* VPS flow */
 render();
 </script>

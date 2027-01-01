@@ -31,6 +31,7 @@ use uuid::Uuid;
 use waymesh_access::Error;
 use waymesh_link::{Endpoint, Method};
 use waymesh_provision::{Credential, InstallStatus, Target};
+use waymesh_tunnel::MAX_ENDPOINTS;
 
 use crate::{
     api::{Bearer, Failure},
@@ -38,6 +39,7 @@ use crate::{
     http::App,
 };
 pub use store::Vault;
+pub(crate) use store::saved_relay;
 use store::{Identity, Measurement};
 
 const RELAY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/relay.bin"));
@@ -58,6 +60,7 @@ pub fn router() -> Router<App> {
         .route("/vps/remove", post(remove))
         .route("/vps/probe", post(probe))
         .route("/vps/connect", post(connect))
+        .route("/vps/pool", post(pool))
         .route("/vps/disconnect", post(disconnect))
         .route("/vps/export", post(export))
         .route_layer(middleware::from_fn(limit))
@@ -67,7 +70,12 @@ pub fn router() -> Router<App> {
 // Bound slow request bodies separately from potentially long installations.
 async fn limit(request: Request, next: Next) -> Result<Response, Failure> {
     let (parts, body) = request.into_parts();
-    let bytes = timeout(Duration::from_secs(10), to_bytes(body, 80 * 1024))
+    let limit = if parts.uri.path().ends_with("/vps/pool") {
+        1024
+    } else {
+        80 * 1024
+    };
+    let bytes = timeout(Duration::from_secs(10), to_bytes(body, limit))
         .await
         .map_err(|_| Failure::new(StatusCode::REQUEST_TIMEOUT, "Request timed out."))?
         .map_err(|_| {
@@ -97,20 +105,6 @@ async fn limit(request: Request, next: Next) -> Result<Response, Failure> {
 }
 
 impl App {
-    async fn owner<T, F>(&self, owner: Bearer, action: F) -> Result<T, Failure>
-    where
-        F: FnOnce(&mut Control, &str) -> Result<T, Failure> + Send + 'static,
-        T: Send + 'static,
-    {
-        Ok(self
-            .run(move |ctl, now| {
-                ctl.access.list_groups(owner.token(), now)?;
-                action(ctl, owner.token())
-            })
-            .await?
-            .0)
-    }
-
     fn reserve(&self) -> Result<OwnedMutexGuard<()>, Failure> {
         self.vps.operation.clone().try_lock_owned().map_err(|_| {
             Failure::new(
@@ -502,12 +496,37 @@ async fn deploy(target: &Target, id: Uuid, endpoint: &Endpoint) -> Deployment {
             Ok(status) => status,
             Err(error) => return Deployment::refused(error),
         };
-    let (result, probe) = measure(endpoint).await;
-    let mut outcome = verify(installation, result, || {
-        waymesh_provision::uninstall(target, id)
-    })
-    .await;
-    outcome.probe = probe;
+    verify_installation(
+        installation,
+        || measure(endpoint),
+        tokio::time::sleep,
+        || waymesh_provision::uninstall(target, id),
+    )
+    .await
+}
+
+async fn verify_installation<M, W, F>(
+    installation: InstallStatus,
+    mut measure: impl FnMut() -> M,
+    wait: impl FnOnce(Duration) -> W,
+    rollback: impl FnOnce() -> F,
+) -> Deployment
+where
+    M: Future<Output = (Result<(), waymesh_link::Error>, Option<Measurement>)>,
+    W: Future<Output = ()>,
+    F: Future<Output = Result<(), waymesh_provision::Error>>,
+{
+    use waymesh_link::Error::{Tcp, Timeout, Udp};
+
+    // Retry both transports together. A partial success from an earlier
+    // challenge cannot satisfy this check. Only time the final attempt.
+    let mut check = measure().await;
+    if matches!(check.0, Err(Tcp | Udp | Timeout)) {
+        wait(Duration::from_secs(1)).await;
+        check = measure().await;
+    }
+    let mut outcome = verify(installation, check.0, rollback).await;
+    outcome.probe = check.1;
     outcome
 }
 
@@ -572,14 +591,27 @@ async fn remove(State(app): State<App>, owner: Bearer, Json(input): Json<Remove>
     };
     detached(async move {
         let _guard = guard;
-        waymesh_provision::uninstall(&target, id)
+        let removal = waymesh_provision::Removal::prepare(&target, id)
             .await
             .map_err(remote)?;
-        app.complete(move |ctl| store::forget(&mut ctl.db, id))
-            .await?;
-        ok()
+        remove_relay(&app, id, removal.execute()).await
     })
     .await
+}
+
+async fn remove_relay(
+    app: &App,
+    id: Uuid,
+    command: impl Future<Output = Result<(), waymesh_provision::Error>>,
+) -> Reply {
+    app.complete(move |ctl| store::begin_removal(&mut ctl.db, id))
+        .await?;
+    let result = command.await;
+    let error = result.as_ref().err().map(ToString::to_string);
+    app.complete(move |ctl| store::finish_removal(&mut ctl.db, id, error))
+        .await?;
+    result.map_err(|reason| remote(format!("{} {reason}", store::REMOVAL_WARNING)))?;
+    ok()
 }
 
 #[derive(Deserialize)]
@@ -627,18 +659,70 @@ async fn connect(State(app): State<App>, owner: Bearer, Json(Id { id }): Json<Id
     let (_guard, endpoint) = app
         .exclusive(owner, move |ctl, token| ready(ctl, token, id, false))
         .await?;
+    launch(&app, vec![id], vec![endpoint], worker::Mode::Priority).await
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct Pool {
+    ids: Vec<Uuid>,
+    #[serde(deserialize_with = "pool_mode")]
+    mode: worker::Mode,
+}
+
+object_only!(Pool);
+
+// Serde enums also accept object syntax. Only a mode name is valid here.
+fn pool_mode<'de, D: serde::Deserializer<'de>>(input: D) -> Result<worker::Mode, D::Error> {
+    use serde::de::IntoDeserializer;
+    worker::Mode::deserialize(String::deserialize(input)?.into_deserializer())
+}
+
+fn resolve_pool(ctl: &Control, token: &str, ids: &[Uuid]) -> Result<Vec<Endpoint>, Failure> {
+    if !(2..=MAX_ENDPOINTS).contains(&ids.len())
+        || ids.iter().enumerate().any(|(i, id)| ids[..i].contains(id))
+    {
+        return Err(Error::Invalid.into());
+    }
+    let endpoints = ids
+        .iter()
+        .map(|&id| ready(ctl, token, id, false))
+        .collect::<Result<Vec<_>, _>>()?;
+    waymesh_tunnel::validate_pool(&endpoints).map_err(|_| Error::Invalid)?;
+    Ok(endpoints)
+}
+
+async fn pool(
+    State(app): State<App>,
+    owner: Bearer,
+    Json(Pool { ids, mode }): Json<Pool>,
+) -> Reply {
+    let (_guard, (ids, endpoints)) = app
+        .exclusive(owner, move |ctl, token| {
+            let endpoints = resolve_pool(ctl, token, &ids)?;
+            Ok((ids, endpoints))
+        })
+        .await?;
+    launch(&app, ids, endpoints, mode).await
+}
+
+async fn launch(app: &App, ids: Vec<Uuid>, endpoints: Vec<Endpoint>, mode: worker::Mode) -> Reply {
+    app.vps.worker.idle().await?;
     if !waymesh_worker::available() {
         return Err(Failure::new(
             StatusCode::SERVICE_UNAVAILABLE,
             waymesh_worker::Error::Unavailable,
         ));
     }
-    app.vps.worker.idle().await?;
-    check_relay(&app, id, &endpoint).await?;
+    // Keep the original direct check for one channel. The pool must still
+    // start with a failed primary, so the worker probes all candidates.
+    if let [endpoint] = &endpoints[..] {
+        check_relay(app, ids[0], endpoint).await?;
+    }
     app.vps
         .worker
-        .start(id, move |shutdown, ready| {
-            waymesh_worker::run(endpoint, shutdown, ready)
+        .start(ids, mode, move |shutdown, ready, reports| {
+            waymesh_worker::run_pool(endpoints, mode.into(), shutdown, ready, reports)
         })
         .await?;
     ok()

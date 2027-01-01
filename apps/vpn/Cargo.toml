@@ -22,12 +22,15 @@ sha2 = "0.10"
 tokio.workspace = true
 uuid.workspace = true
 waymesh-access = { path = "../../crates/access" }
+waymesh-geo = { path = "../../crates/geo", features = ["desktop"] }
 waymesh-link = { path = "../../crates/link" }
 waymesh-policy = { path = "../../crates/policy" }
 waymesh-provision = { path = "../../crates/provision" }
+waymesh-tunnel = { path = "../../crates/tunnel" }
 waymesh-worker = { path = "../../crates/worker" }
 zeroize.workspace = true
 
 [dev-dependencies]
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }

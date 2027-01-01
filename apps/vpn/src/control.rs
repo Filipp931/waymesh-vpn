@@ -109,6 +109,10 @@ pub struct Archive {
 }
 
 impl Control {
+    pub fn geo_store(&self) -> waymesh_geo::GeoStore {
+        waymesh_geo::GeoStore::new(self.directory.join("geo"))
+    }
+
     // Missing files, interrupted setup and failed recovery must stay distinct.
     // Only an empty store can go through the ordinary owner bootstrap again.
     #[cfg(windows)]

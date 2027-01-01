@@ -214,6 +214,68 @@ async fn only_rollback_new_services_after_failed_probe() {
 }
 
 #[tokio::test]
+async fn deployment_retries_one_complete_check_before_rollback() {
+    use std::future::ready;
+    use waymesh_link::Error::{Config, Random, Tcp, Timeout, Udp};
+
+    for transient in [Tcp, Udp, Timeout] {
+        let mut attempts = [Err(transient), Ok(())].into_iter().enumerate();
+        let mut waited = None;
+        let outcome = verify_installation(
+            InstallStatus::Created,
+            || {
+                let (i, result) = attempts.next().unwrap();
+                ready((
+                    result,
+                    Some(Measurement {
+                        ms: i as u32,
+                        at: 123,
+                    }),
+                ))
+            },
+            |delay| {
+                waited = Some(delay);
+                ready(())
+            },
+            || async { panic!("recovered deployment removed") },
+        )
+        .await;
+        assert_eq!(waited, Some(Duration::from_secs(1)));
+        assert!(outcome.error.is_none());
+        assert_eq!(outcome.probe.unwrap().ms, 1);
+    }
+
+    // Neither attempt passed both transports. Do not mix their results.
+    for status in [InstallStatus::Created, InstallStatus::Unchanged] {
+        let mut attempts = [Udp, Tcp].into_iter();
+        let mut removed = false;
+        let outcome = verify_installation(
+            status,
+            || ready((Err(attempts.next().unwrap()), None)),
+            |_| ready(()),
+            || async {
+                removed = true;
+                Ok(())
+            },
+        )
+        .await;
+        assert!(outcome.error.unwrap().starts_with(&Tcp.to_string()));
+        assert_eq!(removed, status == InstallStatus::Created);
+    }
+    for fatal in [Config, Random] {
+        let mut error = Some(fatal);
+        let outcome = verify_installation(
+            InstallStatus::Unchanged,
+            || ready((Err(error.take().unwrap()), None)),
+            |_| async { panic!("non-network error retried") },
+            || async { panic!("existing service removed") },
+        )
+        .await;
+        assert!(outcome.error.is_some());
+    }
+}
+
+#[tokio::test]
 async fn losing_the_request_does_not_cancel_rollback() {
     let (begin, started) = oneshot::channel();
     let (finish, release) = oneshot::channel();
@@ -262,6 +324,186 @@ async fn bearer(secret: &SecretString) -> Bearer {
         .await
         .ok()
         .unwrap()
+}
+
+#[tokio::test]
+async fn lost_install_reply_stops_the_batch_and_requires_a_pinned_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("control");
+    let password = Uuid::new_v4().to_string();
+    Control::initialize(path.clone(), &password).unwrap();
+    let mut ctl = Control::open(path.clone()).unwrap();
+    let secret = login(&mut ctl, &password);
+    let app = App::new(ctl, None);
+    let (plan, target) = channels(3).split(true).ok().unwrap();
+    let id = plan[1].id;
+    let mut key = None;
+    let results = run_channels(
+        &app,
+        secret,
+        plan,
+        target,
+        Some(Instant::now() + Duration::from_secs(300)),
+        async |_, _, endpoint| match endpoint.port {
+            18000 => Deployment::installed(),
+            18001 => {
+                key = Some(endpoint.key.clone());
+                Deployment::refused(waymesh_provision::Error::Remote)
+            }
+            _ => panic!("batch continued after an ambiguous reply"),
+        },
+    )
+    .await
+    .ok()
+    .unwrap()
+    .0;
+    assert_eq!(results["results"][0]["status"], "ready");
+    assert_eq!(results["results"][1]["status"], "failed");
+    assert!(results["results"][2]["id"].is_null());
+    drop(app);
+
+    let mut ctl = Control::open(path).unwrap();
+    let secret = login(&mut ctl, &password);
+    let token = secret.expose_secret();
+    store::record_probe(&mut ctl.db, id, None, None).unwrap();
+    assert!(ready(&ctl, token, id, false).is_err());
+    let (mut plan, _) = channels(2).split(true).ok().unwrap();
+    let mut retry = plan.pop().unwrap();
+    let pin = retry.fingerprint.clone();
+    retry.fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode([43; 32]));
+    assert!(
+        ctl.vault
+            .prepare(&mut ctl.db, token, retry.clone())
+            .is_err()
+    );
+    retry.fingerprint = pin;
+    let (same_id, endpoint) = ctl.vault.prepare(&mut ctl.db, token, retry).unwrap();
+    assert_eq!(id, same_id);
+    assert!(endpoint.key.expose_secret() == key.unwrap().expose_secret());
+    let retained = verify(InstallStatus::Unchanged, Ok(()), || async {
+        panic!("existing service removed")
+    })
+    .await;
+    store::finish(&mut ctl.db, id, retained).unwrap();
+    assert!(ready(&ctl, token, id, false).is_ok());
+    assert_eq!(store::list(&ctl.db).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn removal_survives_lost_replies_and_interruption_without_authorizing_export() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("control");
+    let password = Uuid::new_v4().to_string();
+    Control::initialize(path.clone(), &password).unwrap();
+    let mut ctl = Control::open(path.clone()).unwrap();
+    let secret = login(&mut ctl, &password);
+    let (mut identity, _) = request().split().ok().unwrap();
+    identity.device = true;
+    let (id, endpoint) = ctl
+        .vault
+        .prepare(&mut ctl.db, secret.expose_secret(), identity)
+        .unwrap();
+    store::finish(&mut ctl.db, id, Deployment::installed()).unwrap();
+    assert!(store::finish_removal(&mut ctl.db, id, None).is_err());
+    let app = App::new(ctl, None);
+    let wrong = Remove {
+        id,
+        fingerprint: format!("SHA256:{}", STANDARD_NO_PAD.encode([43; 32])),
+        password: request().password,
+        private_key: None,
+    };
+    assert!(
+        remove(State(app.clone()), bearer(&secret).await, Json(wrong))
+            .await
+            .is_err()
+    );
+    assert!(
+        remove_relay(&app, Uuid::new_v4(), async {
+            panic!("command ran without a durable identity")
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        export(State(app.clone()), bearer(&secret).await, Json(Id { id }))
+            .await
+            .is_ok()
+    );
+
+    let result = remove_relay(&app, id, async {
+        let pending = app
+            .complete(move |ctl| store::get(&ctl.db, id))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(pending.status, "pending");
+        assert!(!pending.confirmed);
+        Err(waymesh_provision::Error::Timeout)
+    })
+    .await;
+    assert!(result.is_err());
+    let failed = app
+        .complete(move |ctl| store::get(&ctl.db, id))
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(failed.status, "failed");
+    assert_eq!(failed.public()["removal_pending"], true);
+    let token = secret.clone();
+    let mut retry = failed.identity.clone();
+    assert!(
+        app.complete(move |ctl| {
+            preflight(ctl, token.expose_secret(), std::slice::from_mut(&mut retry))
+        })
+        .await
+        .is_err()
+    );
+    let message = failed.error.unwrap();
+    assert!(message.contains(store::REMOVAL_WARNING));
+    assert!(message.contains("timed out"));
+    assert!(
+        export(State(app.clone()), bearer(&secret).await, Json(Id { id }))
+            .await
+            .is_err()
+    );
+
+    // A crash during a retry leaves the durable intent even if the command
+    // reached the VPS. Poll to that exact point without a timing assumption.
+    let (sent, started) = oneshot::channel();
+    tokio::select! {
+        _ = remove_relay(&app, id, async {
+            sent.send(()).unwrap();
+            std::future::pending().await
+        }) => panic!("unexpected confirmation"),
+        result = started => result.unwrap(),
+    }
+    drop(app);
+    let mut ctl = Control::open(path).unwrap();
+    let secret = login(&mut ctl, &password);
+    store::record_probe(&mut ctl.db, id, None, None).unwrap();
+    let pending = store::get(&ctl.db, id).unwrap();
+    assert_eq!(pending.error.as_deref(), Some(store::REMOVAL_WARNING));
+    assert_eq!(pending.public()["removal_pending"], true);
+    let retry = pending.identity.clone();
+    assert!(
+        ctl.vault
+            .prepare(&mut ctl.db, secret.expose_secret(), retry)
+            .is_err()
+    );
+    assert!(store::finish(&mut ctl.db, id, Deployment::installed()).is_err());
+    assert!(ready(&ctl, secret.expose_secret(), id, true).is_err());
+    let saved = ctl
+        .vault
+        .endpoint(secret.expose_secret(), &pending)
+        .unwrap();
+    assert!(saved.key.expose_secret() == endpoint.key.expose_secret());
+    let app = App::new(ctl, None);
+    assert!(remove_relay(&app, id, async { Ok(()) }).await.is_ok());
+    assert!(
+        app.complete(move |ctl| store::get(&ctl.db, id))
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -636,7 +878,8 @@ fn owner_and_device_keys_are_independent_durable_and_bound_to_their_roles() {
         .unwrap();
     assert!(restored_key.key.expose_secret() == device_endpoint.key.expose_secret());
     assert_eq!(restored_key.method, Method::ChaCha20Poly1305);
-    store::forget(&mut control.db, device_id).unwrap();
+    store::begin_removal(&mut control.db, device_id).unwrap();
+    store::finish_removal(&mut control.db, device_id, None).unwrap();
     assert!(store::get(&control.db, device_id).is_err());
     assert!(store::get(&control.db, id).is_ok());
 }
@@ -738,6 +981,139 @@ async fn probes_cannot_confirm_deployment_or_clear_legacy_cleanup_warnings() {
 }
 
 #[tokio::test]
+async fn pool_resolves_only_ready_confirmed_desktop_installations_in_request_order() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("control");
+    let password = Uuid::new_v4().to_string();
+    Control::initialize(path.clone(), &password).unwrap();
+    let mut ctl = Control::open(path).unwrap();
+    let secret = login(&mut ctl, &password);
+    let token = secret.expose_secret();
+    let mut ids = Vec::new();
+    let mut keys = Vec::new();
+    for offset in 0..=MAX_ENDPOINTS {
+        let mut input = request();
+        input.port += offset as u16;
+        input.method = Method::ALL[offset % 3];
+        input.device = offset == MAX_ENDPOINTS;
+        let (identity, _) = input.split().ok().unwrap();
+        let (id, endpoint) = ctl.vault.prepare(&mut ctl.db, token, identity).unwrap();
+        if let Some(first) = ids.first() {
+            assert!(resolve_pool(&ctl, token, &[*first, id]).is_err());
+        }
+        store::finish(&mut ctl.db, id, Deployment::installed()).unwrap();
+        ids.push(id);
+        keys.push(endpoint.key);
+    }
+    let device = ids.pop().unwrap();
+    for bad in [
+        vec![],
+        vec![ids[0]],
+        vec![ids[0], ids[0]],
+        vec![ids[0], device],
+        vec![ids[0], Uuid::new_v4()],
+        vec![Uuid::nil(); MAX_ENDPOINTS + 1],
+    ] {
+        assert!(resolve_pool(&ctl, token, &bad).is_err());
+    }
+    assert!(resolve_pool(&ctl, "invalid", &ids).is_err());
+    ids.reverse();
+    let resolved = resolve_pool(&ctl, token, &ids).ok().unwrap();
+    for (index, endpoint) in resolved.iter().rev().enumerate() {
+        assert_eq!(endpoint.port, request().port + index as u16);
+        assert_eq!(endpoint.method, Method::ALL[index % 3]);
+        assert!(endpoint.key.expose_secret() == keys[index].expose_secret());
+    }
+    let last = ids[MAX_ENDPOINTS - 1];
+    store::record_probe(&mut ctl.db, last, Some("failed".into()), None).unwrap();
+    assert!(resolve_pool(&ctl, token, &ids).is_err());
+    store::begin_removal(&mut ctl.db, last).unwrap();
+    store::record_probe(&mut ctl.db, last, None, None).unwrap();
+    assert!(resolve_pool(&ctl, token, &ids).is_err());
+    let app = App::new(ctl, None);
+    let valid = ids[..2].to_vec();
+    assert!(!waymesh_worker::available());
+    let before = state(State(app.clone()), bearer(&secret).await)
+        .await
+        .ok()
+        .unwrap()
+        .0;
+    let result = pool(
+        State(app.clone()),
+        bearer(&secret).await,
+        Json(Pool {
+            ids: valid.clone(),
+            mode: worker::Mode::Priority,
+        }),
+    )
+    .await;
+    use axum::response::IntoResponse;
+    assert_eq!(
+        result.into_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let active = valid[0];
+    let backup = valid[1];
+    assert!(
+        app.vps
+            .worker
+            .start(
+                valid.clone(),
+                worker::Mode::Priority,
+                |shutdown, ready, reports| async move {
+                    reports.send_replace(Some(waymesh_tunnel::PoolStatus {
+                        active: Some(1),
+                        healthy_mask: 2,
+                        latency_ms: Some(42),
+                        switches: 0,
+                    }));
+                    ready.send(()).unwrap();
+                    shutdown.await.unwrap();
+                    Ok(())
+                }
+            )
+            .await
+            .is_ok()
+    );
+    let during = state(State(app.clone()), bearer(&secret).await)
+        .await
+        .ok()
+        .unwrap()
+        .0;
+    assert_eq!(during["connection"], "connected");
+    assert_eq!(during["active_id"], json!(active));
+    assert_eq!(during["pool"]["active_id"], json!(backup));
+    assert_eq!(
+        during["pool"]["channels"],
+        json!([
+            {"id":active,"healthy":false}, {"id":backup,"healthy":true},
+        ])
+    );
+    assert_eq!(during["pool"]["mode"], "priority");
+    assert!(during["pool"]["checked_at"].is_i64());
+    assert_eq!(during["pool"]["latency_ms"], 42);
+    assert_eq!(during["installations"], before["installations"]);
+    for key in keys {
+        assert!(!during.to_string().contains(key.expose_secret()));
+    }
+    let another = pool(
+        State(app.clone()),
+        bearer(&secret).await,
+        Json(Pool {
+            ids: valid,
+            mode: worker::Mode::Quality,
+        }),
+    )
+    .await;
+    assert_eq!(another.into_response().status(), StatusCode::CONFLICT);
+    assert!(
+        disconnect(State(app), bearer(&secret).await, Json(Id { id: active }))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
 async fn active_tunnel_blocks_discovery_and_preserves_every_saved_probe_result() {
     use axum::response::IntoResponse;
 
@@ -783,11 +1159,21 @@ async fn active_tunnel_blocks_discovery_and_preserves_every_saved_probe_result()
     assert!(
         app.vps
             .worker
-            .start(active, |shutdown, ready| async move {
-                ready.send(()).unwrap();
-                shutdown.await.unwrap();
-                Ok(())
-            })
+            .start(
+                vec![active],
+                worker::Mode::Priority,
+                |shutdown, ready, reports| async move {
+                    reports.send_replace(Some(waymesh_tunnel::PoolStatus {
+                        active: Some(0),
+                        healthy_mask: 1,
+                        latency_ms: Some(2),
+                        switches: 0,
+                    }));
+                    ready.send(()).unwrap();
+                    shutdown.await.unwrap();
+                    Ok(())
+                }
+            )
             .await
             .is_ok()
     );

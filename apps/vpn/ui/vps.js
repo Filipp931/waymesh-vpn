@@ -3,22 +3,45 @@
 const vpnPage=(()=>{
  let snapshot,flow,operation='',failure='',offline=false,stopping=false,poll,sequence=0;
  let query='',filter='all',offset=0,outcome,checking;
+ let members=[],mode='quality',eventNotice='';
+ const poolLimit=6;
  const pageSize=8;
  const methods=['2022-blake3-aes-256-gcm','2022-blake3-aes-128-gcm','2022-blake3-chacha20-poly1305'];
  const names=['AES-256-GCM','AES-128-GCM','ChaCha20-Poly1305'];
  const method=r=>r.method??methods[0];
  const cipher=r=>names[methods.indexOf(method(r))]||esc(method(r));
  const visible=()=>session&&state&&page==='vpn'&&!isGuest();
- const paint=()=>{if(visible())render()};
+ // Health checks update even while the owner is reading the event log or
+ // searching saved channels. Preserve keyboard focus across those renders.
+ function paint(){
+  if(!visible())return;
+  const field=document.activeElement,log=$('#vpn-events');
+  const scroll=log?.querySelector('ol').scrollTop;
+  render();
+  if(log?.open&&$('#vpn-events')){
+   $('#vpn-events').open=true;
+   $('#vpn-events ol').scrollTop=scroll;
+  }
+  const {action,value}=field.dataset;
+  const next=field.id?document.getElementById(field.id):action?
+   $(`[data-action="${CSS.escape(action)}"][data-value="${CSS.escape(value)}"]`):null;
+  next?.focus({preventScroll:true});
+  if(next?.type==='search')next.setSelectionRange(field.selectionStart,field.selectionEnd);
+ }
  const locked=()=>offline||operation||snapshot?.busy||stopping;
  const disabled=condition=>condition?'disabled':'';
  const installation=id=>snapshot?.installations.find(item=>item.id===id);
  const endpoint=r=>esc(r.server)+':'+esc(r.port);
  const role=device=>device?t('Phone or Mac','Телефон или Mac'):t('This PC','Этот ПК');
  const canConnect=r=>!r.device&&snapshot.worker_available;
+ const eligible=r=>r?.device===false&&r.status==='ready'&&snapshot.worker_available;
+ // The session handle is stable. Only the worker identifies the live path.
+ const currentId=()=>offline||snapshot?.connection!=='connected'?null:
+  snapshot.pool?snapshot.pool.active_id:snapshot.active_id;
  const status=()=>({
   disconnected:t('VPN disconnected','VPN отключён'),connecting:t('Connecting…','Подключение…'),
   connected:t('VPN connected','VPN подключён'),disconnecting:t('Disconnecting…','Отключение…'),
+  outage:t('Waiting for VPN recovery','Ожидаем восстановления VPN'),
   failed:t('Tunnel failed','Ошибка туннеля')
  });
  const progress=()=>({
@@ -35,10 +58,11 @@ const vpnPage=(()=>{
  function reset(){
   clearTimeout(poll);sequence++;
   query='';filter='all';offset=0;outcome=checking=null;
+  members=[];mode='quality';clearEventNotice();
   snapshot=flow=null;operation=failure='';offline=stopping=false;
  }
  function leave(){
-  clearTimeout(poll);flow=checking=null;
+  clearTimeout(poll);flow=checking=null;clearEventNotice();
  }
  async function start(){
   reset();
@@ -55,8 +79,18 @@ const vpnPage=(()=>{
   try{
    const next=await api('vps');
    if(ticket!==sequence)return;
+   // Preserve the last disconnect handle if the status response is incomplete.
+   if(!Array.isArray(next?.installations)||!Object.hasOwn(status(),next.connection)||
+    next.pool&&(!Array.isArray(next.pool.channels)||!Array.isArray(next.pool.history)))throw Error();
    const changed=offline||JSON.stringify(next)!==JSON.stringify(snapshot);
+   const previous=snapshot?.pool?.history[0];
    snapshot=next;offline=false;
+   members=members.filter(id=>eligible(installation(id)));
+   const event=next.pool?.history[0];
+   if(visible()&&event&&eventReason(event)!=='selected'&&JSON.stringify(event)!==JSON.stringify(previous)){
+    eventNotice=eventLabel(eventReason(event));
+    notify(eventNotice);
+   }
    if(changed)paint();
   }catch{
    if(ticket!==sequence)return;
@@ -66,21 +100,37 @@ const vpnPage=(()=>{
  }
 
  function header(){
-  const active=snapshot?.active_id,record=installation(active);
+  const active=snapshot?.active_id,record=installation(currentId());
   const title=offline||!snapshot?t('Status unavailable','Статус недоступен'):status()[snapshot.connection];
-  const connected=!offline&&snapshot?.connection==='connected';
+  const connected=!offline&&snapshot?.connection==='connected',outage=!offline&&snapshot?.connection==='outage';
   const detail=active?t('Keep the console open. Signing out leaves the tunnel running.','Оставьте консоль открытой. Выход из аккаунта не остановит туннель.'):
    t('Windows tunnel · Independent of the route simulator','Туннель Windows · Работает независимо от симулятора маршрутов');
-  return `<header class="card pad lead row ${connected?'tunnel-on':''}">
-   <div class="tile">${icon(connected?'shield':'device',26)}</div>
+  const wait=snapshot?.pool?.history[0]?.reason==='stale'?
+   t('The worker has stopped reporting. Waiting for fresh status.','Нет свежих данных от туннеля. Ожидаем обновления статуса.'):
+   snapshot?.pool?t('All channels are down. Retrying automatically.','Все каналы недоступны. Проверяем их повторно.'):
+   t('Channel unavailable or status overdue. Waiting for an update.','Канал недоступен или статус устарел. Ожидаем обновления.');
+  return `<header class="card pad lead row ${connected?'tunnel-on':outage?'tunnel-wait':''}">
+   <div class="tile">${icon(connected?'shield':outage?'pulse':'device',26)}</div>
    <div class="grow stack tight"><h1 role="status">${title}</h1>
-   <p>${record?`<b>${endpoint(record)}</b> · `:''}${detail}</p></div>
+   ${outage?`<p class="error" role="alert">${wait} ${t('Tunnel restrictions remain until you disconnect.','Ограничения туннеля действуют до отключения VPN.')}</p>`:
+    `<p>${record?`<b>${endpoint(record)}</b> · `:''}${detail}</p>`}</div>
    ${ib('vpn-refresh',t('Refresh status','Обновить статус'),'refresh')}
    ${active?btn('vpn-disconnect',t('Disconnect','Отключить'),'','danger',active,
     disabled(stopping||snapshot.connection==='disconnecting')):''}
   </header>`;
  }
+ function clearEventNotice(){
+  if(eventNotice&&$('#notice').textContent===eventNotice)$('#notice').textContent='';
+  eventNotice='';
+ }
  function view(){
+  // Keep the brief announcement in the selected locale across a re-render.
+  const latest=snapshot?.pool?.history[0];
+  if(!latest||offline||snapshot.connection==='disconnecting')clearEventNotice();
+  else if(eventNotice&&$('#notice').textContent===eventNotice){
+   const label=eventLabel(eventReason(latest));
+   if(label!==eventNotice)$('#notice').textContent=eventNotice=label;
+  }
   const progressText=stopping?t('Waiting for the tunnel to stop…','Ожидаем остановки туннеля…'):
    progress()[operation]||(snapshot?.busy?t('Server operation in progress…','Выполняется операция на сервере…'):'');
   let body='';
@@ -93,7 +143,11 @@ const vpnPage=(()=>{
    if((setup||flow?.remove)&&!active_id&&!operation){
     flow??=newFlow(!worker_available);
     body+=wizard();
-   }else if(installations.length)body+=channelList();
+   }else if(installations.length){
+    if(snapshot.pool)body+=livePool(snapshot.pool);
+    else if(!active_id&&worker_available)body+=poolSetup(installations.filter(eligible));
+    body+=channelList();
+   }
   }
   return `<section class="stack vpn">${header()}
    ${progressText?`<div class="row work" role="status">${icon('refresh')}${progressText}
@@ -103,8 +157,137 @@ const vpnPage=(()=>{
    ${results()}${body}</section>`;
  }
 
+ function modeNames(){
+  return {
+   quality:t('Quality','Качество'),priority:t('Priority','Приоритет'),round_robin:t('Rotation','Ротация')
+  };
+ }
+ function changeNote(){
+  return t('Only new connections switch channels. Existing ones may break.',
+   'На другой канал переходят только новые соединения. Текущие могут оборваться.');
+ }
+ function poolSetup(choices){
+  if(choices.length<2)return '';
+  const remaining=choices.filter(r=>!members.includes(r.id));
+  const selected=members.map(installation);
+  const full=members.length===poolLimit;
+  const hint={
+   quality:t('Switch when a channel stays at least 20 ms and 20% faster for three checks.',
+    'Переключаться после трёх проверок подряд с выигрышем от 20 мс и 20% по времени отклика.'),
+   priority:t('Use the first available channel in this list. Return to a higher one after three successful checks.',
+    'Выбирать первый доступный канал сверху вниз. Возвращаться к более приоритетному после трёх успешных проверок.'),
+   round_robin:t('Rotate through available channels at intervals of at least 60 seconds. Failures trigger an earlier switch.',
+    'Менять доступные каналы по очереди не чаще раза в 60 секунд. При отказе переключаться раньше.')
+  };
+  const sameHost=selected.length>1&&selected.every(r=>selected[0].server===r.server);
+  const add=full?t('Limit reached','Достигнут лимит'):remaining.length?
+   t('Add a verified channel','Добавить проверенный канал'):t('All eligible channels added','Все подходящие каналы добавлены');
+  return `<section class="card boardtop stack pool" aria-labelledby="pool-heading">
+   <div class="split">
+    <h2 class="row" id="pool-heading">${icon('mesh',21)}${t('Channel pool','Пул каналов')} <span class="counter" role="status">${members.length} / ${poolLimit}</span></h2>
+    <div class="switch" role="group" aria-label="${t('Switching mode','Режим переключения')}">
+     ${Object.entries(modeNames()).map(([value,label])=>choice('pool-mode',value,label,mode===value)).join('')}
+    </div>
+   </div>
+   <div class="pool-setup">
+    <div class="stack tight">
+     <label>${t('Choose 2–6 channels for this PC','Выберите 2–6 каналов для этого ПК')}
+      <select id="vpn-pool-add" ${disabled(locked()||full||!remaining.length)}>
+       <option value="">${add}</option>
+       ${remaining.map(r=>`<option value="${esc(r.id)}">${endpoint(r)} · ${cipher(r)}</option>`).join('')}
+      </select>
+     </label>
+     ${selected.map((r,i)=>{
+      const name=' '+r.server+':'+r.port;
+      return `<div class="pool-member row" data-member="${esc(r.id)}">
+       <span class="counter">${i+1}</span><b class="grow">${endpoint(r)}</b>
+       <small>${cipher(r)}</small>
+       ${ib('vpn-pool-up',t('Move up','Переместить выше')+name,'up',r.id,locked()||i===0)}
+       ${ib('vpn-pool-down',t('Move down','Переместить ниже')+name,'down',r.id,locked()||i===members.length-1)}
+       ${ib('vpn-pool-drop',t('Remove from pool','Убрать из пула')+name,'close',r.id,locked())}
+      </div>`;
+     }).join('')}
+     ${sameHost?`<small>${t('All channels share one VPS. Add another VPS to cover a host failure.',
+      'Все каналы на одном VPS. Для защиты от сбоя сервера добавьте другой VPS.')}</small>`:''}
+    </div>
+    <div class="stack tight">
+     <b role="status">${hint[mode]}</b>
+     <p>${changeNote()}</p>
+     <div class="split">
+      <small>${t('Approve the Windows prompt to start.','Подтвердите запуск в окне Windows.')}</small>
+      ${btn('vpn-pool-connect',t('Connect pool','Подключить пул'),'shield','primary','',disabled(locked()||members.length<2))}
+     </div>
+    </div>
+   </div>
+  </section>`;
+ }
+ function eventReason(event){
+  return event.reason==='selected'&&snapshot.pool.mode==='priority'&&event.to_id!==snapshot.active_id?
+   'backup':event.reason;
+ }
+ function eventLabel(reason){
+  return ({
+   selected:t('Channel selected','Канал выбран'),
+   backup:t('Started on a backup','Подключён резервный канал'),
+   failover:t('Switched to a backup','Переход на резервный канал'),
+   quality:t('Switched to a faster channel','Переход на более быстрый канал'),
+   priority:t('Returned to a higher priority','Возврат к приоритетному каналу'),
+   round_robin:t('Scheduled rotation','Плановая ротация'),
+   outage:t('All channels down','Все каналы недоступны'),
+   recovered:t('VPN recovered','VPN восстановлен'),
+   degraded:t('Backup lost','Потерян резервный канал'),
+   restored:t('Backup restored','Резервный канал восстановлен'),
+   stale:t('Status overdue','Статус устарел')
+  })[reason]||t('Status changed','Статус изменился');
+ }
+ function eventRow(event){
+  const {at,from_id,to_id}=event,reason=eventReason(event);
+  const lost=['outage','degraded','stale'].includes(reason);
+  const route=from_id===to_id&&reason!=='selected'?[]:[from_id,to_id].map(installation).filter(Boolean);
+  return `<div class="row">
+   <b class="row ${lost?'error':'accent'}">${icon(lost?'pulse':'refresh',16)}${eventLabel(reason)}</b>
+   <span class="grow">${route.map(endpoint).join(' → ')}</span>
+   <small>${at==null?'':esc(dateTime(at))}</small>
+  </div>`;
+ }
+ function poolState(channel){
+  if(offline||snapshot.connection==='disconnecting')return '';
+  if(channel.healthy==null)return `<span class="muted">${snapshot.connection==='connecting'?
+   t('Checking…','Проверяем…'):t('No recent data','Нет свежих данных')}</span>`;
+  if(!channel.healthy)return `<b class="error">${t('Unavailable','Недоступен')}</b>`;
+  return channel.id===currentId()?`<b class="accent">${t('Active','Активный')}</b>`:
+   `<b>${t('Standby','В резерве')}</b>`;
+ }
+ function livePool(pool){
+  const {channels,switches,latency_ms,checked_at,history}=pool;
+  const known=!offline&&channels.every(c=>c.healthy!=null)&&snapshot.connection!=='disconnecting';
+  return `<section class="card boardtop stack pool" aria-labelledby="pool-heading">
+   <div class="split">
+    <h2 class="row" id="pool-heading">${icon('mesh',21)}${t('Channel pool','Пул каналов')} · ${modeNames()[pool.mode]}</h2>
+    <div class="row">${known?`<span>${t('Available','Доступно')} <b>${channels.filter(c=>c.healthy).length} / ${channels.length}</b></span>`:''}
+     <span>${t('Switches','Переключений')} <b>${esc(switches)}</b></span></div>
+   </div>
+   <div class="pool-paths">${channels.map((c,i)=>{
+    const r=installation(c.id),active=c.id===currentId();
+    return `<div class="stack tight pool-path ${active?'live':''}" data-path="${esc(c.id)}">
+     <div class="row"><span class="counter">${i+1}</span><b>${r?endpoint(r):'—'}</b></div>
+     <div class="split">${poolState(c)}
+      ${active&&latency_ms!=null?`<span class="row accent">${icon('pulse',15)} TCP + UDP · ${esc(latency_ms)} ${t('ms','мс')}</span>`:''}
+     </div>
+    </div>`;
+   }).join('')}</div>
+   ${!offline&&snapshot.connection!=='disconnecting'&&history.length?`<div class="pool-event" role="status">${eventRow(history[0])}</div>`:''}
+   <div class="split">
+    ${history.length?`<details id="vpn-events"><summary id="vpn-events-title">${t('Event log','История событий')} · ${history.length}</summary>
+     <ol>${history.map(event=>`<li>${eventRow(event)}</li>`).join('')}</ol></details>`:''}
+    ${checked_at==null?'':`<small>${t('Last report','Последний отчёт')} · ${esc(dateTime(checked_at))}</small>`}
+   </div>
+   <small>${changeNote()}</small>
+  </section>`;
+ }
  function verification(r){
-  const summary=r.status==='ready'?`<span class="badge">${icon('check',14)}${t('TCP and UDP verified','TCP и UDP проверены')}</span>`:
+  const summary=r.removal_pending?`<b class="error">${t('Removal unconfirmed','Удаление не подтверждено')}</b>`:
+   r.status==='ready'?`<span class="badge">${icon('check',14)}${t('TCP and UDP verified','TCP и UDP проверены')}</span>`:
    r.status==='failed'?`<b class="error">${t('Check failed','Ошибка проверки')}</b>`:
    `<span class="muted">${t('Pending verification','Ожидает проверки')}</span>`;
   const duration=r.probe_ms==null?'':`${esc(r.probe_ms)} ${t('ms','мс')} · `;
@@ -113,17 +296,21 @@ const vpnPage=(()=>{
    ${r.error?`<p class="error">${esc(r.error)}</p>`:''}</div>`;
  }
  function card(r){
-  const ready=r.status==='ready',active=!!snapshot.active_id,current=r.id===snapshot.active_id;
+  const ready=r.status==='ready',active=!!snapshot.active_id,current=r.id===currentId();
+  const member=snapshot.pool?.channels.find(c=>c.id===r.id);
+  const outage=!offline&&r.id===snapshot.active_id&&snapshot.connection==='outage';
   const action=(name,label,pic,style='',block=false)=>btn('vpn-'+name,label,pic,style,r.id,disabled(locked()||block));
   return `<article class="relay ${current?'current':''}" data-relay="${esc(r.id)}">
    <div class="stack tight"><h3>${endpoint(r)}</h3><small>${role(r.device)} · SSH ${esc(r.ssh_port)}</small>
     ${snapshot.relay_available?action('another',t('Add to this VPS','Добавить на этот VPS'),'plus','more',active):''}</div>
    <div class="stack tight"><b>Shadowsocks 2022</b><span>${cipher(r)}</span><small>TCP + UDP</small></div>
-   <div class="stack tight">${current&&!offline?`<b class="accent">${status()[snapshot.connection]}</b>`:''}${verification(r)}</div>
+   <div class="stack tight">${member?poolState(member):outage?
+    `<b class="error">${status().outage}</b>`:
+    (current?`<b class="accent">${status()[snapshot.connection]}</b>`:'')+verification(r)}</div>
    <div class="row actions">
     ${ready&&canConnect(r)&&!active?action('connect',t('Connect','Подключить'),'shield','primary'):''}
     ${ready&&r.device&&methods.includes(method(r))?action('profile',t('Get profile','Получить профиль'),'down','primary'):''}
-    ${!ready&&snapshot.relay_available?action('retry',t('Retry installation','Повторить установку'),'refresh','',active):''}
+    ${!ready&&!r.removal_pending&&snapshot.relay_available?action('retry',t('Retry installation','Повторить установку'),'refresh','',active):''}
     ${action('probe',t('Check','Проверить'),'pulse','',active)}
     ${action('remove',t('Remove','Удалить'),'','danger',active)}
    </div>
@@ -140,7 +327,7 @@ const vpnPage=(()=>{
   const servers=new Set(installations.map(r=>r.server)).size;
   return `<div class="split">
    <div class="stack tight"><h2>${t('Channels','Каналы')} <span class="counter">${installations.length}</span></h2>
-    <p>${t('Verified','Проверено')} ${ready} / ${installations.length} · VPS ${servers}</p></div>
+    <p>${snapshot.pool?t('Verified at setup or last check','Проверены при установке или вручную'):t('Verified','Проверено')} ${ready} / ${installations.length} · VPS ${servers}</p></div>
    <div class="row">
     ${btn('vpn-all',t('Check all','Проверить все')+` (${installations.length})`,'pulse','','',disabled(locked()||active_id))}
     ${relay_available?btn('vpn-advanced',t('Advanced setup','Расширенная настройка'),'server','','',disabled(locked()||active_id)):''}
@@ -292,6 +479,9 @@ const vpnPage=(()=>{
 
 
  // Never place the SSH credential in the view model.
+ document.addEventListener('change',event=>{
+  if(event.target.id==='vpn-pool-add'&&!busy&&!modal.open)action('vpn-pool-add',event.target.value);
+ });
  document.addEventListener('input',event=>{
   const field=event.target;
   if(field.id==='vpn-search'||field.id==='vpn-filter'){
@@ -417,7 +607,10 @@ const vpnPage=(()=>{
    const request=api('vps/'+name,target);
    delete target.password;delete target.private_key;
    const result=await request;
-   if(batch)outcome={server,results:result.results};
+   if(batch){
+    if(!Array.isArray(result?.results)||result.results.length!==channels.length)throw new TypeError();
+    outcome={server,results:result.results};
+   }
    const selected=batch?result.results.find(r=>r.id&&r.status==='ready'):result;
    if(!remove){
     filter='all';query='';
@@ -464,6 +657,37 @@ const vpnPage=(()=>{
   if(locked()||!snapshot)return;
   const r=installation(id);
   switch(name){
+   case 'vpn-pool-mode':
+    if(snapshot.active_id||!Object.hasOwn(modeNames(),id))return;
+    mode=id;break;
+   case 'vpn-pool-add':
+    if(snapshot.active_id||!eligible(r)||members.length>=poolLimit||members.includes(id))return;
+    members.push(id);break;
+   case 'vpn-pool-drop':case 'vpn-pool-up':case 'vpn-pool-down':{
+    const index=members.indexOf(id);
+    if(snapshot.active_id||index===-1)return;
+    if(name==='vpn-pool-drop')members.splice(index,1);
+    else{
+     const to=index+(name==='vpn-pool-up'?-1:1);
+     if(to<0||to>=members.length)return;
+     [members[index],members[to]]=[members[to],members[index]];
+    }
+    paint();
+    if(document.activeElement===document.body){
+     const next=name==='vpn-pool-drop'?$('#vpn-pool-add'):
+      $(`[data-member="${CSS.escape(id)}"] button:enabled`);
+     next?.focus();
+    }
+    return;
+   }
+   case 'vpn-pool-connect':{
+    if(snapshot.active_id||members.length<2||members.length>poolLimit||
+     members.some(id=>!eligible(installation(id))))return;
+    const ids=members.slice();
+    outcome=null;
+    run('connect',()=>api('vps/pool',{ids,mode}));
+    return;
+   }
    case 'vpn-add':case 'vpn-advanced':case 'vpn-another':
     if(snapshot.active_id||!snapshot.relay_available)return;
     outcome=null;
@@ -499,7 +723,7 @@ const vpnPage=(()=>{
     closeModal();run('export',()=>download(r));return;
    }
    case 'vpn-retry':case 'vpn-remove':
-    if(r&&!snapshot.active_id)discover({...r,remove:name==='vpn-remove'});
+    if(r&&!snapshot.active_id&&(!r.removal_pending||name==='vpn-remove'))discover({...r,remove:name==='vpn-remove'});
     return;
    case 'vpn-probe':
     if(r&&!snapshot.active_id)run('probe',async()=>{

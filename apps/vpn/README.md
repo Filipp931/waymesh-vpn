@@ -33,7 +33,7 @@ The local owner API reports available features in `GET /api/vps`. For deployment
 
 1. Use a dedicated Debian 12+ or Ubuntu 24.04+ x86-64 host with systemd. Follow the [VPS prerequisites](../../crates/provision/README.md). Allow inbound TCP and UDP on a free port from 1024 through 65535 distinct from the SSH port. The installer leaves firewall rules unchanged.
 2. Discover the SSH host key using the public IPv4 address and SSH port. Setup rejects private, CGNAT and local addresses, the tunnel subnet `198.18.237.0/30`, DNS address `1.1.1.1` and probe address `192.0.2.1`. Compare the SHA256 fingerprint with the one in a separately trusted provider console. Stop on a mismatch. After verification, supply one root login method for this operation, either a password or an unencrypted SSH key.
-3. Use a dedicated installation for the desktop. The console stores a UUID and an encrypted relay key before uploading the service. It verifies authenticated TCP and UDP from this computer. Successful verification establishes relay reachability only. If verification fails, the console attempts to remove only a service created by this request.
+3. Use a dedicated installation for the desktop. The console stores a UUID and an encrypted relay key before uploading the service. After installation it checks authenticated TCP and UDP from this computer. If either transport fails or the check times out, it waits one second and retries both together once. Both must pass in the same attempt. The displayed duration covers the last attempt. Successful verification establishes relay reachability only. If verification fails, the console attempts to remove only a service created by this request.
 4. Choose **Install & connect** for a new desktop or **Connect** for a verified one. Confirm the Windows elevation prompt. The connection is reported as active only after the worker signals readiness. Keep the console running. Closing the browser tab or signing out leaves the tunnel running. Disconnect and wait for confirmation before exiting the console, checking any relay or changing installations. While a worker is active, discovery and direct probes return HTTP 409 and leave saved results intact. Starting the console never automatically activates the worker.
 5. To add a mobile device, install another relay on its own port with `device` set to true. Export that profile and transfer it privately to the intended client. The exported JSON contains a bearer secret. Keep it out of shared folders, backups without encryption, messages and URLs. Remove temporary copies after import. A copied key grants the same access until the corresponding service is removed.
 
@@ -49,7 +49,21 @@ Use **Check all** to check saved channels one at a time after disconnecting. The
 
 **Recovery and removal.** If the browser loses contact, sign back in and inspect status before retrying. A new check can recover a verified installation after a network failure. For a pending or unconfirmed installation, checks update timing only. They cannot clear a deployment warning or enable connection or profile export. If cleanup is unconfirmed, inspect the [scoped service and files](../../crates/provision/README.md#ownership-and-recovery) before retrying. Retry installation with the same address, ports, method, verified fingerprint and device choice to reuse the existing UUID and key. Changes to a pinned identity require separate review.
 
-Disconnect leaves the VPS intact. Remove requires a fresh SSH login and the original fingerprint. It targets the selected installation UUID and forgets the local key after confirmed removal.
+**Disconnect** leaves the VPS intact. **Remove** requires a fresh SSH login and the original fingerprint. After login, the console marks the installation pending before sending the removal command for that UUID. It forgets the local key only after confirmed removal. If the SSH reply is lost or the console stops before saving the result, the warning and encrypted key remain. While `removal_pending` is true, the console blocks reinstallation on that port to prevent reactivating a key being revoked. Inspect the VPS and retry **Remove** with fresh credentials. An already absent installation counts as successful removal. A subsequent installation gets a fresh UUID and key.
+
+### Channel pool
+
+On **VPN**, choose 2–6 verified **This PC** channels under **Channel pool**. The panel appears when this build supports Windows connections and at least two channels qualify. Use different VPS for host redundancy. Separate ports on a single VPS share that host and its network. The arrows change the order. The × beside a selected channel removes it from the pool only.
+
+- **Quality** starts with the fastest successful TCP and UDP check. A challenger needs a lead of at least 20 ms and 20% for three consecutive checks to replace a working channel.
+- **Priority** prefers the first available channel from the top. A higher priority channel must win three consecutive checks before the tunnel returns to it.
+- **Rotation** periodically picks the next healthy channel in order, at least 60 seconds after the last selection. A failure can trigger an earlier switch in any mode.
+
+Choose **Connect pool** and approve the Windows prompt. Only one channel is active at a time. A switch affects new TCP connections and UDP associations. Existing traffic may stall or break. Rotation cannot combine bandwidth or guarantee even distribution. To use one channel alone, choose **Connect** beside it.
+
+The active channel, available count, switch count and last report come from the worker. The duration on the active channel measures the direct TCP and UDP check. Standbys still need a tunnel check when selected. The latest event stays visible. Open **Event log** for up to 20 recent changes, including fallback and recovery. The selection in the browser is temporary. Refreshing status never starts a tunnel.
+
+If every channel fails during startup, check the error and wait for cleanup. If they fail after activation, the worker keeps the tunnel restrictions and retries. **Waiting for VPN recovery** also appears after 120 seconds without a report. In that case the active channel and health are unknown. Use **Disconnect** to stop the session and wait for confirmation before changing servers. See [Windows tunnel behavior and limits](../../crates/tunnel/README.md#live-channel-selection).
 
 ## Try the policy and access flow
 
@@ -59,6 +73,16 @@ Disconnect leaves the VPS intact. Remove requires a fresh SSH login and the orig
 4. Review the submitted device before approving it. The model and OS are self-reported. The signature proves possession of a device key. Verify the requester independently. A fresh device proof reads current membership after an approval or move. Revocation blocks subsequent profile requests.
 
 The guest profile contains membership and revision metadata. Approval does not issue a relay credential. Revocation in Access has no effect on separately exported relay keys or existing tunnels.
+
+### GeoRU
+
+Open **Routes → GeoRU**. RU describes the registered country in the RIPE NCC IPv4 allocation data. It cannot establish physical location. Enter a numeric IP, a port and TCP or UDP to preview a route. The destination goes only to the loopback owner API. The preview performs no DNS lookup or connection attempt. It reserves saved relay addresses and applies the tunnel library's [preview rules](../../crates/tunnel/README.md). **This does not enable direct routing on the live tunnel or change Windows filters.**
+
+**Update GeoRU** checks the RIPE NCC publication and its APNIC mirror over HTTPS. The last verified copy remains available if a check fails. The release expires 72 hours after publication, even after a successful recheck. An absent, invalid or expired copy cannot qualify an IP for a direct route. The private `geo/` cache lives outside the backup. A restore starts without it.
+
+- Double-clicking on Windows enables daily checks by default. Set the environment variable `WAYMESH_GEORU_MANUAL=1` before launch to disable them. The checkbox changes the running console until it closes. Turning it off leaves an already accepted check running.
+- `vpn serve` starts in manual mode. For automatic checks, use `vpn serve --auto-georu`. For an optional Windows Task Scheduler task at user sign-in, select your verified `vpn.exe` and use `serve --auto-georu` as its arguments under the same regular user, without elevation. Initialize the owner first. Do not start a second console for that directory.
+- Automatic mode checks on startup when data is missing, expired or last checked at least 24 hours ago. It checks again after 24 hours or at expiry, whichever comes first. Failures retry after five minutes, doubling up to six hours. Manual updates bypass this delay. Concurrent requests share one update. Checks run while the console process stays open, even after closing the tab.
 
 ### Outages & versions
 
@@ -82,17 +106,23 @@ The additional listener permits the UI and only three JSON POST endpoints. Both 
 
 ## HTTP contract
 
-Use JSON POST bodies except for `GET /api/state` and `GET /api/vps`. The console rejects query strings, unexpected Host or Origin headers, cross-site API requests and malformed bodies. Sign in with `POST /api/login` and `{"password":"…"}`. Keep the returned token in memory and send `Authorization: Bearer <token>` for owner requests. Sessions last up to 12 hours. One password check runs at a time and five failed attempts trigger the access store cooldown. Login and guest requests are capped at 8 KiB. VPS requests accept up to 80 KiB within 10 seconds. Response deadlines are 670 seconds for a batch and 390 seconds for other VPS requests. Other requests are capped at 256 KiB. API errors contain an `error` string.
+Use JSON POST bodies except for `GET /api/state`, `GET /api/georu` and `GET /api/vps`. The console rejects query strings, unexpected Host or Origin headers, cross-site API requests and malformed bodies. Sign in with `POST /api/login` and `{"password":"…"}`. Keep the returned token in memory and send `Authorization: Bearer <token>` for owner requests. Sessions last up to 12 hours. One password check runs at a time and five failed attempts trigger the access store cooldown. Login and guest requests are capped at 8 KiB. GeoRU accepts up to 1 KiB. VPS requests allow 10 seconds for up to 1 KiB on `/api/vps/pool` or 80 KiB on other operations. Response deadlines are 670 seconds for a batch and 390 seconds for other VPS requests. Other requests are capped at 256 KiB. API errors contain an `error` string.
 
 | Owner path under `/api` | Input or result |
 | --- | --- |
 | `GET /state` | Groups, people, devices, saved policy and health, network ID, control revision and optional public origin |
-| `GET /vps` | `relay_available`, `worker_available`, `busy`, `active_id`, `connection`, `error`, and `installations` with public fields including `method`, `status`, `error`, nullable `probe_ms` and `probed_at` (Unix seconds) |
+| `GET /georu` | `automatic`, `updating`, `fresh`, `version` (YYYYMMDD), `ranges` count, `checked_at`, `expires_at`, `next_check` (Unix seconds) and an optional `error` code |
+| `/georu/refresh` | `{}` starts or joins a check. Poll status until `updating` is false |
+| `/georu/auto` | `{"enabled":true}` or `{"enabled":false}` changes automatic checks for this process |
+| `/georu/preview` | Numeric `ip`, `port` (1–65535), `transport` (`tcp` or `udp`). Returns a `decision` and registry `status` for the same snapshot |
+| `GET /vps` | `relay_available`, `worker_available`, `busy`, `active_id`, `connection`, `error`, nullable `pool`, and `installations` with public fields including `method`, `status`, `error`, `removal_pending`, nullable `probe_ms` and `probed_at` (Unix seconds) |
 | `/vps/discover` | `server`, `ssh_port`. Returns the unverified SSH `fingerprint` without attempting login |
 | `/vps/install` | `server`, `ssh_port`, `port`, optional `method`, `fingerprint`, `device` (boolean), and exactly one of `password` or `private_key`. Returns `id` after verification |
 | `/vps/batch` | Same host, fingerprint and login fields. Set `device` to false and supply `channels` with 1–16 objects containing `port` and `method`. HTTP 200 returns ordered `results`. Inspect each `status` for `ready` or `failed`. Skipped entries have a null `id` and leave saved state unchanged |
 | `/vps/probe` | `id`. Authenticates TCP and UDP. Only confirmed installations can change status through a probe |
-| `/vps/connect`, `/vps/disconnect` | `id` of the desktop installation. One active worker per console |
+| `/vps/connect` | `id` of a ready desktop installation. One active worker per console |
+| `/vps/pool` | Ordered `ids` of 2–6 distinct, confirmed, ready desktop installations and `mode` (`quality`, `priority` or `round_robin`). Returns `{"ok":true}` after worker readiness |
+| `/vps/disconnect` | Set `id` to the top-level `active_id` from `GET /vps`. For a pool this stays equal to the first requested UUID through startup, switches, outages and shutdown |
 | `/vps/export` | `id` of a ready device installation. Returns `format`, `server`, `port`, and a standard Base64 `key`. AES-256-GCM keeps `waymesh-client/v1`. Other methods use `waymesh-client/v2` and include `method` |
 | `/vps/remove` | `id`, `fingerprint` and either `password` or `private_key` |
 | `/groups` | `name`, `policy_group` |
@@ -106,6 +136,12 @@ Use JSON POST bodies except for `GET /api/state` and `GET /api/vps`. The console
 | `/policy` | `policy` with its current revision and `health`. Advances both policy and control revisions atomically. Existing access groups must still resolve |
 | `/backup` | `{}` returns archive and checkpoint paths relative to the data directory, network ID and control revision |
 | `/logout` | `{}` invalidates the current owner session |
+
+The console resolves every pool UUID from its encrypted local store before requesting Windows consent. A failure to establish any path during startup fails the request. After startup, losing every path changes `connection` to `outage` for either a pool or a single channel. The worker keeps its filters and continues probing. A 120-second gap in reports also clears the connected indication. Disconnect remains available.
+
+Only pool sessions expose a `pool` object. Its `active_id` identifies the selected channel for new connections. The ordered `channels` entries contain `id` and nullable `healthy`. The current `latency_ms` covers the active channel's authenticated TCP and UDP probes. Unknown or stale health, unavailable active IDs and missing timings are null. The console records `checked_at` when it receives a report. These reports leave the direct measurements in `installations` unchanged.
+
+`pool.switches` is the worker's cumulative counter. `pool.history` keeps up to 20 changes observed during this session, newest first. Entries include `at` (Unix seconds), `from_id`, `to_id` and `reason`. The console classifies the change from successive reports as `selected`, `degraded`, `restored`, `failover`, the configured mode, `outage`, `stale` or `recovered`. Updates can coalesce. The history describes observed changes and can omit intermediate states.
 
 Guest requests use `POST /api/preview` with `token`, `POST /api/claim` with `token` and a signed `claim`, and `POST /api/profile` with a fresh signed device proof. See [canonical signed bytes](../../crates/access/src/proof.rs). Keep the signing key on the device. Signatures and public keys are JSON arrays of bytes. Times are UTC Unix seconds.
 

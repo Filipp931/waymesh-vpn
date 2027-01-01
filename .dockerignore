@@ -13,6 +13,8 @@
 !apps/vpn/src/api.rs
 !apps/vpn/src/control.rs
 !apps/vpn/src/desktop.rs
+!apps/vpn/src/geo.rs
+!apps/vpn/src/geo/tests.rs
 !apps/vpn/src/http.rs
 !apps/vpn/src/main.rs
 !apps/vpn/src/routes.rs
@@ -20,7 +22,9 @@
 !apps/vpn/src/vps/store.rs
 !apps/vpn/src/vps/tests.rs
 !apps/vpn/src/vps/worker.rs
+!apps/vpn/src/vps/worker/tests.rs
 !apps/vpn/tests/console.rs
+!apps/vpn/ui/geo.js
 !apps/vpn/ui/index.html
 !apps/vpn/ui/invite.js
 !apps/vpn/ui/outage.js

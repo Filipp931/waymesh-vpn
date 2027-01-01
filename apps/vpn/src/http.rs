@@ -21,12 +21,13 @@ use uuid::Uuid;
 use waymesh_access::Error;
 
 use crate::{
-    api::{self, Failure},
+    api::{self, Bearer, Failure},
     control::{Control, now},
 };
 
 #[derive(Clone)]
 pub struct App {
+    pub geo: crate::geo::Runtime,
     pub vps: crate::vps::Runtime,
     control: Arc<Mutex<Control>>,
     // Reject overload instead of unbounded queuing on the blocking pool.
@@ -39,6 +40,7 @@ pub struct App {
 impl App {
     pub(crate) fn new(control: Control, public_origin: Option<String>) -> Self {
         Self {
+            geo: crate::geo::Runtime::default(),
             vps: crate::vps::Runtime::default(),
             control: Arc::new(Mutex::new(control)),
             work: Arc::new(Semaphore::new(8)),
@@ -49,6 +51,20 @@ impl App {
             })),
             public_origin,
         }
+    }
+
+    pub(crate) async fn owner<T, F>(&self, owner: Bearer, action: F) -> Result<T, Failure>
+    where
+        F: FnOnce(&mut Control, &str) -> Result<T, Failure> + Send + 'static,
+        T: Send + 'static,
+    {
+        Ok(self
+            .run(move |ctl, now| {
+                ctl.access.list_groups(owner.token(), now)?;
+                action(ctl, owner.token())
+            })
+            .await?
+            .0)
     }
 
     // Completion of an accepted operation must not compete with new requests
@@ -122,6 +138,7 @@ async fn index() -> Response {
     let page = include_str!("../ui/index.html")
         .replace("/* Device flow */", include_str!("../ui/invite.js"))
         .replace("/* Outage simulation */", include_str!("../ui/outage.js"))
+        .replace("/* GeoRU preview */", include_str!("../ui/geo.js"))
         .replace("/* VPS flow */", include_str!("../ui/vps.js"))
         .replace("<script>", &format!("<script nonce=\"{nonce}\">"));
     let csp = format!(
@@ -241,10 +258,13 @@ pub async fn serve(
     port: u16,
     public_origin: Option<String>,
     guest_port: u16,
+    auto_georu: bool,
     ready: impl FnOnce(&str),
 ) -> Result<(), Box<dyn std::error::Error>> {
     let guest = public_origin.as_deref().map(Origin::guest).transpose()?;
+    let store = control.geo_store();
     let app = App::new(control, public_origin);
+    let geo = app.geo.clone();
     let local = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let addr = local.local_addr()?;
     let authority = if addr.port() == 80 {
@@ -267,16 +287,25 @@ pub async fn serve(
         },
         true,
     );
+    geo.initialize(&store, auto_georu).await;
     println!("Local console: {url}");
     if let Some((socket, _)) = &guest {
         println!("Guest proxy target: http://{}", socket.local_addr()?);
     }
     std::io::stdout().flush()?;
     ready(&url);
-    if let Some((socket, enroll)) = guest {
-        tokio::try_join!(listen(local, console), listen(socket, enroll))?;
-    } else {
-        listen(local, console).await?;
+    let servers = async {
+        if let Some((socket, enroll)) = guest {
+            tokio::try_join!(listen(local, console), listen(socket, enroll))?;
+        } else {
+            listen(local, console).await?;
+        }
+        std::io::Result::Ok(())
+    };
+    // Dropping the server also drops the updater, including any network I/O.
+    tokio::select! {
+        result = servers => result?,
+        never = geo.maintain(&store) => match never {},
     }
     Ok(())
 }

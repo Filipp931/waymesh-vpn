@@ -470,3 +470,71 @@ test('a skipped batch result has no installed channel and cannot trigger auto-co
  assert.deepEqual(calls,['discover','batch']);
  assert.deepEqual(errors,[]);
 });
+
+test('lost batch reply preserves saved channels without reconnecting or leaking credentials',async t=>{
+ const state=vpn(),secret=crypto.randomUUID();
+ const {p,find,click,submit,until,calls,errors}=await open(t,state,name=>{
+  assert.equal(name,'discover');
+  return {fingerprint};
+ });
+ await p.route(/\/api\/vps\/batch$/,route=>{
+  const {password,channels}=route.request().postDataJSON();
+  assert.ok(password===secret&&channels.length===3);
+  state.installations=[saved,{...saved,id:crypto.randomUUID(),port:24466,status:'pending'}];
+  return route.fulfill({contentType:'application/json',body:'{"results":['});
+ },{times:1});
+ await find('[name=server]').fill(server);
+ await click('vpn-mode','advanced');
+ await click('vpn-preset','3');
+ await submit();
+ await until(fingerprint);
+ await submit();
+ await find('[name=connectFirst]').check();
+ await find('#vps-secret').fill(secret);
+ await submit();
+ await until('Request interrupted. Check status before retrying.');
+ await until('Pending verification');
+ assert.equal(await find('.outcomes,#vps-secret,.pool').count(),0);
+ assert.equal(await find('[data-action=vpn-connect]:enabled').count(),1);
+ assert.ok(!(await p.content()).includes(secret));
+ assert.deepEqual(calls,['discover']);
+ assert.deepEqual(errors,[]);
+});
+
+test('an unconfirmed removal only offers a fresh pinned removal, never a reinstall',async t=>{
+ const record={...saved,device:true};
+ const state=vpn({installations:[record]});
+ const first=crypto.randomUUID(),fresh=crypto.randomUUID();
+ const {p,find,click,submit,until,calls,errors}=await open(t,state,(name,input)=>{
+  if(name==='discover')return {fingerprint};
+  assert.equal(name,'remove');
+  assert.ok(input.password===fresh&&input.id===record.id&&input.fingerprint===fingerprint);
+  state.installations=[];
+  return {ok:true};
+ });
+ await p.route(/\/api\/vps\/remove$/,route=>{
+  assert.ok(route.request().postDataJSON().password===first);
+  Object.assign(record,{status:'failed',removal_pending:true,error:'Retry Remove.'});
+  return route.fulfill({contentType:'application/json',body:'{"ok":'});
+ },{times:1});
+ for(const password of [first,fresh]){
+  await click('vpn-remove');
+  await until(fingerprint);
+  await submit();
+  assert.equal(await find('#vps-secret').inputValue(),'');
+  await find('#vps-secret').fill(password);
+  await find('input[type=checkbox]').check();
+  await submit();
+  if(password===first){
+   await until('Request interrupted. Check status before retrying.');
+   await until('Removal unconfirmed');
+   await until('Retry Remove.');
+   assert.equal(await find('[data-action=vpn-retry],[data-action=vpn-profile]').count(),0);
+   assert.ok(!(await p.content()).includes(first));
+  }
+ }
+ await find('[name=server]').waitFor();
+ assert.ok(!(await p.content()).includes(fresh));
+ assert.deepEqual(calls,['discover','discover','remove']);
+ assert.deepEqual(errors,[]);
+});

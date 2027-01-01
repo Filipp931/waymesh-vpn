@@ -32,6 +32,7 @@ pub fn guest() -> Router<App> {
 
 pub fn owner() -> Router<App> {
     Router::new()
+        .merge(crate::geo::router())
         .merge(crate::vps::router())
         .route("/login", post(login).layer(DefaultBodyLimit::max(8 * 1024)))
         .route("/logout", post(logout))
@@ -130,7 +131,7 @@ async fn login(State(app): State<App>, Json(input): Json<Login>) -> Reply<Value>
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Empty {}
+pub(crate) struct Empty {}
 
 async fn logout(State(app): State<App>, owner: Bearer, _: Json<Empty>) -> Reply<Value> {
     app.run(move |ctl, now| {

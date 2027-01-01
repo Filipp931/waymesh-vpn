@@ -55,6 +55,7 @@ pub(super) struct Record {
     pub status: String,
     pub error: Option<String>,
     pub confirmed: bool,
+    removal_pending: bool,
     pub probe_ms: Option<u32>,
     pub probed_at: Option<i64>,
     sealed: Vec<u8>,
@@ -66,6 +67,7 @@ impl Record {
         data["method"] = serde_json::json!(self.identity.method);
         data["status"] = serde_json::json!(self.status);
         data["error"] = serde_json::json!(self.error);
+        data["removal_pending"] = serde_json::json!(self.removal_pending);
         data["probe_ms"] = serde_json::json!(self.probe_ms);
         data["probed_at"] = serde_json::json!(self.probed_at);
         data
@@ -89,6 +91,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
     let error: Option<String> = row.get(2)?;
     let deployment_error: Option<String> = row.get(9)?;
     let confirmed = status != "pending" && deployment_error.is_none();
+    let removal_pending = deployment_error.as_deref() == Some(REMOVAL_WARNING);
     let error = match (deployment_error, error) {
         (Some(previous), Some(latest)) if previous != latest => {
             Some(format!("{previous} Last attempt: {latest}"))
@@ -101,6 +104,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
         status,
         error,
         confirmed,
+        removal_pending,
         sealed: row.get(3)?,
         probe_ms: row.get(7)?,
         probed_at: row.get(8)?,
@@ -117,6 +121,15 @@ fn write(
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Reserve every installed or pending relay in the offline preview.
+pub(crate) fn saved_relay(db: &Connection, ip: Ipv4Addr) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM vps WHERE server=?1)",
+        [ip.to_string()],
+        |r| r.get(0),
+    )?)
 }
 
 pub(super) fn list(db: &Connection) -> Result<Vec<serde_json::Value>> {
@@ -153,7 +166,7 @@ pub(super) fn finish(db: &mut Connection, id: Uuid, outcome: super::Deployment) 
         tx.execute(
             "UPDATE vps SET status=?2,error=?3,probe_ms=?4,probed_at=?5,
              deployment_error=CASE WHEN ?6 THEN NULL WHEN ?7 THEN ?3 ELSE coalesce(deployment_error,?3) END
-             WHERE id=?1 AND status='pending'",
+             WHERE id=?1 AND status='pending' AND deployment_error IS NOT ?8",
             params![
                 id.to_string(),
                 status,
@@ -161,7 +174,8 @@ pub(super) fn finish(db: &mut Connection, id: Uuid, outcome: super::Deployment) 
                 outcome.probe.map(|p| p.ms),
                 outcome.probe.map(|p| p.at),
                 outcome.status == Installed,
-                outcome.status == Rollback
+                outcome.status == Rollback,
+                REMOVAL_WARNING
             ],
         )
     })
@@ -193,9 +207,32 @@ pub(super) fn record_probe(
     })
 }
 
-pub(super) fn forget(db: &mut Connection, id: Uuid) -> Result<()> {
+pub(super) const REMOVAL_WARNING: &str =
+    "Removal unconfirmed. Inspect the VPS, then retry Remove with fresh SSH credentials.";
+
+// Persist the uncertainty before the first remote command. Losing a reply,
+// the process or the final SQLite commit must leave the key sealed and unusable.
+pub(super) fn begin_removal(db: &mut Connection, id: Uuid) -> Result<()> {
     write(db, |tx| {
-        tx.execute("DELETE FROM vps WHERE id=?1", [id.to_string()])
+        tx.execute(
+            "UPDATE vps SET status='pending', deployment_error=?2, error=NULL,
+             probe_ms=NULL, probed_at=NULL WHERE id=?1",
+            params![id.to_string(), REMOVAL_WARNING],
+        )
+    })
+}
+
+pub(super) fn finish_removal(db: &mut Connection, id: Uuid, error: Option<String>) -> Result<()> {
+    write(db, |tx| match error {
+        Some(message) => tx.execute(
+            "UPDATE vps SET status='failed', error=?3
+             WHERE id=?1 AND status='pending' AND deployment_error=?2",
+            params![id.to_string(), REMOVAL_WARNING, message],
+        ),
+        None => tx.execute(
+            "DELETE FROM vps WHERE id=?1 AND status='pending' AND deployment_error=?2",
+            params![id.to_string(), REMOVAL_WARNING],
+        ),
     })
 }
 
@@ -303,6 +340,11 @@ impl Vault {
             )
             .optional()?;
         if let Some(record) = existing {
+            // A removal may have succeeded remotely. Reinstalling this
+            // identity would reactivate every copy of a key being revoked.
+            if record.removal_pending {
+                return Err(Error::Conflict);
+            }
             identity.id = record.identity.id;
             if *identity != record.identity {
                 return Err(Error::Conflict);
