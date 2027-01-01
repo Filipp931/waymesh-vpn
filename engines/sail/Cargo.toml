@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+
+[workspace.dependencies]
+sail = { git = "https://github.com/peakpassvpn/sail.git", rev = "2aa6b8adc80b75f126764710d99eb61ae703a4e9", default-features = false }
+
+[package]
+name = "waymesh-sail"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+
+[dependencies]
+waymesh-policy = { path = "../../crates/policy" }
+base64 = "0.22"
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+zeroize = "1"
+serde_json = "1"
+thiserror = "2"
+sail = { workspace = true, features = ["outbound-shadowsocks"] }
+
+[dev-dependencies]
+getrandom = "0.4"
+sail = { workspace = true, features = ["inbound-shadowsocks", "outbound-direct"] }
+tokio = { version = "1", features = ["net", "rt", "io-util", "sync", "time", "macros"] }
+
+[patch.crates-io]
+btls = { git = "https://github.com/peakpassvpn/btls.git", rev = "48dd9b96d6dd785c9bdba7a61a8710b62f506f77" }
+btls-sys = { git = "https://github.com/peakpassvpn/btls.git", rev = "48dd9b96d6dd785c9bdba7a61a8710b62f506f77" }
+quinn = { git = "https://github.com/peakpassvpn/quinn.git", rev = "911c6613921da195596910a570269406ca2c6e85" }
+quinn-proto = { git = "https://github.com/peakpassvpn/quinn.git", rev = "911c6613921da195596910a570269406ca2c6e85" }

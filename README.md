@@ -4,9 +4,14 @@ Waymesh is a local console for managing device access and simulating multi-hop
 VPN routes. You can compare routing policies, try link failures and approve or
 revoke devices from a browser.
 
-**This build does not carry traffic.** It opens no tunnels, provisions no
+**The console simulates routing.** It opens no tunnels, provisions no
 servers and makes no changes to system routes or DNS. Channel health and
 traffic distribution in the console come from simulated inputs.
+
+The separate [Sail library](engines/sail/README.md) can open a TCP stream
+through a policy-selected chain of Shadowsocks 2022 servers. The console
+and its Docker image do not include it. Verification covers Linux amd64
+loopback with temporary keys and local servers.
 
 ## Run locally
 
@@ -55,10 +60,11 @@ directory outside the checkout for both.
 | [Access](crates/access/README.md) | Owner authentication, groups, device proofs, revocation and backups |
 | [Policy](crates/policy/src/route.rs) | Deterministic path selection within an authorized group |
 | [Replication](crates/replication/README.md) | Separate library for fenced writers and Raft replication. The console runs on a single local store. |
+| [Sail](engines/sail/README.md) | Independent Rust workspace for outbound TCP. Its caller supplies trusted policy, health and channel keys. |
 
 ## Development checks
 
-The full workspace also builds the replication library. Its protobuf dependency
+The root workspace also builds the replication library. Its protobuf dependency
 compiles bundled C++ on Linux and macOS. Install a C++ compiler, Make and GNU
 Autotools there. On Windows use the MSVC C++ build tools.
 
@@ -80,6 +86,25 @@ node --test apps/vpn/ui/board.browser.cjs apps/vpn/ui/invite.test.cjs
 
 On a fresh Linux runner use `npx playwright install --with-deps chromium` to
 install the required system libraries as well.
+
+## Sail library checks
+
+The root Cargo commands skip `engines/sail`. Run its separate CI check from
+the repository root with Docker BuildKit and Linux containers.
+
+```sh
+docker build --platform linux/amd64 --progress plain -f engines/sail/Dockerfile.test .
+```
+
+Setup uses a Rust 1.96.0 image pinned by digest, installs native tools from
+Debian Bookworm and fetches dependencies with the library's own lockfile.
+CI checks the resolved Sail features for the library and tests separately.
+Compilation and tests run as an unprivileged user with only loopback
+available. The suite sends a TCP echo through two local hops and checks
+that a failed hop or wrong key blocks delivery.
+
+CI publishes no binaries. See the [dependency review](engines/sail/README.md#dependency-and-release-review)
+before considering redistribution.
 
 ## Docker smoke test
 

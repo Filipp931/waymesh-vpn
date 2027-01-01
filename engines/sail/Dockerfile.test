@@ -1,0 +1,38 @@
+# Build-time verification only. Use the repository root as the build context.
+FROM rust:1.96.0-bookworm@sha256:5e2214abe154fe26e39f64488952e5c991eeed1d6d6da7cc8381ae83927f0cfc AS check
+ENV CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=4 CMAKE_BUILD_PARALLEL_LEVEL=4
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        clang libclang-dev cmake nasm \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup component add clippy rustfmt \
+    && install -d -o 10001 -g 10001 /work/engines/sail /home/check
+ENV HOME=/home/check CARGO_HOME=/home/check/.cargo
+USER 10001:10001
+WORKDIR /work
+COPY Cargo.toml ./
+COPY crates/policy/Cargo.toml crates/policy/
+COPY crates/policy/src/ crates/policy/src/
+WORKDIR /work/engines/sail
+COPY engines/sail/Cargo.toml engines/sail/Cargo.lock ./
+RUN mkdir -p src && touch src/lib.rs && cargo fetch --locked --target x86_64-unknown-linux-gnu
+# Check resolved features, including any enabled through other dependencies.
+# The two server features belong only to the loopback fixtures.
+RUN --network=none <<'CHECK'
+set -eu
+check_features() {
+    cargo tree --frozen --depth 1 --prefix none --format '{lib} {f}' -e "$1" > tree.txt
+    actual=$(awk '$1 == "sail" {print $2}' tree.txt | sort -u)
+    printf '%s: %s\n' "$1" "$actual" | tee -a features.txt
+    test "$actual" = "$2"
+}
+check_features normal,build 'aead,base64,blake3,btls,hkdf,md-5,outbound-shadowsocks,percent-encoding,sha-1,tokio-util'
+check_features normal,build,dev 'aead,base64,blake3,btls,hkdf,inbound-shadowsocks,md-5,outbound-direct,outbound-shadowsocks,percent-encoding,sha-1,tokio-util'
+CHECK
+COPY engines/sail/src/ src/
+RUN --network=none cargo fmt --check \
+    && cargo build --frozen --lib \
+    && cargo test --frozen \
+    && cargo clippy --frozen --all-targets -- -D warnings
+
+FROM scratch
+COPY --from=check /work/engines/sail/features.txt /features.txt
