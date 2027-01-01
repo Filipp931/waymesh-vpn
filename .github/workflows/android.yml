@@ -53,11 +53,16 @@ jobs:
           test -x "$cli/avdmanager"
           {
             echo "JAVA_HOME=$JAVA_HOME_17_X64"
+            # avdmanager and the emulator can resolve XDG_CONFIG_HOME differently.
+            echo "ANDROID_USER_HOME=$HOME/.android"
+            echo "ANDROID_EMULATOR_HOME=$HOME/.android"
+            echo "ANDROID_AVD_HOME=$HOME/.android/avd"
             echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK"
             echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK"
             echo "ANDROID_NDK=$ANDROID_HOME/ndk/$NDK"
           } >> "$GITHUB_ENV"
-          printf '%s\n' "$JAVA_HOME_17_X64/bin" "$cli" "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          mkdir -p "$HOME/.android/avd"
+          printf '%s\n' "$JAVA_HOME_17_X64/bin" "$cli" "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
 
       - name: Install Android and Gradle tools
         run: |
@@ -106,10 +111,13 @@ jobs:
             sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           fi
           df -h "$HOME"
-          emulator="$ANDROID_HOME/emulator/emulator"
-          "$emulator" -accel-check
-          avdmanager create avd --name smoke --package "$IMAGE" <<< no
-          "$emulator" -avd smoke -accel on -no-window -no-audio -no-snapshot \
+          emulator -accel-check
+          avdmanager create avd --name smoke --package "$IMAGE" --device pixel </dev/null
+          test -s "$ANDROID_AVD_HOME/smoke.ini"
+          test -s "$ANDROID_AVD_HOME/smoke.avd/config.ini"
+          emulator -list-avds | tee "$RUNNER_TEMP/avds.txt"
+          grep -Fxq smoke "$RUNNER_TEMP/avds.txt"
+          emulator -avd smoke -accel on -no-window -no-audio -no-snapshot \
             -no-boot-anim -gpu software -no-metrics > "$RUNNER_TEMP/emulator.log" 2>&1 &
           emulator_pid=$!
           trap 'adb emu kill || true' EXIT
