@@ -7,7 +7,7 @@ use tokio::{
     sync::{oneshot, watch},
     time::{sleep, timeout},
 };
-use waymesh_engine::{ChannelEndpoint, ClientConfig};
+use waymesh_engine::{ChannelEndpoint, ClientConfig, Protocol};
 use waymesh_link::{Endpoint, Method};
 use waymesh_tunnel::{MAX_ENDPOINTS, PoolMode, PoolStatus, validate_channels};
 use zeroize::Zeroizing;
@@ -15,7 +15,6 @@ use zeroize::Zeroizing;
 const MAGIC: &[u8; 4] = b"WMW4";
 const HEADER: usize = 6;
 const RECORD: usize = 7;
-const VLESS: u8 = 4;
 const MAX_CONFIG: usize = 4096;
 const MAX_FRAME: usize = HEADER + MAX_ENDPOINTS * (RECORD + 2 + MAX_CONFIG) + 1;
 const END: u8 = 0xfe;
@@ -49,6 +48,23 @@ pub(super) struct Request {
 
 pub(super) type Reports = watch::Sender<Option<PoolStatus>>;
 
+// Stable WMW4 values, independent of enum order. Methods 1–3 are reserved
+// for Shadowsocks. Code 4 still uses the original VLESS JSON byte for byte.
+fn config_method(protocol: Protocol) -> u8 {
+    match protocol {
+        Protocol::Vless => 4,
+        Protocol::Trojan => 5,
+        Protocol::Vmess => 6,
+        Protocol::Hysteria2 => 7,
+        Protocol::Tuic => 8,
+        Protocol::Anytls => 9,
+        Protocol::Sail => 10,
+        Protocol::Http => 11,
+        Protocol::Socks => 12,
+        Protocol::Wireguard => 13,
+    }
+}
+
 fn encode(request: &Request) -> Result<Zeroizing<Vec<u8>>, Error> {
     validate_channels(&request.endpoints).map_err(|_| Error::Pipe)?;
     // Reserve all space before copying credentials to avoid reallocating keys.
@@ -75,13 +91,13 @@ fn encode(request: &Request) -> Result<Zeroizing<Vec<u8>>, Error> {
                 });
                 bytes.extend_from_slice(ss.key.expose_secret().as_bytes());
             }
-            ChannelEndpoint::Vless(vless) => {
-                let config = vless.config_json().map_err(|_| Error::Pipe)?;
+            ChannelEndpoint::Vless(client) => {
+                let config = client.config_json().map_err(|_| Error::Pipe)?;
                 let json = config.expose_secret().as_bytes();
                 if json.len() > MAX_CONFIG {
                     return Err(Error::Pipe);
                 }
-                bytes.push(VLESS);
+                bytes.push(config_method(client.protocol));
                 bytes.extend_from_slice(&(json.len() as u16).to_be_bytes());
                 bytes.extend_from_slice(json);
             }
@@ -112,7 +128,7 @@ async fn receive(pipe: &mut (impl AsyncRead + Unpin)) -> Result<Request, Error> 
         pipe.read_exact(&mut bytes).await.map_err(|_| Error::Pipe)?;
         let ip = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
         let port = u16::from_be_bytes([bytes[4], bytes[5]]);
-        if bytes[6] == VLESS {
+        if (4..=13).contains(&bytes[6]) {
             let len = usize::from(pipe.read_u16().await.map_err(|_| Error::Pipe)?);
             if !(1..=MAX_CONFIG).contains(&len) {
                 return Err(Error::Pipe);
@@ -122,7 +138,8 @@ async fn receive(pipe: &mut (impl AsyncRead + Unpin)) -> Result<Request, Error> 
             let config = ClientConfig::from_json(&json).map_err(|_| Error::Pipe)?;
             // Both processes run the same pinned binary. Reject positional
             // arrays, alternate encodings and divergence from the route pin.
-            if config.endpoint != (ip, port).into()
+            if config_method(config.protocol) != bytes[6]
+                || config.endpoint != (ip, port).into()
                 || config
                     .config_json()
                     .map_err(|_| Error::Pipe)?

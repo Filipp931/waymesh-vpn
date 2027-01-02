@@ -9,6 +9,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
+use waymesh_engine::Protocol;
 
 fn board() -> Snapshot {
     let host = |id: &str, n: u8| {
@@ -180,6 +181,55 @@ fn review_identifies_invalid_fields_cycles_roles_and_unsupported_live_rules() {
 }
 
 #[test]
+fn engine_review_binds_the_exact_protocol_even_with_the_same_outer_socket() {
+    let (_dir, mut ctl, secret) = fixture();
+    let token = secret.expose_secret();
+    let mut desired = board();
+    desired.plan.channels.drain(..2);
+    desired.plan.groups[0].channels = vec!["d".into()];
+    let template = desired.plan.channels.pop().unwrap();
+    for (i, p) in Protocol::ALL.into_iter().enumerate() {
+        let method = json!(Method::Engine(p)).as_str().unwrap().to_owned();
+        desired.plan.channels.push(Channel {
+            id: if i == 0 { "d".into() } else { format!("d{i}") },
+            port: template.port + i as u32,
+            method: method.clone(),
+            ..template.clone()
+        });
+        for hop in [0, 1] {
+            let mut cascade = board();
+            cascade.plan.channels[hop].method.clone_from(&method);
+            assert!(cascade.plan.validate().0.iter().any(|e| e.code == "method"));
+        }
+    }
+    desired.write(&mut ctl.db).unwrap();
+    for p in Protocol::ALL {
+        let id = next(&ctl, token);
+        assert_eq!(id.method, Method::Engine(p));
+        let step = report(&ctl, token)
+            .steps
+            .into_iter()
+            .find(|s| s.action == Action::Create)
+            .unwrap();
+        let guard = guard(&step.channel_id, "create");
+        let host = (id.server, id.ssh_port, id.fingerprint.as_str());
+        for q in Protocol::ALL {
+            let accepted = guard
+                .check_preflight(&mut ctl, token, host, &[id.port], &[(id.port, q)], None)
+                .is_ok();
+            assert_eq!(accepted, p == q);
+        }
+        finish(&mut ctl, token);
+    }
+    assert!(
+        report(&ctl, token)
+            .steps
+            .iter()
+            .all(|s| s.action == Action::Keep)
+    );
+}
+
+#[test]
 fn vless_review_binds_the_tcp_inventory_wizard_and_connection_to_the_saved_method() {
     let (_dir, mut ctl, secret) = fixture();
     let token = secret.expose_secret();
@@ -192,13 +242,20 @@ fn vless_review_binds_the_tcp_inventory_wizard_and_connection_to_the_saved_metho
     let host = (id.server, id.ssh_port, id.fingerprint.as_str());
     let step = guard("d", "create");
     let ports = &[id.port];
-    assert_eq!(id.method, Method::VlessTls);
+    assert_eq!(id.method, Method::Engine(Protocol::Vless));
     assert!(
         step.check_preflight(&mut ctl, token, host, ports, &[], None)
             .is_err()
     );
-    step.check_preflight(&mut ctl, token, host, ports, ports, None)
-        .unwrap();
+    step.check_preflight(
+        &mut ctl,
+        token,
+        host,
+        ports,
+        &[(id.port, Protocol::Vless)],
+        None,
+    )
+    .unwrap();
     let ids = std::slice::from_ref(&id);
     step.check_setup(&mut ctl, token, ids).unwrap();
     let settings = Settings {

@@ -3,7 +3,7 @@ use waymesh_engine::{Egress, ServerConfig};
 
 fn desktop() -> Install {
     Install {
-        method: Method::VlessTls,
+        method: Method::Engine(Protocol::Vless),
         ..request()
     }
 }
@@ -19,7 +19,7 @@ fn strict_channel_names_and_direct_desktop_only() {
     }
     let valid = json!({"port":18000,"method":"vless-tls"});
     let channel: Channel = serde_json::from_value(valid).unwrap();
-    assert_eq!(channel.method, Method::VlessTls);
+    assert_eq!(channel.method, Method::Engine(Protocol::Vless));
     for bad in [
         json!({"method":"vless-tls","port":18000,"insecure":true}),
         json!({"method":"vless-tls","port":18000,"vless_uuid":Uuid::new_v4()}),
@@ -50,9 +50,9 @@ fn strict_channel_names_and_direct_desktop_only() {
         assert!(input.split().is_err());
     }
     let mut batch = channels(4);
-    batch.channels[3].method = Method::VlessTls;
+    batch.channels[3].method = Method::Engine(Protocol::Vless);
     let (steps, _) = batch.split(true).ok().unwrap();
-    assert_eq!(steps[3].method, Method::VlessTls);
+    assert_eq!(steps[3].method, Method::Engine(Protocol::Vless));
 }
 
 #[tokio::test]

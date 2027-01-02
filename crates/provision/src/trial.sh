@@ -2,9 +2,12 @@
 # systemd owns the executable's entire lifetime, including partial uploads.
 read -r action id port size sum mode extra || exit 45
 [[ $id =~ ^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$ && -z $extra ]] || exit 45
-[[ -z $mode || ( $mode == vless && $action == trial ) ]] || exit 45
 label="Waymesh probe-only"
-if [[ $mode == vless ]]; then transport=vless; label+=" vless"; fi
+if [[ -n $mode ]]; then
+    [[ $action == trial ]] || exit 45
+    transport=$(engine_transport "$mode") || exit 45
+    label+=" $mode"
+fi
 name=waymesh-trial-$id
 unit=$name.service
 account=wmt-${id:0:26}
@@ -39,7 +42,8 @@ confirm_absence() {
     until absent; do (( SECONDS < deadline )) || return 1; done
     # A collected unit has no description. Always use the original port,
     # including on a second cleanup attempt. TIME_WAIT is not a listener.
-    if [[ $transport == vless ]]; then options=-ltn; fi
+    if [[ $transport == tcp ]]; then options=-ltn; fi
+    if [[ $transport == udp ]]; then options=-lnu; fi
     listeners=$(ss -H "$options" "sport = :$port") || return 1
     if [[ -n $listeners ]]; then
         if [[ $action == cleanup ]]; then echo occupied; fi
@@ -52,10 +56,10 @@ stop_trial() {
     if ! absent; then
         # Older receipts did not record the transport. Only the exact
         # original unit can narrow their listener check to TCP alone.
-        if [[ $transport == unknown ]]; then
+        if [[ $size == unknown ]]; then
             description=$(property Description) || return 1
             if [[ $description == "Waymesh probe-only vless $id $port" ]]; then
-                transport=vless; label+=" vless"
+                transport=tcp; label+=" vless"
             fi
         fi
         trial_owned && systemctl stop "$unit" || return 1
@@ -65,9 +69,11 @@ stop_trial() {
     flock -w 5 9 && confirm_absence
 }
 if [[ $action == cleanup ]]; then
-    valid_trial_port "$port" && [[ -z $sum && ( $size == ss || $size == vless || $size == unknown ) ]] || exit 45
-    transport=$size
-    if [[ $transport == vless ]]; then label+=" vless"; fi
+    valid_trial_port "$port" && [[ -z $sum ]] || exit 45
+    if [[ $size != ss && $size != unknown ]]; then
+        transport=$(engine_transport "$size") || exit 45
+        label+=" $size"
+    fi
     stop_trial || exit 47
     exit 0
 fi

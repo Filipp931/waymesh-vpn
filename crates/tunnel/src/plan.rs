@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::Ipv4Addr,
 };
-use waymesh_engine::ChannelEndpoint;
+use waymesh_engine::{ChannelEndpoint, Transport};
 use waymesh_link::desktop::LOCAL;
 pub(crate) use waymesh_link::desktop::{DNS, TUN_IP};
 
@@ -104,10 +104,19 @@ impl Plan {
                 return Err(Error::Conflict);
             }
             let ports = relays.entry(*addr.ip()).or_default();
-            ports.tcp.insert(addr.port());
-            // VLESS carries XUDP in the same authenticated TCP stream.
-            if matches!(endpoint, ChannelEndpoint::Shadowsocks(_)) {
-                ports.udp.insert(addr.port());
+            // Inner TCP and UDP echoes do not imply two physical sockets.
+            match endpoint {
+                ChannelEndpoint::Shadowsocks(_) => {
+                    ports.tcp.insert(addr.port());
+                    ports.udp.insert(addr.port());
+                }
+                ChannelEndpoint::Vless(client) => {
+                    let allowed = match client.protocol.transport() {
+                        Transport::Tcp => &mut ports.tcp,
+                        Transport::Udp => &mut ports.udp,
+                    };
+                    allowed.insert(addr.port());
+                }
             }
         }
         Ok(Self { uplink, relays })

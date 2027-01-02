@@ -29,7 +29,11 @@ use russh::{
     keys::{Algorithm, HashAlg, PrivateKey},
     server::{self, Auth},
 };
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio::{
+    net::{TcpListener, UdpSocket},
+    sync::oneshot,
+    task::JoinHandle,
+};
 
 #[tokio::test]
 async fn reject_unsafe_parameters_before_ssh() {
@@ -181,7 +185,7 @@ async fn finish(channel: &mut ServerChannel, status: Option<u32>, reply: &[u8]) 
 async fn expiry_during_upload_requires_the_cleanup_marker_and_exit_status() {
     timeout(Duration::from_secs(30), async {
         let image = vec![0u8; 4 * 1024 * 1024];
-        let test = Trial::vless(Ipv4Addr::LOCALHOST, 9001, &image).unwrap();
+        let test = Trial::engine(Protocol::Vless, Ipv4Addr::LOCALHOST, 9001, &image).unwrap();
         for (status, reply, expected) in [
             (Some(46), "clean\n", Error::Service),
             (None, "clean\n", Error::Cleanup),
@@ -212,59 +216,80 @@ async fn expiry_during_upload_requires_the_cleanup_marker_and_exit_status() {
 }
 
 #[tokio::test]
-async fn vless_trial_exchanges_independent_credentials_and_three_real_probe_pairs() {
-    use waymesh_engine::{Egress, ServerConfig};
-    timeout(Duration::from_secs(30), async {
-        let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let image = binary();
-        let id = Uuid::new_v4();
-        let test = Trial::vless(Ipv4Addr::LOCALHOST, addr.port(), &image).unwrap();
-        let next = Trial::vless(Ipv4Addr::LOCALHOST, addr.port(), &image).unwrap();
-        let server_config = |t: &Trial<'_>| {
-            ServerConfig::from_relay_json(t.config.expose_secret().as_bytes()).unwrap()
-        };
-        let relay = server_config(&test);
-        let other = server_config(&next);
-        assert!(relay.uuid != id && relay.uuid != other.uuid);
-        assert!(relay.certificate_pem != other.certificate_pem);
-        let line = header(id, Action::Start(&test));
-        assert!(line.ends_with(" vless\n"));
-        for secret in [relay.key_pem.expose_secret(), &relay.uuid.to_string()] {
-            assert!(!line.contains(secret) && !ssh::command(Script::Trial).contains(secret));
-        }
-        let fixture = fixture().await;
-        let server = async {
-            let mut channel = fixture.channel.await.unwrap();
-            expect(&mut channel, line.as_bytes()).await;
-            channel.data(b"upload\n".as_slice()).await.unwrap();
-            expect(
-                &mut channel,
-                &[test.binary, test.config.expose_secret().as_bytes(), b"\n"].concat(),
-            )
-            .await;
-            let running = relay.start(Egress::ProbesOnly).await.unwrap();
-            channel.data(b"ready\n".as_slice()).await.unwrap();
-            assert!(matches!(channel.wait().await, Some(ChannelMsg::Eof)));
-            running.stop().await.unwrap();
-            finish(&mut channel, Some(0), b"clean\n").await;
-        };
-        let client = exchange(
-            &fixture.target,
-            id,
-            Action::Start(&test),
-            TrialReport::measure,
-        );
-        let (report, ()) = tokio::join!(client, server);
-        let report = report.unwrap();
-        assert!(report.median_ms.is_some() && report.tcp_ms.is_some() && report.udp_ms.is_some());
-        fixture.task.await.unwrap();
-    })
-    .await
-    .unwrap();
+async fn engine_trial_exchanges_independent_credentials_and_three_real_probe_pairs() {
+    use waymesh_engine::{Egress, ServerConfig, Transport};
+    for protocol in Protocol::ALL {
+        timeout(Duration::from_secs(30), async {
+            let local = (Ipv4Addr::LOCALHOST, 0);
+            let addr = match protocol.transport() {
+                Transport::Tcp => TcpListener::bind(local)
+                    .await
+                    .unwrap()
+                    .local_addr()
+                    .unwrap(),
+                Transport::Udp => UdpSocket::bind(local).await.unwrap().local_addr().unwrap(),
+            };
+            let image = binary();
+            let id = Uuid::new_v4();
+            let test = Trial::engine(protocol, Ipv4Addr::LOCALHOST, addr.port(), &image).unwrap();
+            let next = Trial::engine(protocol, Ipv4Addr::LOCALHOST, addr.port(), &image).unwrap();
+            let server_config = |t: &Trial<'_>| {
+                ServerConfig::from_relay_json(t.config.expose_secret().as_bytes()).unwrap()
+            };
+            let relay = server_config(&test);
+            let other = server_config(&next);
+            assert!(relay.uuid != id && relay.uuid != other.uuid);
+            assert_eq!(relay.protocol, protocol);
+            if protocol != Protocol::Wireguard {
+                assert!(relay.certificate_pem != other.certificate_pem);
+            }
+            let line = header(id, Action::Start(&test));
+            assert!(line.ends_with(&format!(" {protocol}\n")));
+            let cleanup = header(id, Action::Cleanup(addr.port(), protocol.into()));
+            assert!(cleanup.ends_with(&format!(" {protocol}\n")));
+            for secret in [
+                relay.key_pem.expose_secret(),
+                &relay.uuid.to_string(),
+                test.config.expose_secret(),
+            ] {
+                if secret.is_empty() {
+                    continue;
+                }
+                assert!(!line.contains(secret) && !ssh::command(Script::Trial).contains(secret));
+            }
+            let fixture = fixture().await;
+            let server = async {
+                let mut channel = fixture.channel.await.unwrap();
+                expect(&mut channel, line.as_bytes()).await;
+                channel.data(b"upload\n".as_slice()).await.unwrap();
+                expect(
+                    &mut channel,
+                    &[test.binary, test.config.expose_secret().as_bytes(), b"\n"].concat(),
+                )
+                .await;
+                let running = relay.start(Egress::ProbesOnly).await.unwrap();
+                channel.data(b"ready\n".as_slice()).await.unwrap();
+                assert!(matches!(channel.wait().await, Some(ChannelMsg::Eof)));
+                running.stop().await.unwrap();
+                finish(&mut channel, Some(0), b"clean\n").await;
+            };
+            let client = exchange(
+                &fixture.target,
+                id,
+                Action::Start(&test),
+                TrialReport::measure,
+            );
+            let (report, ()) = tokio::join!(client, server);
+            let report = report.unwrap();
+            assert!(
+                report.median_ms.is_some() && report.tcp_ms.is_some() && report.udp_ms.is_some(),
+                "{protocol}: {report:?}"
+            );
+            fixture.task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]

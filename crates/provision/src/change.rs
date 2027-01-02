@@ -84,10 +84,7 @@ impl<'a> Change<'a> {
         }
         let previous = Listener::parse(old)?;
         let replacement = Listener::parse(new)?;
-        for secret in [previous.vless_uuid, replacement.vless_uuid]
-            .into_iter()
-            .flatten()
-        {
+        for (_, secret) in [previous.engine, replacement.engine].into_iter().flatten() {
             if secret == self.installation_id || secret == self.change_id {
                 return Err(Error::Input);
             }
@@ -109,17 +106,16 @@ impl<'a> Change<'a> {
             }
             _ => return Err(Error::Input),
         }
-        let transports = match (
-            previous.vless_uuid.is_some(),
-            replacement.vless_uuid.is_some(),
-        ) {
-            (false, false) => "",
-            (false, true) => " ss vless",
-            (true, false) => " vless ss",
-            (true, true) => " vless vless",
+        let protocols = match (previous.engine, replacement.engine) {
+            (None, None) => String::new(),
+            (old, new) => format!(
+                " {} {}",
+                old.map_or("ss", |(p, _)| p.as_str()),
+                new.map_or("ss", |(p, _)| p.as_str()),
+            ),
         };
         let header = Zeroizing::new(format!(
-            "{} {} {} {old_port} {port} {} {:x} {:x} {:x}{transports}\n",
+            "{} {} {} {old_port} {port} {} {:x} {:x} {:x}{protocols}\n",
             if reconcile { "reconcile" } else { "change" },
             self.installation_id.simple(),
             self.change_id.simple(),

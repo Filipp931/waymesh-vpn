@@ -48,8 +48,23 @@ pub fn validate_pool(endpoints: &[Endpoint]) -> Result<(), Error> {
 pub fn validate_channels(endpoints: &[ChannelEndpoint]) -> Result<(), Error> {
     validate_pairs(endpoints, |endpoint| {
         endpoint.validate().map_err(|_| Error::Relay)?;
+        if !endpoint.supports_datagrams() {
+            return Err(Error::Relay);
+        }
         Ok(endpoint.address())
-    })
+    })?;
+    // WireGuard learns a single UDP return path per peer. A second entry
+    // with an alias IP or port would steal that path during standby probes.
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        if let ChannelEndpoint::Vless(client) = endpoint
+            && endpoints[..index].iter().any(|other| {
+                matches!(other, ChannelEndpoint::Vless(config) if client.shares_wireguard_peer(config))
+            })
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(())
 }
 
 fn validate_pairs<T>(

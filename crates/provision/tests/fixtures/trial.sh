@@ -17,7 +17,7 @@ trial_manager() {
             if [[ -f $fragment ]]; then echo loaded; else echo not-found; fi ;;
         --property=Description)
             if [[ -e wrong-id ]]; then echo unrelated
-            elif [[ -e vless ]]; then echo "Waymesh probe-only vless $id 9001"
+            elif [[ -e protocol ]]; then echo "Waymesh probe-only $(<protocol) $id 9001"
             else echo "Waymesh probe-only $id 9001"; fi ;;
         --property=FragmentPath) echo "$fragment" ;;
         --property=User) echo "$account" ;;

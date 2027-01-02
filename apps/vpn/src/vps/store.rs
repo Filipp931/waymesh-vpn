@@ -430,7 +430,7 @@ impl Vault {
         CREATE TABLE IF NOT EXISTS vps_trials(
             id TEXT PRIMARY KEY, server TEXT NOT NULL UNIQUE,
             ssh_port INTEGER NOT NULL, fingerprint TEXT NOT NULL, port INTEGER NOT NULL,
-            tcp_only INTEGER CHECK(tcp_only IN (0,1))
+            tcp_only INTEGER CHECK(tcp_only IN (0,1)), protocol TEXT
         ) STRICT;
         CREATE TABLE IF NOT EXISTS vps_change(
             id INTEGER PRIMARY KEY CHECK(id=1), intent BLOB NOT NULL, candidate BLOB NOT NULL
@@ -443,6 +443,9 @@ impl Vault {
             tx.execute_batch(
                 "ALTER TABLE vps_trials ADD COLUMN tcp_only INTEGER CHECK(tcp_only IN (0,1))",
             )?;
+        }
+        if !tx.column_exists(None, "vps_trials", "protocol")? {
+            tx.execute_batch("ALTER TABLE vps_trials ADD COLUMN protocol TEXT")?;
         }
         for column in ["probe_ms", "probed_at"] {
             if !tx.column_exists(None, "vps", column)? {

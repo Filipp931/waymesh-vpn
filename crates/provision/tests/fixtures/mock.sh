@@ -56,29 +56,37 @@ ufw() {
     if [[ -e blocked ]]; then echo 'Status: active'; else echo 'Status: inactive'; fi
 }
 ss() {
-    if [[ $2 == -ltnu || $2 == -ltn ]]; then
-        if [[ -e residual ]]; then echo 'tcp LISTEN'; fi
-        if [[ $2 == -ltnu && -e other-udp ]]; then echo 'udp UNCONN'; fi
+    local mode
+    if [[ $2 == -ltnu || $2 == -ltn || $2 == -lnu ]]; then
+        if [[ $2 != -lnu && ( -e residual || -e other-tcp ) ]]; then echo 'tcp LISTEN'; fi
+        if [[ $2 != -ltn && ( -e other-udp || -e residual-udp ) ]]; then echo 'udp UNCONN'; fi
     elif [[ $2 == -antu || $2 == -ant || $2 == -anu ]]; then
-        if [[ $2 != -anu && -e occupied ]]; then echo 'tcp LISTEN 0 128 0.0.0.0:9001 0.0.0.0:*'; fi
+        if [[ $2 != -anu && ( -e occupied || -e other-tcp ) ]]; then echo 'tcp LISTEN 0 128 0.0.0.0:9001 0.0.0.0:*'; fi
         if [[ $2 != -ant && -e other-udp ]]; then echo 'udp UNCONN 0 0 0.0.0.0:9001 0.0.0.0:*'; fi
         if [[ $2 == -antu && -e sockets ]]; then cat sockets; fi
     elif [[ -e $unit.started ]]; then
-        echo "tcp LISTEN 0 128 0.0.0.0:$port 0.0.0.0:* users:((\"relay\",pid=123,fd=5))"
         if [[ $unit == waymesh-trial-*.service ]]; then
             mode=$transport
-        elif grep -q '"certificate_pem"' "$dir/config.json"; then mode=vless
-        else mode=ss; fi
-        if [[ $mode == ss || -e extra-udp ]]; then
+        elif grep -Eq '"protocol":"(wireguard|hysteria2|tuic)"' "$dir/config.json"; then mode=udp
+        elif grep -q '"certificate_pem"' "$dir/config.json"; then mode=tcp
+        else mode=both; fi
+        if [[ $mode != udp || -e extra-tcp ]]; then
+            echo "tcp LISTEN 0 128 0.0.0.0:$port 0.0.0.0:* users:((\"relay\",pid=123,fd=5))"
+        fi
+        if [[ $mode != tcp || -e extra-udp ]]; then
             echo "udp UNCONN 0 0 0.0.0.0:$port 0.0.0.0:* users:((\"relay\",pid=123,fd=6))"
         fi
         if [[ -e competing || -e other-udp ]]; then
             echo "udp UNCONN 0 0 0.0.0.0:$port 0.0.0.0:* users:((\"foreign\",pid=456,fd=6))"
         fi
-        if [[ -e other-tcp ]]; then
+        if [[ -e other-tcp || -e competing-tcp ]]; then
             echo "tcp LISTEN 0 0 0.0.0.0:$port 0.0.0.0:* users:((\"foreign\",pid=456,fd=6))"
         fi
     fi
+}
+firewall-cmd() {
+    [[ $1 == "--query-port=$port/tcp" && -e allow-tcp ||
+       $1 == "--query-port=$port/udp" && -e allow-udp ]]
 }
 systemctl() {
     if [[ ${2:-} == waymesh-trial-*.service ]]; then trial_manager "$@"; return; fi
@@ -98,7 +106,9 @@ systemctl() {
                 --property=MainPID) if [[ -e stale-pid ]]; then echo 999; else echo 123; fi ;;
                 *) return 1 ;;
             esac ;;
-        is-active) [[ $3 == "$unit" && -e $unit.started ]] ;;
+        is-active)
+            if [[ $3 == firewalld ]]; then [[ -e firewalld ]]; return; fi
+            [[ $3 == "$unit" && -e $unit.started ]] ;;
         daemon-reload) return 0 ;;
         restart)
             [[ $2 == "$unit" ]] || return 1

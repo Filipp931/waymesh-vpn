@@ -16,8 +16,14 @@ fn ss_mut(endpoint: &mut ChannelEndpoint) -> &mut Endpoint {
 }
 
 fn vless(port: u16) -> ClientConfig {
+    managed(Protocol::Vless, port)
+}
+
+fn managed(protocol: Protocol, port: u16) -> ClientConfig {
     let addr = (Ipv4Addr::new(192, 0, 2, 10), port).into();
-    waymesh_engine::generate_pair(addr, addr).unwrap().0
+    waymesh_engine::generate_pair_for(protocol, addr, addr)
+        .unwrap()
+        .0
 }
 
 fn fixture() -> Request {
@@ -159,7 +165,7 @@ async fn vless_requires_matching_pin_canonical_json_and_a_bounded_frame() {
     assert_eq!(&wire[..4], b"WMW4");
     let len = HEADER + RECORD;
     let start = len + 2;
-    assert_eq!(wire[len - 1], VLESS);
+    assert_eq!(wire[len - 1], 4);
     let debug = format!("{:?}", request.endpoints);
     for private in [
         config.uuid.to_string(),
@@ -206,6 +212,73 @@ async fn vless_requires_matching_pin_canonical_json_and_a_bounded_frame() {
     assert!(wire.len() <= MAX_FRAME);
     let decoded = receive(&mut &wire[..]).await.unwrap();
     assert!(encode(&decoded).unwrap()[..] == wire[..]);
+}
+
+#[tokio::test]
+async fn every_private_record_pins_protocol_destination_and_credential_shape() {
+    for (protocol, method) in [
+        (Protocol::Vless, 4),
+        (Protocol::Trojan, 5),
+        (Protocol::Vmess, 6),
+        (Protocol::Hysteria2, 7),
+        (Protocol::Tuic, 8),
+        (Protocol::Anytls, 9),
+        (Protocol::Sail, 10),
+        (Protocol::Http, 11),
+        (Protocol::Socks, 12),
+        (Protocol::Wireguard, 13),
+    ] {
+        let client = managed(protocol, 12345);
+        let canonical = client.config_json().unwrap();
+        let request = Request {
+            mode: PoolMode::Quality,
+            endpoints: vec![client.into()],
+        };
+        let wire = encode(&request).unwrap();
+        let len = HEADER + RECORD;
+        let start = len + 2;
+        assert_eq!(wire[len - 1], method);
+        assert!(wire[start..wire.len() - 1] == *canonical.expose_secret().as_bytes());
+        let decoded = receive(&mut &wire[..]).await.unwrap();
+        assert!(encode(&decoded).unwrap()[..] == wire[..]);
+        for code in (0..=14).chain([255]).filter(|&code| code != method) {
+            let mut bad = wire.clone();
+            bad[len - 1] = code;
+            assert!(matches!(receive(&mut &bad[..]).await, Err(Error::Pipe)));
+        }
+        let credential = match protocol {
+            Protocol::Vless | Protocol::Vmess => r#""uuid":""#,
+            Protocol::Wireguard => r#""private_key":""#,
+            _ => r#""auth":""#,
+        };
+        let secret = canonical.expose_secret().find(credential).unwrap() + credential.len();
+        for pos in [HEADER, HEADER + 5, start + secret] {
+            let mut bad = wire.clone();
+            bad[pos] = b'!';
+            assert!(matches!(receive(&mut &bad[..]).await, Err(Error::Pipe)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn wireguard_peer_aliases_are_rejected_on_write_and_read() {
+    let client = managed(Protocol::Wireguard, 12345);
+    let mut alias = client.clone();
+    alias.endpoint.set_port(12346);
+    let request = |endpoints| Request {
+        mode: PoolMode::Priority,
+        endpoints,
+    };
+    let mut wire = encode(&request(vec![client.clone().into()])).unwrap();
+    let second = encode(&request(vec![alias.clone().into()])).unwrap();
+    assert!(matches!(
+        encode(&request(vec![client.into(), alias.into()])),
+        Err(Error::Pipe)
+    ));
+    wire[5] = 2;
+    wire.pop();
+    wire.extend_from_slice(&second[HEADER..]);
+    assert!(matches!(receive(&mut &wire[..]).await, Err(Error::Pipe)));
 }
 
 #[tokio::test]
@@ -269,8 +342,16 @@ async fn already_cancelled_request_cannot_send_key() {
 
 #[tokio::test]
 async fn both_hops_preserve_initial_status_outage_switch_and_cleanup_error() {
-    let mut mixed = pool();
-    mixed.endpoints[5] = vless(12350).into();
+    for protocols in Protocol::ALL.chunks(MAX_ENDPOINTS - 1) {
+        let mut mixed = pool();
+        for (i, &protocol) in protocols.iter().enumerate() {
+            mixed.endpoints[i + 1] = managed(protocol, 12346 + i as u16).into();
+        }
+        two_hops(mixed).await;
+    }
+}
+
+async fn two_hops(mixed: Request) {
     let expected = encode(&mixed).unwrap();
     let (owner, broker) = duplex(16);
     let (proxy, worker) = duplex(16);

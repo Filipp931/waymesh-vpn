@@ -31,7 +31,7 @@ Send an object to `POST /api/vps/change` with these fields.
 | `id`, `expected_generation` | Installation UUID and the generation just reviewed. |
 | `new_port`, `method` | Desired port from 1024 through 65535 and the exact supported method name. |
 | `rotate_key` | Boolean. True requests a fresh random credential. A method switch requires true. A port-only move can keep the credential with false. |
-| `vless_uuid` | Optional write-only bearer UUIDv4 with hyphens. Accepted only for `method: "vless-tls"` with `rotate_key: true`. Omit for automatic generation. |
+| `credential_uuid` | Optional write-only UUIDv4 with hyphens. Accepted only for `vless-tls`, `vmess` or `tuic` with `rotate_key: true`. Omit for automatic generation. The older `vless_uuid` field is accepted for VLESS only. Never send both. |
 | `acknowledge_profiles` | Boolean. A device edit requires true because previously exported profiles need replacement. |
 | `fingerprint` | The independently confirmed SHA256 SSH fingerprint. |
 | `password` or `private_key` | Exactly one fresh root login credential for this operation. |
@@ -40,16 +40,18 @@ Send an object to `POST /api/vps/change` with these fields.
 The owner can rotate a key without changing the port or method. A port
 move alone keeps the original key. Rotate it when retiring a credential.
 
-Direct desktop channels can switch between Shadowsocks 2022 and VLESS TLS.
-For VLESS a rotation issues a new private CA, TLS server name, certificate
-and server key together. It generates an independent random UUIDv4 unless
-the owner supplies a new one. Use a securely generated, unused UUID.
+Direct desktop channels can switch among all
+[supported methods](README.md#multiple-channels). A rotation replaces
+the complete pair. TLS and QUIC get a new private CA, server name,
+certificate, server key and device credential. WireGuard gets new keys
+for both peers. TUIC always gets a new password even with an explicit UUID.
+Use a securely generated, unused UUID when supplying one.
 The server checks the UUID format and rejects the current bearer and
 installation ID. It cannot verify the randomness of an owner's input.
 Keep this field hidden and clear it after submission. Never persist it in
 the browser, a draft or Pro. The API never returns the bearer. A port-only
-move preserves the UUID and the entire TLS identity. TCP and XUDP both
-use the new TCP port.
+move preserves the entire credential on both sides. Check the external
+TCP or UDP listener required by the new method in both firewalls.
 
 The Shadowsocks 2022 editor supports direct channels and entry A with an
 already confirmed, exclusively bound exit B. Both the old and new entry

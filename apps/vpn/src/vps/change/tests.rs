@@ -54,6 +54,7 @@ fn input(id: &Identity) -> Input {
         method: id.method,
         rotate_key: true,
         vless_uuid: None,
+        credential_uuid: None,
         acknowledge_profiles: false,
         fingerprint: id.fingerprint.clone(),
         password: Some("synthetic-login-only".into()),
@@ -105,6 +106,13 @@ fn owner_editor_rejects_ambiguous_requests_and_malformed_bearers() {
         ("vless_uuid", json!(Uuid::nil())),
         ("vless_uuid", json!("not a credential")),
         ("vless_uuid", json!(Uuid::new_v4().simple().to_string())),
+        ("credential_uuid", json!(null)),
+        ("credential_uuid", json!(Uuid::nil())),
+        (
+            "credential_uuid",
+            json!(Uuid::new_v4().simple().to_string()),
+        ),
+        ("credential_uuid", json!({"uuid":Uuid::new_v4()})),
         ("pro", Value::Null),
         ("pro", json!([1, "a", "keep"])),
     ] {
@@ -179,7 +187,7 @@ async fn restart_preserves_the_exact_private_candidate_until_reconciled() {
     install(&mut ctl, token, &device);
     assert!(Operation::prepare(&mut ctl, token, input(&device)).is_err());
     let unsupported = Input {
-        method: Method::VlessTls,
+        method: Method::Engine(Protocol::Vless),
         acknowledge_profiles: true,
         ..input(&device)
     };
@@ -335,7 +343,11 @@ async fn reverted_entry_probes_only_the_original_listener_and_keeps_the_exit_bou
 
 #[test]
 fn guarded_pro_change_and_recovery_commit_the_board_and_installation_together() {
-    for method in [Method::SS[1], Method::VlessTls] {
+    for method in [
+        Method::SS[1],
+        Method::Engine(Protocol::Vless),
+        Method::Engine(Protocol::Wireguard),
+    ] {
         guarded_pro_change(method);
     }
 }
@@ -414,12 +426,165 @@ fn guarded_pro_change(method: Method) {
 }
 
 #[test]
+fn all_private_pairs_move_both_halves_rotate_and_reconcile_with_the_same_id() {
+    let (_root, _, mut ctl, secret) = fixture();
+    let token = secret.expose_secret();
+    let initial = direct();
+    install(&mut ctl, token, &initial);
+    for (i, p) in Protocol::ALL.into_iter().enumerate() {
+        let current = store::get(&ctl.db, initial.id).unwrap();
+        let method = Method::Engine(p);
+        let uuid = Uuid::new_v4();
+        let change = || Input {
+            expected_generation: current.generation,
+            method,
+            ..input(&current.identity)
+        };
+        let invalid = |credential_uuid, vless_uuid| Input {
+            credential_uuid,
+            vless_uuid,
+            ..change()
+        };
+        for request in [
+            invalid(Some(initial.id), None),
+            invalid(Some(uuid), Some(uuid)),
+            Input {
+                rotate_key: false,
+                ..change()
+            },
+        ] {
+            assert!(Operation::prepare(&mut ctl, token, request).is_err());
+        }
+        if p != Protocol::Vless {
+            assert!(Operation::prepare(&mut ctl, token, invalid(None, Some(uuid))).is_err());
+        }
+        if !method.custom_uuid() {
+            assert!(Operation::prepare(&mut ctl, token, invalid(Some(uuid), None)).is_err());
+        }
+        let op = Operation::prepare(
+            &mut ctl,
+            token,
+            Input {
+                credential_uuid: method.custom_uuid().then_some(uuid),
+                ..change()
+            },
+        )
+        .ok()
+        .unwrap();
+        let config = op.replacement_config.clone();
+        let Endpoint::Vless(client) = &op.replacement else {
+            panic!("expected managed client")
+        };
+        assert_eq!(client.protocol, p);
+        if method.custom_uuid() {
+            assert!(client.uuid == uuid);
+        }
+        let mut moved_client = client.clone();
+        let mut moved_server =
+            waymesh_engine::ServerConfig::from_relay_json(config.expose_secret().as_bytes())
+                .unwrap();
+        assert_eq!(moved_server.protocol, p);
+        assert!(moved_server.uuid == client.uuid);
+        let journal = Journal::read(&ctl.db).unwrap().unwrap();
+        let public = json!(store::list(&ctl.db).unwrap()).to_string();
+        for config in [json!(&moved_server), json!(&moved_client)] {
+            for pointer in ["/uuid", "/auth", "/wireguard/private_key"] {
+                if let Some(value) = config.pointer(pointer).and_then(Value::as_str) {
+                    assert!(!public.contains(value));
+                    for bytes in [&journal.intent, &journal.candidate] {
+                        assert!(!bytes.windows(value.len()).any(|s| s == value.as_bytes()));
+                    }
+                }
+            }
+        }
+        let resume = Recovery {
+            expected_generation: current.generation,
+            ..recovery(&initial, op.intent.change_id)
+        };
+        drop(op);
+        let op = Operation::resume(&ctl, token, resume).ok().unwrap();
+        assert!(op.replacement_config.expose_secret() == config.expose_secret());
+        op.finish(&mut ctl.db, committed()).unwrap();
+        let row = store::get(&ctl.db, initial.id).unwrap();
+        let port = PORT + 1 + i as u16;
+        let movement = Input {
+            expected_generation: row.generation,
+            rotate_key: false,
+            new_port: port,
+            ..input(&row.identity)
+        };
+        let op = Operation::prepare(&mut ctl, token, movement).ok().unwrap();
+        moved_client.endpoint.set_port(port);
+        moved_server.listen.set_port(port);
+        let Endpoint::Vless(after) = &op.replacement else {
+            panic!("expected managed client")
+        };
+        assert!(
+            moved_client.config_json().unwrap().expose_secret()
+                == after.config_json().unwrap().expose_secret()
+        );
+        assert!(
+            moved_server.config_json().unwrap().expose_secret()
+                == op.replacement_config.expose_secret()
+        );
+        op.finish(&mut ctl.db, committed()).unwrap();
+        let row = store::get(&ctl.db, initial.id).unwrap();
+        let rotation = || Input {
+            expected_generation: row.generation,
+            ..input(&row.identity)
+        };
+        let reuse = Input {
+            credential_uuid: Some(moved_client.uuid),
+            ..rotation()
+        };
+        assert!(Operation::prepare(&mut ctl, token, reuse).is_err());
+        let op = Operation::prepare(&mut ctl, token, rotation())
+            .ok()
+            .unwrap();
+        let Endpoint::Vless(fresh) = &op.replacement else {
+            panic!("expected managed client")
+        };
+        assert!(fresh.uuid != moved_client.uuid);
+        let old = json!(moved_server);
+        let new: Value = serde_json::from_str(op.replacement_config.expose_secret()).unwrap();
+        for pointer in [
+            "/key_pem",
+            "/certificate_pem",
+            "/auth",
+            "/wireguard/private_key",
+            "/wireguard/peer_public_key",
+        ] {
+            if old.pointer(pointer).is_some() {
+                assert!(
+                    new.pointer(pointer).is_some() && new.pointer(pointer) != old.pointer(pointer)
+                );
+            }
+        }
+        op.finish(
+            &mut ctl.db,
+            Resolution {
+                outcome: Outcome::Reverted,
+                check: Some(passing()),
+            },
+        )
+        .unwrap();
+        let Endpoint::Vless(restored) = ready(&ctl, token, initial.id, false).ok().unwrap() else {
+            panic!("expected managed client")
+        };
+        assert!(
+            restored.config_json().unwrap().expose_secret()
+                == moved_client.config_json().unwrap().expose_secret()
+        );
+    }
+}
+
+#[test]
 fn vless_port_move_preserves_both_halves_and_rotation_reissues_them() {
     use waymesh_engine::ServerConfig;
     let (_root, _, mut ctl, secret) = fixture();
     let token = secret.expose_secret();
     let id = Identity {
-        method: Method::VlessTls,
+        method: Method::Engine(Protocol::Vless),
         ..direct()
     };
     let plan = install(&mut ctl, token, &id);
@@ -557,7 +722,7 @@ async fn vless_custom_bearer_stays_sealed_during_restart_and_rollback_probes_old
     let result = op
         .check(
             Outcome::Reverted,
-            Some((Err(ProbeError::Vless), None)),
+            Some((Err(ProbeError::Engine(Protocol::Vless)), None)),
             async |ep| {
                 assert!(ep.ss().key.expose_secret() == original.endpoint.ss().key.expose_secret());
                 passing()

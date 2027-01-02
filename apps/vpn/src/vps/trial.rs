@@ -8,7 +8,7 @@ use waymesh_provision::{
     TrialTransport,
 };
 
-const MAX_PRO: usize = 6;
+const OPTION_PORTS: usize = 6;
 
 #[derive(Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
@@ -62,12 +62,12 @@ pub(super) struct Pending {
     fingerprint: String,
     port: u16,
     #[serde(skip)]
-    tcp_only: Option<bool>,
+    transport: TrialTransport,
 }
 
 pub(super) fn pending(db: &Connection) -> waymesh_access::Result<Vec<Pending>> {
     let mut stmt = db.prepare(
-        "SELECT id,server,ssh_port,fingerprint,port,tcp_only FROM vps_trials ORDER BY rowid",
+        "SELECT id,server,ssh_port,fingerprint,port,tcp_only,protocol FROM vps_trials ORDER BY rowid",
     )?;
     Ok(stmt
         .query_map([], |row| {
@@ -83,7 +83,7 @@ pub(super) fn pending(db: &Connection) -> waymesh_access::Result<Vec<Pending>> {
                 ssh_port: row.get(2)?,
                 fingerprint: row.get(3)?,
                 port: row.get(4)?,
-                tcp_only: row.get(5)?,
+                transport: receipt(row.get(5)?, row.get(6)?)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
@@ -100,29 +100,45 @@ pub(super) fn ensure_clean(db: &Connection, server: Ipv4Addr) -> waymesh_access:
     Ok(())
 }
 
-impl Pending {
-    fn transport(&self) -> TrialTransport {
-        match self.tcp_only {
-            Some(true) => TrialTransport::Vless,
-            Some(false) => TrialTransport::Shadowsocks,
-            None => TrialTransport::Unknown,
-        }
+// A collected systemd unit has no metadata left. Keep the exact protocol
+// for a retry, and never guess a listener from a malformed receipt.
+fn receipt(tcp_only: Option<bool>, protocol: Option<String>) -> rusqlite::Result<TrialTransport> {
+    match (tcp_only, protocol.as_deref()) {
+        (Some(true), None | Some("vless")) => Ok(TrialTransport::Vless),
+        (Some(false), None) => Ok(TrialTransport::Shadowsocks),
+        (None, None) => Ok(TrialTransport::Unknown),
+        (None, Some(name)) => name
+            .parse::<Protocol>()
+            .map(TrialTransport::from)
+            .map_err(|_| rusqlite::Error::InvalidQuery),
+        _ => Err(rusqlite::Error::InvalidQuery),
     }
+}
 
+impl Pending {
     fn register(&self, db: &mut Connection) -> waymesh_access::Result<()> {
+        // A pre-upgrade binary must treat any unfamiliar pair as Unknown,
+        // requiring both listeners to be absent on cleanup.
+        let (tcp_only, protocol) = match self.transport {
+            TrialTransport::Vless => (Some(true), Some(Protocol::Vless)),
+            TrialTransport::Shadowsocks => (Some(false), None),
+            TrialTransport::Engine(p) => (None, Some(p)),
+            TrialTransport::Unknown => return Err(Error::Invalid),
+        };
         let tx = db.transaction()?;
         change::ensure_clean(&tx)?;
         ensure_clean(&tx, self.server)?;
         tx.execute(
-            "INSERT INTO vps_trials(id,server,ssh_port,fingerprint,port,tcp_only)
-             VALUES(?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO vps_trials(id,server,ssh_port,fingerprint,port,tcp_only,protocol)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![
                 self.id.to_string(),
                 self.server.to_string(),
                 self.ssh_port,
                 self.fingerprint,
                 self.port,
-                self.tcp_only
+                tcp_only,
+                protocol.map(Protocol::as_str)
             ],
         )?;
         store::commit(tx)
@@ -206,12 +222,7 @@ impl Inventory {
 
     fn validate(&self, channels: &[Channel], index: usize) -> waymesh_access::Result<()> {
         let simple = self.declared.is_some();
-        let max = if simple {
-            waymesh_link::Method::ALL.len() + 1
-        } else {
-            MAX_PRO
-        };
-        if index >= channels.len() || channels.len() > max {
+        if index >= channels.len() || channels.len() > Method::COUNT {
             return Err(Error::Invalid);
         }
         for (i, c) in channels.iter().enumerate() {
@@ -243,7 +254,7 @@ impl Inventory {
         report.suggested = additional
             .into_iter()
             .filter(|p| available(p) && !self.reserved(p.port))
-            .take(MAX_PRO - 1)
+            .take(OPTION_PORTS - 1)
             .collect();
         if self.reserved(report.ports[0].port) {
             report.ports[0].state = PortState::Conflict;
@@ -251,21 +262,28 @@ impl Inventory {
         report
     }
 
-    fn requests(self, port: u16, method: Method) -> (Vec<PortRequest>, Vec<u16>) {
-        // A TCP-only search may return an earlier port with UDP in use,
-        // displacing a valid suggestion from a mixed wizard. For suggestions
-        // retain the wizard's stricter inventory. A declared VLESS attempt
-        // always checks TCP only, even when it shares a port with SS trials.
-        let tcp_only = method == Method::VlessTls
-            && self
-                .declared
-                .as_ref()
-                .is_none_or(|setup| setup.vless_only || setup.ports.contains(&port));
-        let ports = self
-            .declared
-            .map_or_else(|| vec![port], |setup| setup.ports);
-        let vless = if tcp_only { ports.clone() } else { Vec::new() };
-        (ports.into_iter().map(request).collect(), vless)
+    fn requests(self, port: u16, method: Method) -> (Vec<PortRequest>, Vec<(u16, Protocol)>) {
+        let (ports, mut protocols) = self.declared.map_or_else(
+            || (vec![port], vec![]),
+            |setup| (setup.ports, setup.protocols),
+        );
+        if ports.contains(&port) {
+            // Same-port comparisons may switch the outer socket on each
+            // attempt. Recheck this method, not the wizard's initial choice.
+            protocols.retain(|(p, _)| *p != port);
+            if let Some(protocol) = method.protocol() {
+                protocols.push((port, protocol));
+            }
+        } else if protocols.len() != ports.len()
+            || protocols
+                .iter()
+                .any(|(_, p)| Some(p.transport()) != method.protocol().map(Protocol::transport))
+        {
+            // Do not widen a mixed wizard's suggestion window or admit an
+            // alternative checked for TCP alone to a UDP trial (or vice versa).
+            protocols.clear();
+        }
+        (ports.into_iter().map(request).collect(), protocols)
     }
 }
 
@@ -321,17 +339,17 @@ pub(super) async fn options(
     // preflight suggestion window. No packets are sent to any of these ports.
     let ports: Vec<_> = std::iter::once(port)
         .chain((20000..=20127).filter(|p| *p != port && !inventory.reserved(*p)))
-        .take(MAX_PRO)
+        .take(OPTION_PORTS)
         .map(request)
         .collect();
-    let vless = if input.method == Method::VlessTls {
-        ports.iter().map(|p| p.port).collect()
-    } else {
-        Vec::new()
-    };
-    let report = waymesh_provision::preflight_trial(&target, &ports, RELAY.len(), &vless)
-        .await
-        .map_err(remote)?;
+    let protocols: Vec<_> = ports
+        .iter()
+        .filter_map(|p| Some((p.port, input.method.protocol()?)))
+        .collect();
+    let report =
+        waymesh_provision::preflight_trial_with_protocols(&target, &ports, RELAY.len(), &protocols)
+            .await
+            .map_err(remote)?;
     Ok(Json(json!(inventory.alternatives(report))))
 }
 
@@ -346,13 +364,15 @@ pub(super) async fn start(
         owner,
         input,
         RELAY,
-        waymesh_provision::preflight_trial,
+        waymesh_provision::preflight_trial_with_protocols,
         |target, id, port, method, binary| async move {
             match method {
                 Method::Shadowsocks(cipher) => {
                     waymesh_provision::trial(&target, id, port, cipher, binary).await
                 }
-                Method::VlessTls => waymesh_provision::trial_vless(&target, id, port, binary).await,
+                Method::Engine(protocol) => {
+                    waymesh_provision::trial_engine(&target, id, port, protocol, binary).await
+                }
             }
         },
     )
@@ -367,13 +387,18 @@ async fn run<F>(
     owner: Bearer,
     input: Attempt,
     binary: &'static [u8],
-    inspect_host: impl AsyncFnOnce(&Target, &[PortRequest], usize, &[u16]) -> Result<Preflight, Problem>,
+    inspect_host: impl AsyncFnOnce(
+        &Target,
+        &[PortRequest],
+        usize,
+        &[(u16, Protocol)],
+    ) -> Result<Preflight, Problem>,
     execute: impl FnOnce(Target, Uuid, u16, Method, &'static [u8]) -> F + Send + 'static,
 ) -> Reply
 where
     F: Future<Output = Result<TrialReport, Problem>> + Send + 'static,
 {
-    let (lease, (token, target, (ports, vless), pending, method)) = app
+    let (lease, (token, target, (ports, protocols), pending, method)) = app
         .exclusive(owner, move |ctl, token| {
             let target = ssh_target(
                 input.server,
@@ -392,7 +417,9 @@ where
                 ssh_port: input.ssh_port,
                 fingerprint: target.fingerprint.clone(),
                 port,
-                tcp_only: Some(method == Method::VlessTls),
+                transport: method
+                    .protocol()
+                    .map_or(TrialTransport::Shadowsocks, TrialTransport::from),
             };
             let ports = inventory.requests(port, method);
             Ok((
@@ -406,7 +433,7 @@ where
         .await?;
     app.vps.worker.idle().await?;
     require_relay(binary)?;
-    let mut report = inspect_host(&target, &ports, binary.len(), &vless)
+    let mut report = inspect_host(&target, &ports, binary.len(), &protocols)
         .await
         .map_err(remote)?;
     let port = pending.port;
@@ -427,7 +454,7 @@ where
         })
         .await?;
         let outcome = execute(target, id, port, method, binary).await;
-        let clean = outcome != Err(Problem::Cleanup);
+        let clean = !matches!(outcome, Err(Problem::Cleanup | Problem::CleanupListener));
         let report = if clean {
             clear(&app, id).await?;
             outcome.map_err(remote)?
@@ -450,7 +477,7 @@ pub(super) async fn cleanup(
 ) -> Reply {
     let Json(input) = input.map_err(|_| Error::Invalid)?;
     recover(app, owner, input, |target, row| async move {
-        waymesh_provision::cleanup_trial(&target, row.id, row.port, row.transport()).await
+        waymesh_provision::cleanup_trial(&target, row.id, row.port, row.transport).await
     })
     .await
 }

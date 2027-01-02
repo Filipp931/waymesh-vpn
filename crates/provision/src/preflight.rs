@@ -6,6 +6,7 @@ use super::{
 };
 use serde::Serialize;
 use std::fmt::Write;
+use waymesh_engine::Protocol;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy)]
@@ -80,7 +81,14 @@ pub async fn preflight(
     ports: &[PortRequest],
     binary_size: usize,
 ) -> Result<Preflight, Error> {
-    preflight_with_vless(target, ports, binary_size, &[]).await
+    preflight_with_protocols(target, ports, binary_size, &[]).await
+}
+
+fn vless_subset(ports: &[u16]) -> Result<Vec<(u16, Protocol)>, Error> {
+    if ports.len() > 16 {
+        return Err(Error::Input);
+    }
+    Ok(ports.iter().map(|&port| (port, Protocol::Vless)).collect())
 }
 
 /// Check only external TCP for the direct VLESS subset. An empty subset
@@ -91,7 +99,18 @@ pub async fn preflight_with_vless(
     binary_size: usize,
     vless_ports: &[u16],
 ) -> Result<Preflight, Error> {
-    let request = inventory_with_vless(target.address, ports, binary_size, vless_ports)?;
+    preflight_with_protocols(target, ports, binary_size, &vless_subset(vless_ports)?).await
+}
+
+/// Each engine port has one direct protocol. Omitted ports use Shadowsocks.
+/// Alternatives must be free on every outer transport in the request.
+pub async fn preflight_with_protocols(
+    target: &Target,
+    ports: &[PortRequest],
+    binary_size: usize,
+    protocols: &[(u16, Protocol)],
+) -> Result<Preflight, Error> {
+    let request = inventory_with_protocols(target.address, ports, binary_size, protocols)?;
     let reply = ssh::exchange(target, request).await?;
     parse(&reply, target.address.port(), ports)
 }
@@ -104,7 +123,17 @@ pub async fn preflight_trial(
     binary_size: usize,
     vless_ports: &[u16],
 ) -> Result<Preflight, Error> {
-    let request = trial_inventory(target.address, ports, binary_size, vless_ports)?;
+    preflight_trial_with_protocols(target, ports, binary_size, &vless_subset(vless_ports)?).await
+}
+
+/// Like `preflight_with_protocols` for one temporary relay. No saved IDs or exits.
+pub async fn preflight_trial_with_protocols(
+    target: &Target,
+    ports: &[PortRequest],
+    binary_size: usize,
+    protocols: &[(u16, Protocol)],
+) -> Result<Preflight, Error> {
+    let request = trial_inventory(target.address, ports, binary_size, protocols)?;
     let reply = ssh::exchange(target, request).await?;
     parse(&reply, target.address.port(), ports)
 }
@@ -113,7 +142,7 @@ pub(super) fn trial_inventory(
     address: SocketAddr,
     ports: &[PortRequest],
     binary_size: usize,
-    vless_ports: &[u16],
+    protocols: &[(u16, Protocol)],
 ) -> Result<Request<'static>, Error> {
     if ports
         .iter()
@@ -121,7 +150,7 @@ pub(super) fn trial_inventory(
     {
         return Err(Error::Input);
     }
-    let mut request = inventory_with_vless(address, ports, binary_size, vless_ports)?;
+    let mut request = inventory_with_protocols(address, ports, binary_size, protocols)?;
     request.header.replace_range(.."check".len(), "trial");
     Ok(request)
 }
@@ -132,21 +161,31 @@ pub(super) fn inventory(
     ports: &[PortRequest],
     binary_size: usize,
 ) -> Result<Request<'static>, Error> {
-    inventory_with_vless(address, ports, binary_size, &[])
+    inventory_with_protocols(address, ports, binary_size, &[])
 }
 
+#[cfg(test)]
 pub(super) fn inventory_with_vless(
     address: SocketAddr,
     ports: &[PortRequest],
     binary_size: usize,
     vless_ports: &[u16],
 ) -> Result<Request<'static>, Error> {
+    inventory_with_protocols(address, ports, binary_size, &vless_subset(vless_ports)?)
+}
+
+pub(super) fn inventory_with_protocols(
+    address: SocketAddr,
+    ports: &[PortRequest],
+    binary_size: usize,
+    protocols: &[(u16, Protocol)],
+) -> Result<Request<'static>, Error> {
     validate_address(address)?;
     if !(1..=16).contains(&ports.len())
         || !(64..=128 * 1024 * 1024).contains(&binary_size)
-        || vless_ports.len() > ports.len()
-        || vless_ports.iter().enumerate().any(|(i, v)| {
-            vless_ports[..i].contains(v)
+        || protocols.len() > ports.len()
+        || protocols.iter().enumerate().any(|(i, (v, _))| {
+            protocols[..i].iter().any(|(port, _)| port == v)
                 || !ports.iter().any(|p| p.port == *v && p.source.is_none())
         })
     {
@@ -170,8 +209,9 @@ pub(super) fn inventory_with_vless(
             .id
             .map(|v| v.simple().to_string())
             .unwrap_or_else(|| "-".into());
-        let source = if vless_ports.contains(&request.port) {
-            "vless".to_owned()
+        let source = if let Some((_, protocol)) = protocols.iter().find(|(p, _)| *p == request.port)
+        {
+            protocol.to_string()
         } else if let Some(ip) = request.source {
             check_peer(address.ip(), ip)?;
             ip.to_string()

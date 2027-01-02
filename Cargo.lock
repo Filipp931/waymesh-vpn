@@ -5112,6 +5112,8 @@ dependencies = [
 name = "waymesh-engine"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "bytes",
  "getrandom 0.4.4",
  "nix 0.31.4",
  "rcgen",
@@ -5125,6 +5127,8 @@ dependencies = [
  "tokio",
  "uuid",
  "waymesh-link",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

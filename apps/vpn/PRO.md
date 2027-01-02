@@ -33,11 +33,12 @@ installer receives only the corresponding verified installation UUIDs.
 Exit source addresses come from the entry host.
 
 Use the three [Shadowsocks 2022 methods](README.md#multiple-channels) for
-any role. Direct desktop channels also accept `vless-tls`. This method uses
-one TCP listener for TLS 1.3 and carries UDP traffic through XUDP. Include
-the reviewed port in `vless_ports` on `/api/vps/preflight` for VLESS only.
-Each group can mix these desktop methods. The board stores only the method
-and other public settings. The vault owns the private credentials.
+any role. Direct desktop channels also accept all managed engine methods
+in `GET /api/vps`. Include the exact reviewed `{port, method}` in
+`engine_channels` on `/api/vps/preflight` for these channels. For
+Shadowsocks omit this list. Each group can mix desktop methods. The
+board stores only the method and other public settings. The vault owns
+the private credentials.
 
 Choose one to six distinct direct or entry channels per group. The default
 rule selects the Windows group. One member uses the single connection path.
@@ -77,18 +78,19 @@ You can start with one saved host and no channels, groups or rules.
 **Choose automatically** reads the SSH fingerprint. Compare it with the
 provider console before confirming. The console saves the pin if necessary.
 After a fresh root login, **Run trials** checks local port availability and
-tries three Shadowsocks 2022 ciphers and VLESS TLS on temporary listeners.
+compares the four [Auto methods](TRIALS.md) on temporary listeners.
 It can use suggested free ports and reuse a port between trials. No permanent
 service is installed during this comparison.
 
 Turn off **Auto** for manual control. Set a port and method for one channel
 or use **Add backups manually** to prepare a pool without measurements.
 **Preliminary trials** lets you inspect the ports first, edit the candidate
-list, and run just the checked rows. A VLESS inventory checks TCP only.
-Each actual trial repeats the inventory for its own method. The available
+list, and run just the checked rows. An explicit selection can include
+all thirteen methods. Review the upload size before continuing. Each
+trial repeats the inventory for its own method and outer socket. The available
 ports shown in the editor cannot establish reachability from the client.
 
-The [trial table](TRIALS.md) shows TCP and UDP or XUDP measurements.
+The [trial table](TRIALS.md) shows TCP and UDP application measurements.
 The best complete result is selected as primary, with successful backups
 on distinct ports in score order. Choose another primary, exclude rows or
 edit the parameters and test again. Changing a port or method clears that
@@ -142,8 +144,8 @@ A direct or entry probe checks both transports. Never probe an exit directly.
 
 To [edit an installed channel](CHANNEL-EDIT.md), select **Edit on VPS**
 on its reviewed `keep` step or in the channel dialog. Confirm the pin and
-provide a fresh SSH login. A method change requires rotation. A direct
-VLESS rotation can accept a new write-only UUIDv4 or generate one. When
+provide a fresh SSH login. A method change requires rotation. VLESS,
+VMess and TUIC rotations can accept a new write-only UUIDv4 or generate one. When
 a change is pending, choose **Recover channel** on the board and sign in
 again to reconcile that operation. Leave the old values in the
 board until the operation finishes. A confirmed change commits the new

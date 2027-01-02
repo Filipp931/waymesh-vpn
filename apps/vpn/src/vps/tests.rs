@@ -5,6 +5,7 @@ use crate::control::now;
 use tokio::sync::oneshot;
 
 mod chain;
+mod engine;
 mod resume;
 mod vless;
 

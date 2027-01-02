@@ -7,9 +7,10 @@ read -r action id change old_port new_port size binary_sum old_sum new_sum old_m
    $size =~ ^[1-9][0-9]{0,3}$ && $binary_sum =~ ^[a-f0-9]{64}$ &&
    $old_sum =~ ^[a-f0-9]{64}$ && $new_sum =~ ^[a-f0-9]{64}$ && $old_sum != "$new_sum" ]] || exit 45
 if [[ -z $old_mode && -z $new_mode ]]; then old_mode=ss; new_mode=ss; fi
-[[ ( $old_mode == ss || $old_mode == vless ) && ( $new_mode == ss || $new_mode == vless ) ]] || exit 45
+if [[ $old_mode == ss ]]; then old_mode=both; else old_mode=$(engine_transport "$old_mode") || exit 45; fi
+if [[ $new_mode == ss ]]; then new_mode=both; else new_mode=$(engine_transport "$new_mode") || exit 45; fi
 max_config=1024
-if [[ $new_mode == vless ]]; then max_config=4096; fi
+if [[ $new_mode != both ]]; then max_config=4096; fi
 (( old_port >= 1024 && old_port <= 65535 && new_port >= 1024 && new_port <= 65535 && size <= max_config )) || exit 45
 
 refuse() { echo refused; exit "$1"; }
@@ -151,14 +152,14 @@ transport=$old_mode
 ready || refuse 46
 reservations "$dir" || refuse 42
 check_destination() {
-    local port=$new_port transport=$new_mode source=- listeners
+    local port=$new_port transport=$new_mode source=-
     [[ -z ${reserved[$port]:-} && -z ${reserved[$old_port]:-} ]] || refuse 43
     if [[ $port != "$old_port" ]]; then
         unused_port || refuse "$?"
-    elif [[ $old_mode == vless && $new_mode == ss ]]; then
-        # A same-port conversion to SS newly reserves UDP.
-        listeners=$(ss -H -anu "sport = :$port") || refuse 40
-        [[ -z $listeners ]] || refuse 43
+    elif [[ $old_mode != both && $old_mode != "$new_mode" ]]; then
+        # Same-port switches need the socket not held by the previous relay.
+        if [[ $old_mode == tcp ]]; then unused_port udp || refuse "$?"
+        else unused_port tcp || refuse "$?"; fi
     fi
     check_firewall || refuse 44
 }

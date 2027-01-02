@@ -2,11 +2,13 @@ read -r action id port size config_size binary_sum config_sum source extra || ex
 [[ $id =~ ^[0-9a-f]{32}$ && -z $extra ]] || exit 45
 if [[ $action == install || $action == verify ]]; then
     max_config=1024
-    if [[ $source == vless ]]; then transport=vless; source=-; max_config=4096; fi
+    if [[ $source != - && ! $source =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        transport=$(engine_transport "$source") || exit 45
+        source=-; max_config=4096
+    fi
     [[ $port =~ ^[1-9][0-9]{3,4}$ && $size =~ ^[1-9][0-9]{1,8}$ &&
        $config_size =~ ^[1-9][0-9]{0,3}$ && $binary_sum =~ ^[0-9a-f]{64}$ &&
-       $config_sum =~ ^[0-9a-f]{64}$ &&
-       ( $source == - || $source =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ) ]] || exit 45
+       $config_sum =~ ^[0-9a-f]{64}$ ]] || exit 45
     (( port >= 1024 && port <= 65535 && size >= 64 && size <= 134217728 && config_size <= max_config )) || exit 45
 elif [[ $action != remove || -n $port ]]; then
     exit 45
@@ -114,11 +116,13 @@ if present "$dir" || present "$link" || present "$boot"; then
        $(digest "$dir/config.json") == "$config_sum" ]] || exit 42
     if (( !resume )); then
         ready || exit 46
+        check_firewall || exit 44
         echo unchanged
         exit 0
     fi
     if loaded && systemctl is-active --quiet "$unit"; then
         owned && ready || exit 46
+        check_firewall || exit 44
         rm -- "$dir/pending" || exit 47
         echo unchanged
         exit 0

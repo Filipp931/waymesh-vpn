@@ -2,7 +2,7 @@
 //! No relay, init process, firewall or listener is started.
 use crate::{
     Firewall, Os, PortRequest, PortState, Preflight, Request, Uuid, preflight,
-    tests::{binary, configuration, ssh_address, vless_config},
+    tests::{binary, configuration, engine_config, ssh_address, vless_config},
 };
 use std::{
     fs,
@@ -10,9 +10,11 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
 };
+use waymesh_engine::{Protocol, Transport};
 use waymesh_link::{Endpoint, Method};
 
 mod change;
+mod engine;
 mod trial;
 
 struct Tree(PathBuf);

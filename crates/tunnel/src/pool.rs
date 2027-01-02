@@ -6,7 +6,7 @@ use tokio::{
     task::JoinSet,
     time::{Instant, MissedTickBehavior, interval_at, sleep},
 };
-use waymesh_engine::ChannelEndpoint;
+use waymesh_engine::{ChannelEndpoint, Client};
 
 const ROTATION: Duration = Duration::from_secs(60);
 const STREAK: u8 = 3;
@@ -32,15 +32,34 @@ pub(crate) async fn drive(
 /// Endpoint::probe authenticates fresh TCP and UDP challenges concurrently
 /// under one five-second deadline. One silent server cannot serialize a round.
 pub(crate) async fn measure(endpoints: &[ChannelEndpoint]) -> Samples {
+    measure_with_attached(endpoints, None).await
+}
+
+/// An attached WireGuard peer has only one authenticated return path.
+/// Run its two challenges on that instance, alongside the fresh probes.
+pub(crate) async fn measure_with_attached(
+    endpoints: &[ChannelEndpoint],
+    attached: Option<(usize, &Client)>,
+) -> Samples {
+    let mut samples = [None; MAX_ENDPOINTS];
     let mut tasks = JoinSet::new();
-    for (index, endpoint) in endpoints.iter().cloned().enumerate() {
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        if attached.is_some_and(|(active, _)| active == index) {
+            continue;
+        }
+        let endpoint = endpoint.clone();
         tasks.spawn(async move {
             let start = Instant::now();
             endpoint.probe().await.ok()?;
             Some((index, start.elapsed().as_millis().clamp(1, 5000) as u16))
         });
     }
-    let mut samples = [None; MAX_ENDPOINTS];
+    if let Some((index, client)) = attached {
+        let start = Instant::now();
+        if client.probe().await.is_ok() {
+            samples[index] = Some(start.elapsed().as_millis().clamp(1, 5000) as u16);
+        }
+    }
     while let Some(result) = tasks.join_next().await {
         if let Ok(Some((index, ms))) = result {
             samples[index] = Some(ms);

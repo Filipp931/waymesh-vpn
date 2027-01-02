@@ -1,4 +1,4 @@
-//! The sole outbound on a relay. Never give untrusted targets to a DNS
+//! The sole application outbound on a relay. Never give untrusted targets to a DNS
 //! resolver. Check later XUDP targets as strictly as the initial one.
 use std::{
     collections::HashSet,
@@ -21,7 +21,7 @@ use tokio::{
 };
 use waymesh_link::{PROBE_ADDR, PROBE_LEN, public_ipv4};
 
-const MAX_TARGETS: usize = 128;
+pub(crate) const MAX_TARGETS: usize = 128;
 const CONNECT: Duration = Duration::from_secs(10);
 type Task<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
 
@@ -35,18 +35,47 @@ pub enum Egress {
     Fixture(SocketAddr),
 }
 
-impl Egress {
-    fn authenticated(self, session: &SessionInfo) -> io::Result<SocketAddr> {
-        if session.inbound_tag != "in" || session.user.as_deref() != Some("device") {
+pub(crate) struct Gate {
+    policy: Egress,
+    peer: Option<(String, Ipv4Addr)>,
+}
+
+impl Gate {
+    fn authenticated(&self, session: &SessionInfo) -> io::Result<SocketAddr> {
+        let matches = match &self.peer {
+            None => session.user.as_deref() == Some("device"),
+            Some((key, ip)) => {
+                session.inbound_type == "wireguard"
+                    && session.user.as_deref() == Some(key.as_str())
+                    && session.source.ip() == *ip
+            }
+        };
+        if session.inbound_tag != "in" || !matches {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        self.destination(&session.destination)
+        self.policy.destination(&session.destination)
+    }
+}
+
+impl Egress {
+    pub(crate) fn device(self) -> Gate {
+        Gate {
+            policy: self,
+            peer: None,
+        }
+    }
+
+    pub(crate) fn wireguard(self, key: String, ip: Ipv4Addr) -> Gate {
+        Gate {
+            policy: self,
+            peer: Some((key, ip)),
+        }
     }
 
     fn allows(self, addr: SocketAddr) -> bool {
         #[cfg(test)]
         if let Self::Fixture(target) = self {
-            return target.ip().is_loopback() && addr == target;
+            return target.ip().is_loopback() && addr == tests::alias(target);
         }
         self == Self::Relay && allows_public(addr)
     }
@@ -98,13 +127,13 @@ fn off_host(_: Ipv4Addr) -> bool {
     false
 }
 
-impl HostOutbound for Egress {
+impl HostOutbound for Gate {
     fn stream<'a>(&'a self, session: &'a SessionInfo, _: &'a Via) -> Task<'a, HostStream> {
         Box::pin(async move {
             let addr = self.authenticated(session)?;
             if addr == PROBE_ADDR {
                 let (stream, mut responder) = tokio::io::duplex(PROBE_LEN);
-                let wait = *self == Self::ProbesOnly;
+                let wait = self.policy == Egress::ProbesOnly;
                 embed::spawn("waymesh TCP probe", async move {
                     let _ = timeout(CONNECT, async {
                         let mut nonce = [0; PROBE_LEN];
@@ -119,6 +148,8 @@ impl HostOutbound for Egress {
                 });
                 return Ok(HostStream::new(stream));
             }
+            #[cfg(test)]
+            let addr = self.policy.fixture_socket(addr);
             let stream = timeout(CONNECT, TcpStream::connect(addr)).await??;
             stream.set_nodelay(true)?;
             Ok(HostStream::new(stream))
@@ -137,7 +168,7 @@ impl HostOutbound for Egress {
             let relay = UdpRelay {
                 socket: Arc::new(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?),
                 targets: Arc::new(Mutex::new(HashSet::new())),
-                policy: *self,
+                policy: self.policy,
             };
             Ok(Datagrams {
                 recv: Box::new(relay.clone()),
@@ -195,7 +226,10 @@ impl DatagramSend for UdpRelay {
             {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            self.socket.send_to(data, addr).await?;
+            let target = *addr;
+            #[cfg(test)]
+            let target = self.policy.fixture_socket(target);
+            self.socket.send_to(data, target).await?;
             targets.insert(*addr);
             Ok(())
         })
@@ -207,6 +241,12 @@ impl DatagramRecv for UdpRelay {
         Box::pin(async move {
             loop {
                 let (size, source) = self.socket.recv_from(buf).await?;
+                #[cfg(test)]
+                let source = if self.policy == Egress::Fixture(source) {
+                    tests::alias(source)
+                } else {
+                    source
+                };
                 if self.targets.lock().await.contains(&source) {
                     return Ok((size, Address::Ip(source)));
                 }

@@ -10,16 +10,18 @@ mod trial;
 pub use access::{add_owner_key, check_access};
 pub use preflight::{
     Firewall, Os, PortReport, PortRequest, PortState, Preflight, install_dependencies, preflight,
-    preflight_trial, preflight_with_vless,
+    preflight_trial, preflight_trial_with_protocols, preflight_with_protocols,
+    preflight_with_vless,
 };
 pub use ssh::Removal;
-pub use trial::{TrialReport, TrialTransport, cleanup_trial, trial, trial_vless};
+pub use trial::{TrialReport, TrialTransport, cleanup_trial, trial, trial_engine, trial_vless};
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use waymesh_engine::Protocol;
 use waymesh_link::{RelayRole, public_ipv4};
 use zeroize::Zeroizing;
 
@@ -84,7 +86,7 @@ pub enum Error {
     Conflict,
     #[error("The required relay port is already in use. Review the saved installation.")]
     Port,
-    #[error("Check the host firewall for inbound TCP. Shadowsocks also requires inbound UDP.")]
+    #[error("Check the host firewall for the selected listener. Shadowsocks requires TCP and UDP.")]
     Firewall,
     #[error("Incomplete upload or checksum mismatch.")]
     Transfer,
@@ -108,7 +110,7 @@ pub async fn discover(address: SocketAddr) -> Result<String, Error> {
     ssh::discover(address).await
 }
 
-/// Start the relay and check its local sockets (TCP only for VLESS). The caller must
+/// Start the relay and check its required local sockets. The caller must
 /// separately verify reachability and authentication from outside the VPS.
 pub async fn install(
     target: &Target,
@@ -184,7 +186,7 @@ enum Script {
 struct Listener {
     port: u16,
     role: RelayRole,
-    vless_uuid: Option<Uuid>,
+    engine: Option<(Protocol, Uuid)>,
 }
 
 impl Listener {
@@ -195,7 +197,7 @@ impl Listener {
             return Ok(Self {
                 port: plan.listener.addr().port(),
                 role: plan.role,
-                vless_uuid: None,
+                engine: None,
             });
         }
         let server =
@@ -203,7 +205,7 @@ impl Listener {
         Ok(Self {
             port: server.listen.port(),
             role: RelayRole::Direct,
-            vless_uuid: Some(server.uuid),
+            engine: Some((server.protocol, server.uuid)),
         })
     }
 }
@@ -237,12 +239,11 @@ impl<'a> Request<'a> {
         }
         let plan = Listener::parse(config)?;
         // A bearer UUID must never be reused as public installation metadata.
-        if plan.port != port || plan.vless_uuid == Some(id) {
+        if plan.port != port || plan.engine.is_some_and(|(_, uuid)| uuid == id) {
             return Err(Error::Input);
         }
         let source = match plan.role {
-            RelayRole::Direct if plan.vless_uuid.is_some() => "vless".to_owned(),
-            RelayRole::Direct => "-".to_owned(),
+            RelayRole::Direct => plan.engine.map_or("-", |(p, _)| p.as_str()).to_owned(),
             RelayRole::Entry { upstream } => {
                 let ip = upstream.addr().host().parse().map_err(|_| Error::Input)?;
                 check_peer(ssh.ip(), ip)?;

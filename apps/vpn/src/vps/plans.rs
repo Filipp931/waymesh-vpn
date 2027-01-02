@@ -34,7 +34,7 @@ pub(super) struct Draft {
 pub(super) struct TrialPorts {
     pub ports: Vec<u16>,
     pub device: bool,
-    pub vless_only: bool,
+    pub protocols: Vec<(u16, waymesh_engine::Protocol)>,
 }
 
 impl Draft {
@@ -53,7 +53,11 @@ impl Draft {
         Ok(TrialPorts {
             ports: self.channels.iter().map(|c| c.port).collect(),
             device: setup.device,
-            vless_only: self.channels.iter().all(|c| c.method == Method::VlessTls),
+            protocols: self
+                .channels
+                .iter()
+                .filter_map(|c| Some((c.port, c.method.protocol()?)))
+                .collect(),
         })
     }
 

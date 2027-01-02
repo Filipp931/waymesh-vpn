@@ -243,12 +243,12 @@ impl Plan {
                 );
             }
             if c.method()
-                .is_none_or(|method| method == Method::VlessTls && c.role != "direct")
+                .is_none_or(|method| method.protocol().is_some() && c.role != "direct")
             {
                 errors.add(
                     format!("{path}.method"),
                     "method",
-                    "Choose Shadowsocks 2022 or, for a direct desktop channel, VLESS TLS.",
+                    "Choose a supported channel method. Entry and exit require Shadowsocks 2022.",
                 );
             }
             if c.role == "entry" {

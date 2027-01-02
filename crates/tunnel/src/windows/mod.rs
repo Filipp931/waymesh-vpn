@@ -73,7 +73,7 @@ pub(super) async fn run(
             // the packet pump to retire its current attachment before rollback.
             let control = async move {
                 pool.supervise(
-                    || pool::measure(channels),
+                    || probes.selector().measure(),
                     initial,
                     ready,
                     status,

@@ -15,7 +15,7 @@ use std::{
 };
 
 use shadowsocks::{ProxyListener, ProxySocket, ServerConfig, config::ServerType, context::Context};
-use waymesh_engine::{Egress as EngineEgress, ServerConfig as Vless};
+use waymesh_engine::{Egress as EngineEgress, ServerConfig as EngineConfig};
 use waymesh_link::{RelayPlan, RelayRole, relay_plan};
 use zeroize::Zeroizing;
 
@@ -71,7 +71,7 @@ fn run() -> Result<(), &'static str> {
 
 enum Config {
     Shadowsocks(Box<RelayPlan>),
-    Vless(Vless),
+    Engine(Box<EngineConfig>),
 }
 
 impl Config {
@@ -87,11 +87,11 @@ impl Config {
             }
             return Ok(Self::Shadowsocks(Box::new(plan)));
         }
-        let config = Vless::from_relay_json(bytes).map_err(|_| invalid)?;
+        let config = EngineConfig::from_relay_json(bytes).map_err(|_| invalid)?;
         if trial.is_some_and(|port| port != config.listen.port()) {
             return Err(invalid.into());
         }
-        Ok(Self::Vless(config))
+        Ok(Self::Engine(Box::new(config)))
     }
 
     async fn serve(self, trial: bool) -> io::Result<()> {
@@ -106,7 +106,7 @@ impl Config {
                     result = relay.serve(Route::probes()) => result,
                 }
             }
-            Self::Vless(config) => {
+            Self::Engine(config) => {
                 let policy = if trial {
                     EngineEgress::ProbesOnly
                 } else {

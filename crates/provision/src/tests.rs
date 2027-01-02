@@ -38,12 +38,46 @@ pub(super) fn configuration(port: u16) -> SecretString {
 }
 
 pub(super) fn vless_config(port: u16) -> SecretString {
-    let (_, relay) = waymesh_engine::generate_pair(
+    engine_config(Protocol::Vless, port)
+}
+
+pub(super) fn engine_config(protocol: Protocol, port: u16) -> SecretString {
+    let (_, relay) = waymesh_engine::generate_pair_for(
+        protocol,
         (Ipv4Addr::LOCALHOST, port).into(),
         (Ipv4Addr::UNSPECIFIED, port).into(),
     )
     .unwrap();
     relay.config_json().unwrap()
+}
+
+#[test]
+fn refuse_ambiguous_engine_inventory_or_trial_ownership() {
+    let port = PortRequest {
+        id: None,
+        port: 9001,
+        source: None,
+    };
+    let ports = [port, PortRequest { port: 9002, ..port }];
+    let query = |protocols: &[(u16, Protocol)]| {
+        preflight::inventory_with_protocols(ssh_address(22), &ports, 1024, protocols)
+    };
+    let engine = [(9001, Protocol::Tuic)];
+    assert!(query(&engine).is_ok());
+    assert!(query(&[(9001, Protocol::Vmess), (9001, Protocol::Tuic)]).is_err());
+    assert!(query(&[(9003, Protocol::Wireguard)]).is_err());
+    let exit = PortRequest {
+        source: Some(Ipv4Addr::new(100, 128, 0, 1)),
+        ..port
+    };
+    let owned = PortRequest {
+        id: Some(Uuid::new_v4()),
+        ..port
+    };
+    assert!(preflight::inventory_with_protocols(ssh_address(22), &[exit], 1024, &engine).is_err());
+    for port in [exit, owned] {
+        assert!(preflight::trial_inventory(ssh_address(22), &[port], 1024, &engine).is_err());
+    }
 }
 
 #[test]

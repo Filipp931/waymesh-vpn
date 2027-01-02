@@ -210,18 +210,19 @@ impl StepGuard {
         token: &str,
         (server, ssh, pin): (Ipv4Addr, u16, &str),
         ports: &[u16],
-        vless: &[u16],
+        protocols: &[(u16, waymesh_engine::Protocol)],
         source: Option<Ipv4Addr>,
     ) -> Result<()> {
         let (_, expected) = self.resolve(ctl, token, false)?;
         require(
             target(&expected, server, ssh, pin)
                 && ports == [expected.port]
-                && (if expected.method == Method::VlessTls {
-                    vless == ports
-                } else {
-                    vless.is_empty()
-                })
+                && protocols
+                    == expected
+                        .method
+                        .protocol()
+                        .map(|p| (expected.port, p))
+                        .as_slice()
                 && source == expected.role.source(),
         )
     }

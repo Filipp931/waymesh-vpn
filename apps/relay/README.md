@@ -22,22 +22,31 @@ interface enumeration via netlink. Synchronize clocks on all machines.
 on the same IPv4 wildcard port for Shadowsocks. Restrict ingress at the VPS firewall.
 Rotate a compromised key and restart the affected relays to revoke it.
 
-For direct VLESS, use [waymesh-engine](../../crates/engine/README.md)
-`generate_pair(endpoint, listen)` with `listen` set to `0.0.0.0` and the
+For direct [engine pairs](../../crates/engine/README.md) use
+`generate_pair_for(protocol, endpoint, listen)` with `listen` set to `0.0.0.0` and the
 same unprivileged port. Keep the client credential on the desktop. Pass only
-the server's `config_json()` to the provisioner. The server verifies the
-key pair during the dry check. TLS 1.3 protects VLESS TCP and XUDP on one
-TCP listener. No inbound UDP permission is needed. The permanent server uses
+the server's `config_json()` to the provisioner. The original VLESS file
+without a protocol field remains valid. The relay checks the typed server
+credential before binding.
+
+| Private pair | Inbound socket for both challenges |
+| --- | --- |
+| VLESS, Trojan, VMess, AnyTLS, Sail, HTTP, SOCKS over TLS | TCP |
+| Hysteria2, TUIC over QUIC | UDP |
+| Userspace WireGuard | UDP |
+
+Each pair uses a single external listener. WireGuard needs no kernel tunnel,
+privileged network access or device. The permanent server uses
 `Egress::Relay` and awaits engine shutdown on SIGTERM. Verify both private
 challenges with `ClientConfig::probe` before using the profile.
 
 ## Temporary probe listener
 
 The provisioner's transient service invokes `--probe-only PORT`. It reads
-one direct JSON configuration line (SS up to 1024 bytes, VLESS up to
+one direct JSON configuration line (SS up to 1024 bytes, engine up to
 4096 bytes, plus LF) from SSH
 stdin. The configured and requested ports must agree. It emits `ready`
-after binding the required listener(s). VLESS uses `Egress::ProbesOnly`.
+after binding the required listener(s). All engine pairs use `Egress::ProbesOnly`.
 Only the authenticated 32-byte readiness
 challenge can receive a reply. All forwarding and routed files are refused.
 EOF, another input byte or the 30-second serving limit ends the listener.
@@ -82,7 +91,7 @@ echo at `192.0.2.1:1` terminates on the direct relay or B. Use provider egress
 rules for additional internal destinations, public NAT aliases and any
 address changes during active flows.
 
-The [VLESS limits](../../crates/engine/README.md) apply to the embedded engine.
+See the [engine limits](../../crates/engine/README.md) for private pairs.
 The Shadowsocks process limits concurrent TCP connections and UDP sessions to 512 each.
 Both the accepted TCP socket and the connection to the target use
 `TCP_NODELAY`. A request or response may span several writes. Its last

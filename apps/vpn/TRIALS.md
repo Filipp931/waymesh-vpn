@@ -9,21 +9,32 @@ trial. Recovery also works without the embedded binary.
 
 ## Choosing ports
 
-In the wizard, save the direct setup and call `POST /api/vps/preflight` with
-its port list. Include the subset of direct desktop VLESS ports in
-`vless_ports`. Use free declared or suggested ports. Select up to four
-distinct desktop methods, the three Shadowsocks 2022 ciphers and
-`vless-tls`. Device trials support only the three ciphers. Several methods
-may use one port in sequence. Each trial repeats the inventory for the
-saved list. For a declared port it checks the selected method. A suggested
-port must still be present. When a wizard includes Shadowsocks, suggestions
-must remain free for both TCP and UDP even when testing VLESS.
+Read `GET /api/vps` first. The desktop Auto selection uses the four
+`methods` marked `auto`. These are Shadowsocks AES-256-GCM, VLESS TLS,
+Hysteria 2 and WireGuard. Each attempt uploads a fresh copy of the
+embedded relay. Multiply the number of selected rows by `relay_bytes` for
+the expected payload, excluding SSH overhead and any later installation.
+Show the selection and cost before starting. Comparing all thirteen
+desktop methods requires an explicit selection. A separate device can
+compare only the three Shadowsocks 2022 ciphers.
+
+In the wizard, save a direct setup and call `POST /api/vps/preflight` with
+its port list. Include the [managed engine channels](README.md#multiple-channels)
+as `engine_channels` with one `{port, method}` per engine port. For example,
+`{"ports":[18000,18001],"engine_channels":[{"port":18001,"method":"tuic"}]}`
+checks both sockets on 18000 and UDP on 18001. The older `vless_ports`
+list is still accepted by itself. Use free declared or suggested ports.
+Select up to thirteen distinct desktop methods. Several methods may use
+one port in sequence. Each trial repeats the inventory for the saved list.
+For a declared port it checks the selected method on that attempt. A
+suggested port must still be present. A mixed inventory or a trial with
+a different outer transport requires both TCP and UDP on suggestions.
 
 In Pro, save the confirmed host. Pass `pro` with the current `version` and
 `host_id` on each request. `POST /api/vps/trial-options` also takes a starting
 `port` and an optional `method`. It returns a preflight report with that port in `ports` and up to
 five free alternatives in `suggested`. These come from a local socket
-inventory over SSH. Manual choices are allowed. Use one to six distinct
+inventory over SSH. Manual choices are allowed. Use one to thirteen distinct
 port and method pairs on the same host.
 
 Ports must be at least 1024. Exclude SSH sockets, saved installations, other
@@ -31,11 +42,11 @@ wizard reservations, unfinished batches and dedicated hops. Use only a
 `free` port without a `restricted` firewall report. An `unknown` firewall
 result gives no assurance that either transport can reach the VPS.
 
-Shadowsocks needs both inbound TCP and UDP. A VLESS trial uses TLS 1.3
-on one TCP listener, including for XUDP. Use `method: "vless-tls"` in
-trial options to request TCP-only suggestions. Omitting the method keeps
-the Shadowsocks inventory. An inventory covering both methods suggests
-ports free for both protocols.
+Shadowsocks needs both inbound TCP and UDP. The other methods use one
+TCP or UDP listener. Pass the selected `method` to trial options to check
+that listener. Omitting the method keeps the Shadowsocks inventory.
+For example, VLESS carries UDP through XUDP on TCP, while TUIC carries
+both traffic types over QUIC on UDP.
 
 ## Running a comparison
 
@@ -48,8 +59,8 @@ before dispatch. One expiring unit serves only authenticated probe traffic.
 
 Each successful HTTP response has `cleanup_confirmed` and one row in
 `results`. The row contains `id`, `port`, `method`, `cleanup_confirmed`,
-`tcp_ms`, `udp_ms` and `median_ms`. For VLESS, `udp_ms` measures the XUDP
-challenge over TLS. Each transport needs three successes.
+`tcp_ms`, `udp_ms` and `median_ms`. The two measurements cover the inner
+application challenges regardless of the outer socket. Each needs three successes.
 The combined score is the median of the slower time in each paired round.
 Missing measurements are null. Rank only fully measured rows with
 confirmed cleanup by ascending combined score. Use TCP, then UDP, then
@@ -63,7 +74,7 @@ runs automatically. Recheck `GET /api/vps` before retrying.
 ## Recovery and installation
 
 Before any remote change the console commits a fresh UUIDv4, server,
-SSH port, fingerprint, trial port and whether the trial uses TCP alone.
+SSH port, fingerprint, trial port and the listener protocol.
 `GET /api/vps` exposes the identity and port fields
 as `trial_pending` rows, including after a restart or a forgotten plan.
 While `busy` is true the attempt may still be running. An uncertain cleanup
@@ -77,8 +88,10 @@ No retry uploads a binary or starts another trial.
 
 The retry checks the saved port even if systemd has already collected the
 unit. Shadowsocks requires both the TCP and UDP listeners to be absent.
-VLESS checks only TCP. For an older receipt without a recorded transport,
-the console requires both unless the exact unit still identifies VLESS.
+Engine pairs require their recorded TCP or UDP listener to be absent.
+The console preserves the legacy TCP-only VLESS marker. For a receipt
+without a recorded transport, it requires both unless the exact unit
+still identifies a legacy VLESS listener.
 If another service now listens there, the retry leaves it alone and keeps
 the host blocked. Inspect the listener before trying again. A TCP socket in
 `TIME_WAIT` does not prevent cleanup confirmation. The inventory can still

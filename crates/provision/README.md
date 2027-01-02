@@ -7,8 +7,11 @@ library paths. If absent, repair the host manually. Removal remains available.
 The caller supplies a trusted Linux relay executable (up to 128 MiB), a private
 configuration and a port from 1024 through 65535 distinct from the SSH port.
 [Shadowsocks](../link/README.md) requires TCP and UDP and up to 1024 config
-bytes. [VLESS TLS](../engine/README.md) requires TCP only and up to 4096
-config bytes. XUDP shares the TLS listener. The client validates
+bytes. [Engine pairs](../engine/README.md) accept up to 4096 config bytes
+and need only one IPv4 listener. VLESS, Trojan, VMess, AnyTLS, Sail, HTTP
+and SOCKS use TCP. Hysteria2, TUIC and userspace WireGuard use UDP.
+Both authenticated application challenges travel over that listener.
+The client validates
 the method, key and port before login. Use `change::Change` to replace an
 installed direct or entry listener. Provisioning leaves SSH, firewall,
 routing and DNS settings alone. Only an explicit, separate dependency action
@@ -23,12 +26,12 @@ can install packages.
    secrets stay in memory. The relay configuration travels over SSH stdin and
    persists on the VPS in a root-only file.
 3. Call `preflight` with the selected ports, saved UUIDs if any, the binary
-   length and the allowed entry source for a dedicated exit. For VLESS use
-   `preflight_with_vless(target, ports, binary_size, vless_ports)`. Supply
-   a distinct subset of direct port numbers. All-VLESS checks suggest
-   TCP-only alternatives. Mixed checks suggest ports free on both protocols.
-   Resolve failures
-   and repeat the check. A suggestion never changes a saved port.
+   length and the allowed entry source for a dedicated exit. For engine pairs use
+   `preflight_with_protocols(target, ports, binary_size, protocols)`. Supply
+   a distinct subset of direct ports as `(port, Protocol)` pairs. Omitted
+   ports use Shadowsocks. Suggestions require the union of the requested
+   transports. Even a stopped managed relay reserves its whole port.
+   Resolve failures and repeat the check. A suggestion never changes a saved port.
 4. Save the installation UUID, endpoint and relay key securely before calling
    `install`. A fresh installation returns `Created`. An identical, healthy
    deployment returns `Unchanged` after exchanging metadata only. For a
@@ -40,14 +43,15 @@ can install packages.
    cannot prove provider firewall or network reachability. If the external
    probe fails, only roll back a deployment this operation created.
 
-For direct VLESS, generate a fresh pair on the desktop with
-`waymesh_engine::generate_pair(endpoint, listen)`. Use the VPS numeric IPv4
+Generate a fresh direct pair on the desktop with
+`waymesh_engine::generate_pair_for(protocol, endpoint, listen)`. Use the VPS numeric IPv4
 and selected port for the client and the IPv4 wildcard and same port for
 the server. The installer takes the exact `ServerConfig::config_json()`.
 Keep both credentials encrypted on the desktop for retries. Only the server
-file travels to the VPS. Call `ClientConfig::probe` to check the pinned TLS
-identity, UUID and both independent challenges without external egress.
-The VLESS format has no entry or exit mode.
+file travels to the VPS. Call `ClientConfig::probe` to check both independent
+challenges using the generated TLS identity and device credential or
+WireGuard keys. No probe needs external egress. The entry and exit roles
+are reserved for Shadowsocks.
 
 For a two-hop channel, install the dedicated exit first. An exit restricts
 both listeners to traffic from the confirmed public entry IPv4 address. A
@@ -63,10 +67,10 @@ installation UUID and a fresh change UUID before calling `Change::run`. Supply
 the exact files produced by `config_json` or `entry_config_json` and the same
 executable as the original installation. An entry must keep its exit address,
 port, method and key. Changing an exit separately would strand its entry.
-Direct profiles can switch between SS2022 and VLESS, move ports or rotate
-credentials. Generate a fresh pair to replace the UUID, TLS certificate,
-server name, key and trust anchor together. A move back to SS2022 on the
-same port also checks UDP availability before restarting.
+Direct profiles can switch between SS2022 and any managed engine pair,
+move ports or rotate credentials. Generate a fresh pair to rotate the
+whole credential. A same-port conversion checks any newly required TCP
+or UDP socket before restarting.
 
 The pinned session locks /opt, verifies the existing files, unit, required
 listeners, port reservations and host firewall, then stages a private
@@ -89,13 +93,15 @@ profiles until recovery succeeds.
 
 ## Temporary direct channel tests
 
-Use `preflight_trial` with the same arguments as `preflight_with_vless`
+Use `preflight_trial_with_protocols` with the same arguments as `preflight_with_protocols`
 for a list of direct, unowned candidates. It checks systemd-run, the
 mount policy of /opt and memory for one upload. After an owner-approved
 preflight, call `trial` for one selected free port
-and SS method or `trial_vless(target, id, port, binary)` for a fresh TLS pair
-and an independent VLESS UUID. Record a fresh UUIDv4, the pinned target
-identity, port and `TrialTransport` before starting. Keep only the
+and SS method or `trial_engine(target, id, port, protocol, binary)` for
+a fresh engine pair. Record a fresh UUIDv4, the pinned target
+identity, port and `TrialTransport` before starting. Use `protocol.into()`
+for a typed engine pair. The VLESS-only `preflight_with_vless`,
+`preflight_trial` and `trial_vless` calls remain available. Keep only the
 information needed for a cleanup retry. Each
 attempt generates a new direct relay key and uses one authenticated SSH
 channel. The service receives the private JSON line through stdin. It
@@ -136,8 +142,8 @@ On cancellation, a lost reply or `Error::Cleanup`, retain the UUID and stop
 the batch. Call `cleanup_trial(target, id, port, transport)` with the
 original host pin and fresh login. It checks the service identity before
 stopping it and never takes ownership of a leftover path. Even when the
-unit has already disappeared, it checks the original TCP listener and,
-for Shadowsocks, UDP. Use `TrialTransport::Unknown` only for older receipts
+unit has already disappeared, it checks the original TCP or UDP listener,
+or both for Shadowsocks. Use `TrialTransport::Unknown` only for older receipts
 without a saved transport. In that case both listeners must be absent
 unless the original unit identifies VLESS. A remaining listener causes
 `Error::CleanupListener` and is never stopped by port. Keep the retry
@@ -186,10 +192,12 @@ lock on the existing /opt directory, creates no lock files and uploads no
 relay files. Free space must cover all requested binaries plus 16 MiB.
 The installer repeats the local checks under an exclusive directory lock.
 Another service can still bind before startup. All required sockets must belong to
-the new service before installation succeeds.
+the new service before installation succeeds. An unrelated socket on
+the unused transport is left alone. A shared listener, mismatched PID
+or extra listener owned by the relay on that port fails verification.
 
 Firewall results describe simple active UFW rules only. Inactive or unreadable
-UFW produces `unknown`. Installation also checks for blocking local rules.
+UFW produces `unknown`. Installation and verification also check for blocking local rules.
 Provider firewalls and public reachability remain unverified until probing.
 Running the SSH wrapper requires Bash, /usr/bin/env and /usr/bin/timeout.
 

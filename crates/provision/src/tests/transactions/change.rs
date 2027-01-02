@@ -1,6 +1,6 @@
 use super::{
-    Endpoint, Method, Request, Tree, Uuid, binary, configuration, fs, requested, ssh_address,
-    vless_config,
+    Endpoint, Method, Protocol, Request, Tree, Uuid, binary, configuration, engine_config, fs,
+    requested, ssh_address, vless_config,
 };
 use crate::{PortState, change::Change};
 use secrecy::{ExposeSecret, SecretString};
@@ -94,7 +94,8 @@ fn direct_conversion_rotation_and_interrupted_trial_restore_the_exact_transport(
     .unwrap();
     f.run(b"commit\n", 97, Some("echo trial"));
     assert_eq!(f.tree.send(&f.reconcile(), 0), "reverted\n");
-    f.verify(9001, &f.old);
+    // The local SS service is restored, but the firewall still lacks UDP.
+    f.tree.send(&f.install(9001, &f.old).verification(), 44);
     f.change = Uuid::new_v4();
     assert_eq!(f.run(b"commit\n", 0, None), "upload\ntrial\ncommitted\n");
     f.verify(9001, &f.new);
@@ -116,6 +117,58 @@ fn direct_conversion_rotation_and_interrupted_trial_restore_the_exact_transport(
     fs::remove_file(rules).unwrap();
     assert_eq!(f.run(b"commit\n", 0, None), "upload\ntrial\ncommitted\n");
     f.verify(9002, &f.new);
+    f.remove();
+}
+
+#[test]
+fn same_port_switch_checks_new_socket_then_recovers_the_exact_old_listener() {
+    let mut f = Fixture::new(9001);
+    for (new, required, conflict) in [
+        (engine_config(Protocol::Trojan, 9001), "tcp", None),
+        (
+            engine_config(Protocol::Tuic, 9001),
+            "udp",
+            Some("other-udp"),
+        ),
+        (engine_config(Protocol::Wireguard, 9001), "udp", None),
+        (
+            engine_config(Protocol::Vmess, 9001),
+            "tcp",
+            Some("other-tcp"),
+        ),
+        (
+            engine_config(Protocol::Hysteria2, 9001),
+            "udp",
+            Some("other-udp"),
+        ),
+        (configuration(9001), "tcp", Some("other-tcp")),
+    ] {
+        f.change = Uuid::new_v4();
+        f.new = new;
+        if let Some(flag) = conflict {
+            fs::write(f.tree.0.join(flag), []).unwrap();
+            assert_eq!(f.run(b"commit\n", 43, None), "refused\n");
+            fs::remove_file(f.tree.0.join(flag)).unwrap();
+        }
+        let other = if required == "tcp" { "udp" } else { "tcp" };
+        let rules = f.tree.0.join("ufw-rules");
+        fs::write(
+            &rules,
+            format!("Status: active\n9001/{other} ALLOW Anywhere\n"),
+        )
+        .unwrap();
+        assert_eq!(f.run(b"commit\n", 44, None), "refused\n");
+        fs::remove_file(rules).unwrap();
+        f.verify(9001, &f.old);
+        f.run(b"commit\n", 97, Some("echo trial"));
+        assert_eq!(f.tree.send(&f.reconcile(), 0), "reverted\n");
+        f.verify(9001, &f.old);
+        f.change = Uuid::new_v4();
+        assert_eq!(f.run(b"commit\n", 0, None), "upload\ntrial\ncommitted\n");
+        assert_eq!(f.tree.send(&f.reconcile(), 0), "committed\n");
+        f.verify(9001, &f.new);
+        std::mem::swap(&mut f.old, &mut f.new);
+    }
     f.remove();
 }
 

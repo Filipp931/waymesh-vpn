@@ -6,6 +6,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = "0.22"
+bytes = "1"
 getrandom = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 sail.workspace = true
@@ -17,6 +19,8 @@ time = "0.3"
 tokio.workspace = true
 uuid.workspace = true
 waymesh-link = { path = "../link" }
+x509-parser = { version = "0.18", features = ["verify"] }
+zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.31", features = ["net"] }

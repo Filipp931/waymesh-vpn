@@ -1,17 +1,38 @@
 use super::*;
-use crate::{Client, Server, generate_pair};
+use crate::{Client, Protocol, Server, Transport, generate_pair_for};
 use tokio::net::TcpListener;
 
 const LOCAL: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
 const LIMIT: Duration = Duration::from_secs(5);
 
-async fn launch(policy: Egress) -> (Client, Server) {
-    let addr = TcpListener::bind(LOCAL)
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let (client, server) = generate_pair(addr, addr).unwrap();
+// The userspace WireGuard IP stack rejects a reply sourced from 127/8.
+// Present a synthetic inner address, but use only the bound loopback socket.
+pub(super) fn alias(target: SocketAddr) -> SocketAddr {
+    (Ipv4Addr::new(192, 0, 2, 2), target.port()).into()
+}
+
+impl Egress {
+    pub(super) fn fixture_socket(self, addr: SocketAddr) -> SocketAddr {
+        if let Self::Fixture(target) = self {
+            assert!(target.ip().is_loopback() && addr == alias(target));
+            target
+        } else {
+            addr
+        }
+    }
+}
+
+async fn launch(protocol: Protocol, policy: Egress) -> (Client, Server) {
+    let addr = match protocol.transport() {
+        Transport::Tcp => TcpListener::bind(LOCAL)
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap(),
+        Transport::Udp => UdpSocket::bind(LOCAL).await.unwrap().local_addr().unwrap(),
+    };
+    let (client, server) = generate_pair_for(protocol, addr, addr)
+        .unwrap_or_else(|e| panic!("generating {protocol}: {e}"));
     let server = server.start(policy).await.unwrap();
     let client = client.start().await.unwrap();
     (client, server)
@@ -56,10 +77,18 @@ fn raw_dns_private_and_non_ipv4_targets_are_refused() {
 
 #[tokio::test]
 async fn authenticated_session_forwards_only_to_the_loopback_fixture() {
+    for protocol in Protocol::ALL {
+        forwarding(protocol).await;
+    }
+}
+
+async fn forwarding(protocol: Protocol) {
     let tcp = TcpListener::bind(LOCAL).await.unwrap();
     let target = tcp.local_addr().unwrap();
     let udp = UdpSocket::bind(target).await.unwrap();
-    let (client, server) = launch(Egress::Fixture(target)).await;
+    let (client, server) = launch(protocol, Egress::Fixture(target)).await;
+    let target = alias(target);
+    const SIZES: [usize; 3] = [1200, 1372, 1472];
     let payload: Vec<u8> = (0..65_537).map(|i| (i % 251) as u8).collect();
     let peer = async {
         let (mut stream, _) = tcp.accept().await.unwrap();
@@ -68,38 +97,62 @@ async fn authenticated_session_forwards_only_to_the_loopback_fixture() {
         assert_eq!(bytes, payload);
         stream.write_all(&bytes).await.unwrap();
         let mut bytes = [0; 2048];
-        let (n, src) = udp.recv_from(&mut bytes).await.unwrap();
-        assert_eq!(bytes[..n], payload[..1200]);
-        udp.send_to(&bytes[..n], src).await.unwrap();
+        for size in SIZES {
+            let (n, src) = udp.recv_from(&mut bytes).await.unwrap();
+            assert_eq!(bytes[..n], payload[..size]);
+            udp.send_to(&bytes[..n], src).await.unwrap();
+        }
     };
     let forward = async {
-        let mut stream = client.dial_tcp(target, LIMIT).await.unwrap();
+        let mut stream = client
+            .dial_tcp(target, LIMIT)
+            .await
+            .unwrap_or_else(|e| panic!("opening TCP over {protocol}: {e}"));
         stream.write_all(&payload).await.unwrap();
         let mut response = vec![0; payload.len()];
         stream.read_exact(&mut response).await.unwrap();
         assert_eq!(response, payload);
         let socket = client.dial_udp(target, LIMIT).await.unwrap();
-        socket.send(&payload[..1200]).await.unwrap();
         let mut buf = [0; 2048];
-        let (n, addr) = socket.recv_from(&mut buf).await.unwrap();
-        assert_eq!(addr, Address::Ip(target));
-        assert_eq!(buf[..n], payload[..1200]);
+        for size in SIZES {
+            socket
+                .send(&payload[..size])
+                .await
+                .unwrap_or_else(|_| panic!("sending {size} bytes over {protocol}"));
+            let (n, addr) = socket.recv_from(&mut buf).await.unwrap();
+            assert_eq!(addr, Address::Ip(target));
+            assert_eq!(buf[..n], payload[..size]);
+        }
     };
     timeout(LIMIT, async {
         tokio::join!(peer, forward);
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("timed out forwarding {protocol}"));
     client.stop().await.unwrap();
     server.stop().await.unwrap();
 }
 
 #[tokio::test]
 async fn probe_only_cannot_dial_a_local_tcp_or_udp_listener() {
+    for protocol in Protocol::ALL {
+        denied(protocol, Egress::ProbesOnly).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn relay_cannot_dial_a_local_tcp_or_udp_listener() {
+    for protocol in Protocol::ALL {
+        denied(protocol, Egress::Relay).await;
+    }
+}
+
+async fn denied(protocol: Protocol, policy: Egress) {
     let tcp = TcpListener::bind(LOCAL).await.unwrap();
     let target = tcp.local_addr().unwrap();
     let udp = UdpSocket::bind(target).await.unwrap();
-    let (client, server) = launch(Egress::ProbesOnly).await;
+    let (client, server) = launch(protocol, policy).await;
     client.probe().await.unwrap();
     // A client handshake may finish before the server decides on egress.
     // Wait for that decision rather than using a successful dial as proof.
@@ -140,6 +193,7 @@ async fn later_udp_packets_cannot_change_policy_or_inject_a_reply() {
         policy: Egress::Fixture(target),
     };
     let addr = relay.socket.local_addr().unwrap();
+    let target = alias(target);
     relay.send_to(b"hello", &Address::Ip(target)).await.unwrap();
     for denied in [
         Address::Ip(other.local_addr().unwrap()),

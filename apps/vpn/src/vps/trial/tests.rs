@@ -85,7 +85,22 @@ fn legacy_trial_receipts_survive_migration_without_guessing_the_transport() {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, id);
         assert_eq!(rows[0].port, 9001);
-        assert_eq!(rows[0].transport(), TrialTransport::Unknown);
+        assert_eq!(rows[0].transport, TrialTransport::Unknown);
+        assert!(ensure_clean(&db, IP).is_err());
+    }
+    for (flag, expected) in [
+        (true, TrialTransport::Vless),
+        (false, TrialTransport::Shadowsocks),
+    ] {
+        db.execute("UPDATE vps_trials SET tcp_only=?1", [flag])
+            .unwrap();
+        Vault::open(&db).unwrap();
+        assert_eq!(pending(&db).unwrap()[0].transport, expected);
+    }
+    for protocol in ["unknown", "wireguard"] {
+        db.execute("UPDATE vps_trials SET protocol=?1", [protocol])
+            .unwrap();
+        assert!(pending(&db).is_err());
         assert!(ensure_clean(&db, IP).is_err());
     }
 }
@@ -116,10 +131,10 @@ async fn inspect(
     _: &Target,
     ports: &[PortRequest],
     size: usize,
-    vless: &[u16],
+    protocols: &[(u16, Protocol)],
 ) -> Result<Preflight, Problem> {
     assert!(matches!(ports,[p] if p.port==17000 && p.id.is_none() && p.source.is_none()));
-    assert!(vless.is_empty());
+    assert!(protocols.is_empty());
     assert_eq!(size, BINARY.len());
     Ok(Preflight {
         os: Os::Debian,
@@ -195,13 +210,26 @@ async fn pin_version_reserved_ports_and_selection_are_checked_as_a_whole() {
     simple.declared.as_mut().unwrap().device = true;
     let mut mobile = attempt(id);
     simple.validate(&mobile.channels, 1).unwrap();
-    mobile.channels[2].method = Method::VlessTls;
+    mobile.channels[2].method = Method::Engine(Protocol::Vless);
     assert!(simple.validate(&mobile.channels, 1).is_err());
     simple.declared.as_mut().unwrap().device = false;
     let mut wizard = Inventory::authorize(&mut ctl, token, IP, &target, None, Some(id)).unwrap();
-    assert!(simple.requests(20001, Method::VlessTls).1.is_empty());
-    wizard.declared.as_mut().unwrap().vless_only = true;
-    assert_eq!(wizard.requests(20001, Method::VlessTls).1, [17000]);
+    assert!(
+        simple
+            .requests(20001, Method::Engine(Protocol::Vless))
+            .1
+            .is_empty()
+    );
+    wizard
+        .declared
+        .as_mut()
+        .unwrap()
+        .protocols
+        .push((17000, Protocol::Vless));
+    assert_eq!(
+        wizard.requests(20001, Method::Engine(Protocol::Vless)).1,
+        [(17000, Protocol::Vless)]
+    );
     let pro = Inventory::authorize(&mut ctl, token, IP, &target, guard(2), None).unwrap();
     for port in [22, 1023, 17000, 24000] {
         assert!(
@@ -209,9 +237,11 @@ async fn pin_version_reserved_ports_and_selection_are_checked_as_a_whole() {
                 .is_err()
         );
     }
-    let mut channels: Vec<_> = (0..6).map(|i| channel(20000 + i, 0)).collect();
-    pro.validate(&channels, 5).unwrap();
-    channels.push(channel(20006, 0));
+    let mut channels: Vec<_> = (0..Method::COUNT as u16)
+        .map(|i| channel(20000 + i, 0))
+        .collect();
+    pro.validate(&channels, Method::COUNT - 1).unwrap();
+    channels.push(channel(21000, 0));
     assert!(pro.validate(&channels, 0).is_err());
     assert!(
         pro.validate(&[channel(20000, 0), channel(20000, 0)], 0)
@@ -245,13 +275,134 @@ async fn pin_version_reserved_ports_and_selection_are_checked_as_a_whole() {
 }
 
 #[tokio::test]
+async fn every_simple_and_pro_trial_checks_one_outer_socket_and_keeps_its_cleanup_receipt() {
+    let (_dir, _, ctl, token, setup) = fixture();
+    let body = json!({"schema":1,"hosts":[{"id":"h","name":"h","server":IP,"ssh_port":22,"fingerprint":pin()}],
+        "channels":[],"groups":[],"rules":[]});
+    ctl.db
+        .execute_batch("CREATE TABLE pro_plan(id INTEGER PRIMARY KEY, version INTEGER, body BLOB)")
+        .unwrap();
+    ctl.db
+        .execute(
+            "INSERT INTO pro_plan VALUES(1,2,?1)",
+            [serde_json::to_vec(&body).unwrap()],
+        )
+        .unwrap();
+    let app = App::new(ctl, None);
+    let before = state_of(&app, &token).await;
+    assert_eq!(before["methods"], json!(channel::catalog()));
+    assert_eq!(before["relay_bytes"], RELAY.len());
+    for simple in [true, false] {
+        let port = if simple { 17000 } else { 19000 };
+        for index in 0..Method::COUNT {
+            let mut input = attempt(setup);
+            if !simple {
+                input.setup_id = None;
+                input.pro = Some(pro::HostGuard {
+                    version: 2,
+                    host_id: "h".into(),
+                });
+            }
+            input.index = index;
+            input.channels = before["methods"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| Channel {
+                    port,
+                    method: serde_json::from_value(row["method"].clone()).unwrap(),
+                })
+                .collect();
+            let selected = input.channels[index].method;
+            let reply = run(app.clone(), owner(&token).await, input, BINARY,
+                async |target, ports, size, protocols| {
+                    assert!(matches!(ports, [p] if p.port == port && p.id.is_none() && p.source.is_none()));
+                    assert_eq!(protocols, selected.protocol().map(|p| (port, p)).as_slice());
+                    let mut report = inspect(target, &[request(17000)], size, &[]).await?;
+                    report.ports = vec![free(port)];
+                    Ok(report)
+                },
+                move |_, _, p, method, _| async move {
+                    assert_eq!((p, method), (port, selected));
+                    Err(if simple {Problem::Cleanup} else {Problem::CleanupListener})
+                },
+            ).await.ok().unwrap().0;
+            assert_eq!(reply["cleanup_confirmed"], false);
+            assert_eq!(reply["results"][0]["method"], json!(selected));
+            let id = serde_json::from_value(reply["results"][0]["id"].clone()).unwrap();
+            let snapshot = state_of(&app, &token).await;
+            assert_eq!(snapshot["trial_pending"][0]["id"], json!(id));
+            assert!(app.complete(|ctl| ensure_clean(&ctl.db, IP)).await.is_err());
+            let cleanup = Cleanup {
+                id,
+                server: IP,
+                ssh_port: 22,
+                fingerprint: pin(),
+                password: Some("test".into()),
+                private_key: None,
+            };
+            let result = recover(
+                app.clone(),
+                owner(&token).await,
+                cleanup,
+                move |_, row| async move {
+                    assert_eq!(
+                        row.transport,
+                        selected
+                            .protocol()
+                            .map_or(TrialTransport::Shadowsocks, TrialTransport::from)
+                    );
+                    Ok(())
+                },
+            )
+            .await
+            .ok()
+            .unwrap()
+            .0;
+            assert_eq!(result["cleanup_confirmed"], true);
+        }
+    }
+    assert_eq!(state_of(&app, &token).await, before);
+}
+
+#[test]
+fn suggested_ports_must_remain_free_for_the_wizard_and_the_selected_trial() {
+    let requests = |declared: [Protocol; 2], selected, port| {
+        let inventory = Inventory {
+            server: IP,
+            saved: store::Saved::new(),
+            drafts: vec![],
+            protected: vec![],
+            declared: Some(plans::TrialPorts {
+                device: false,
+                ports: vec![17000, 17001],
+                protocols: vec![(17000, declared[0]), (17001, declared[1])],
+            }),
+        };
+        inventory.requests(port, Method::Engine(selected)).1
+    };
+    use Protocol::*;
+    assert!(requests([Tuic, Vless], Tuic, 20000).is_empty());
+    assert!(requests([Vless, Trojan], Wireguard, 20000).is_empty());
+    assert!(requests([Tuic, Wireguard], Socks, 20000).is_empty());
+    assert_eq!(
+        requests([Tuic, Wireguard], Hysteria2, 20000),
+        [(17000, Tuic), (17001, Wireguard)]
+    );
+    assert_eq!(
+        requests([Vless, Trojan], Wireguard, 17001),
+        [(17000, Vless), (17001, Wireguard)]
+    );
+}
+
+#[tokio::test]
 async fn vless_fourth_wizard_trial_requests_tcp_only_and_keeps_xudp_score() {
     let (_dir, _, ctl, token, id) = fixture();
     let app = App::new(ctl, None);
     let mut input = attempt(id);
     input.channels.push(Channel {
         port: 17000,
-        method: Method::VlessTls,
+        method: Method::Engine(Protocol::Vless),
     });
     input.index = 3;
     let result = run(
@@ -259,15 +410,15 @@ async fn vless_fourth_wizard_trial_requests_tcp_only_and_keeps_xudp_score() {
         owner(&token).await,
         input,
         BINARY,
-        async |target, ports, size, vless| {
-            assert_eq!(vless, [17000]);
+        async |target, ports, size, protocols| {
+            assert_eq!(protocols, [(17000, Protocol::Vless)]);
             let mut report = inspect(target, ports, size, &[]).await?;
             report.ports[0] = free(17000);
             Ok(report)
         },
         |_, _, port, method, _| async move {
             assert_eq!(port, 17000);
-            assert_eq!(method, Method::VlessTls);
+            assert_eq!(method, Method::Engine(Protocol::Vless));
             Ok(TrialReport {
                 tcp_ms: Some(12),
                 udp_ms: Some(17),
@@ -415,7 +566,7 @@ async fn pending_blocks_reuse_across_restart_and_forgotten_setup_until_exact_ret
             move |t, row| async move {
                 assert_eq!(row.id, uuid);
                 assert_eq!(row.port, 20000);
-                assert_eq!(row.transport(), TrialTransport::Shadowsocks);
+                assert_eq!(row.transport, TrialTransport::Shadowsocks);
                 assert!(matches!(t.credential, Credential::PrivateKey(_)));
                 Ok(())
             }
@@ -468,7 +619,7 @@ async fn vless_retry_keeps_the_receipt_while_a_listener_remains() {
     let (dir, password, ctl, token, id) = fixture();
     let app = App::new(ctl, None);
     let mut input = attempt(id);
-    input.channels[1].method = Method::VlessTls;
+    input.channels[1].method = Method::Engine(Protocol::Vless);
     let result = run(
         app.clone(),
         owner(&token).await,
@@ -499,7 +650,7 @@ async fn vless_retry_keeps_the_receipt_while_a_listener_remains() {
         cleanup,
         |_, row| async move {
             assert_eq!(row.port, 20000);
-            assert_eq!(row.transport(), TrialTransport::Vless);
+            assert_eq!(row.transport, TrialTransport::Vless);
             Err(Problem::CleanupListener)
         },
     )
@@ -557,8 +708,8 @@ async fn busy_tunnel_firewall_stale_suggestion_and_owner_logout_prevent_dispatch
                 owner(&token).await,
                 attempt(id),
                 BINARY,
-                async |target, ports, size, vless| {
-                    let mut report = inspect(target, ports, size, vless).await?;
+                async |target, ports, size, protocols| {
+                    let mut report = inspect(target, ports, size, protocols).await?;
                     if removed {
                         report.suggested.clear()
                     } else {
@@ -577,13 +728,13 @@ async fn busy_tunnel_firewall_stale_suggestion_and_owner_logout_prevent_dispatch
         owner(&token).await,
         attempt(id),
         BINARY,
-        async |target, ports, size, vless| {
+        async |target, ports, size, protocols| {
             let secret = token.clone();
             app.complete(move |ctl| ctl.access.logout(secret.expose_secret(), now()?))
                 .await
                 .ok()
                 .unwrap();
-            inspect(target, ports, size, vless).await
+            inspect(target, ports, size, protocols).await
         },
         never,
     )

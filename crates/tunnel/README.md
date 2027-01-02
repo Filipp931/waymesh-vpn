@@ -3,11 +3,12 @@
 `waymesh_tunnel::run_channels(endpoints, mode, shutdown, ready, status)` owns one
 Wintun adapter and the temporary routing and filtering state for one to six
 distinct IPv4 and port pairs. Each `waymesh_engine::ChannelEndpoint` selects
-Shadowsocks 2022 or VLESS over TLS 1.3 and XUDP. Both can coexist in one pool.
+Shadowsocks 2022 or a [managed Sail protocol](../engine/README.md).
+All can coexist in one pool, subject to the six-channel limit.
 `run_pool` and `run` retain the original Shadowsocks APIs. Pools with only
 Shadowsocks retain the Rust `shadowsocks-service` 1.25.0 TUN engine and
 the [method selected for the endpoint](../link/README.md). Pools with any
-VLESS channel use the [embedded Sail library](../engine/README.md) for all
+managed Sail channel use the embedded Sail library for all
 packet traffic. Neither branch starts a third-party VPN executable.
 Other operating systems return `Error::Unsupported`.
 
@@ -56,8 +57,9 @@ full license before redistribution. This crate contains no driver binary.
    before inserting routes. One transaction blocks off-tunnel public IPv4
    transport and confines each relay IP to the original interface and its
    selected ports for each protocol. Each Shadowsocks port allows TCP and UDP.
-   Each VLESS port allows TCP only. XUDP shares the TLS listener, even when
-   a Shadowsocks port exists on that same IP.
+   Hysteria2, TUIC and WireGuard ports allow UDP only. VLESS, Trojan,
+   VMess, AnyTLS, Sail, HTTP and SOCKS ports allow TCP only, including
+   encapsulated datagrams, even on a shared IP.
    The guard blocks the complement of each set
    using [inclusive ranges](https://learn.microsoft.com/en-us/windows/win32/api/fwptypes/ns-fwptypes-fwp_range0)
    and [integer conditions](https://learn.microsoft.com/en-us/windows-hardware/drivers/network/filtering-condition-data-types).
@@ -125,7 +127,7 @@ encrypted channel. It retries after 2, 4,
 | Priority | First healthy channel in request order. Return to an earlier channel after three consecutive wins. |
 | RoundRobin | Rotate to the next healthy channel on the first round at least 60 seconds after the last confirmed selection. |
 
-### VLESS and mixed pools
+### Managed Sail and mixed pools
 
 The [packet bridge](src/packets.rs) receives selection requests by index
 into the validated, ordered pool. Each attachment has a single fixed outbound
@@ -134,7 +136,13 @@ routes, DNS or adapters. The Windows worker pumps whole IPv4 packets between
 the adapter and the embedded stack. Health checks still traverse Wintun.
 Traffic can reach a directly authenticated candidate during verification.
 
-An ordinary successful round keeps the attachment. On a change, or a retry
+An ordinary successful round keeps the attachment. An attached WireGuard
+peer uses its live client for both direct challenges. A separate probe
+socket would take over the relay's return path. Duplicate relay keys are
+rejected even on different ports. After a failed live probe the bridge
+retires that client before the next handshake.
+
+On a change, or a retry
 after a failed round, the worker stops pumping and awaits detachment and
 shutdown before attaching the new stack. **Existing TCP connections and UDP
 associations can break**, including on switches between two VLESS relays.
@@ -272,8 +280,8 @@ associations can reuse one socket for multiple destinations
 Tests use synthetic routes, virtual time and a fake network. Linux and
 Windows tests also replace the real pinned balancer entry and inspect both
 protocol handles. Loopback packet tests exercise TCP and UDP through the
-real Sail packet stack, a stopped VLESS primary and a standby, and switches
-between VLESS and the original Shadowsocks server library on each method.
+real Sail packet stack, failover and recovery with VLESS and WireGuard,
+and switches between each managed protocol and all three Shadowsocks methods.
 They never load Wintun or edit machine settings.
 A separate disposable Windows machine
 is required to validate installation, real TCP and UDP, DNS selection,

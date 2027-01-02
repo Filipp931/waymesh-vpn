@@ -7,9 +7,11 @@ use crate::{
 fn send(tree: &Tree, id: Uuid, bytes: Option<&[u8]>, status: i32) -> String {
     let endpoint = Endpoint::generate(std::net::Ipv4Addr::LOCALHOST, 9001).unwrap();
     let image = binary();
-    let vless = tree.0.join("vless").exists();
-    let test = if vless {
-        Trial::vless(std::net::Ipv4Addr::LOCALHOST, 9001, &image).unwrap()
+    let protocol = fs::read_to_string(tree.0.join("protocol"))
+        .ok()
+        .map(|name| name.parse::<Protocol>().unwrap());
+    let test = if let Some(protocol) = protocol {
+        Trial::engine(protocol, std::net::Ipv4Addr::LOCALHOST, 9001, &image).unwrap()
     } else {
         Trial::shadowsocks(endpoint, &image).unwrap()
     };
@@ -19,8 +21,8 @@ fn send(tree: &Tree, id: Uuid, bytes: Option<&[u8]>, status: i32) -> String {
             9001,
             if tree.0.join("legacy").exists() {
                 TrialTransport::Unknown
-            } else if vless {
-                TrialTransport::Vless
+            } else if let Some(protocol) = protocol {
+                protocol.into()
             } else {
                 TrialTransport::Shadowsocks
             },
@@ -67,7 +69,13 @@ fn read_only_trial_inventory_needs_one_image_in_tmpfs_for_all_candidates() {
     let candidates = [9001, 9002, 9003, 9004].map(requested);
     let binary_size = 41 * 1024 * 1024;
     let query = || {
-        let req = preflight::trial_inventory(address, &candidates, binary_size, &[9001]).unwrap();
+        let req = preflight::trial_inventory(
+            address,
+            &candidates,
+            binary_size,
+            &[(9001, Protocol::Vless)],
+        )
+        .unwrap();
         preflight::parse(tree.send(&req, 0).as_bytes(), 22, &candidates).unwrap()
     };
     fs::write(tree.0.join("low-disk"), []).unwrap();
@@ -93,7 +101,7 @@ fn read_only_trial_inventory_needs_one_image_in_tmpfs_for_all_candidates() {
 fn vless_trial_and_cleanup_require_only_the_exact_tcp_listener_and_unit() {
     let tree = Tree::new();
     let id = Uuid::new_v4();
-    fs::write(tree.0.join("vless"), []).unwrap();
+    fs::write(tree.0.join("protocol"), "vless").unwrap();
     fs::write(tree.0.join("other-udp"), []).unwrap();
     fs::write(
         tree.0.join("ufw-rules"),
@@ -129,6 +137,46 @@ fn vless_trial_and_cleanup_require_only_the_exact_tcp_listener_and_unit() {
     fs::remove_file(tree.0.join("legacy")).unwrap();
     assert_eq!(send(&tree, id, None, 0), "clean\n");
     check_removed(&tree, id);
+}
+
+#[test]
+fn every_engine_trial_requires_the_saved_listener_and_exact_unit_description() {
+    for protocol in Protocol::ALL {
+        let tree = Tree::new();
+        let id = Uuid::new_v4();
+        fs::write(tree.0.join("protocol"), protocol.as_str()).unwrap();
+        let (other, residual, competing) = match protocol.transport() {
+            Transport::Tcp => ("other-udp", "residual", "competing-tcp"),
+            Transport::Udp => ("other-tcp", "residual-udp", "competing"),
+        };
+        fs::write(tree.0.join(other), []).unwrap();
+        fs::write(
+            tree.0.join("ufw-rules"),
+            format!(
+                "Status: active\n9001/{} ALLOW Anywhere\n",
+                protocol.transport().as_str()
+            ),
+        )
+        .unwrap();
+        fs::write(tree.0.join(competing), []).unwrap();
+        assert_eq!(
+            send(&tree, id, Some(&binary()), 46),
+            "upload\nrefused\nclean\n"
+        );
+        fs::remove_file(tree.0.join(competing)).unwrap();
+        check_removed(&tree, id);
+        fs::write(tree.0.join(residual), []).unwrap();
+        assert_eq!(send(&tree, id, Some(&binary()), 47), "upload\nready\n");
+        assert_eq!(send(&tree, id, None, 47), "occupied\n");
+        assert!(!tree.0.join("stopped").exists());
+        fs::remove_file(tree.0.join(residual)).unwrap();
+        assert_eq!(send(&tree, id, None, 0), "clean\n");
+        assert_eq!(
+            send(&tree, id, Some(&binary()), 0),
+            "upload\nready\nclean\n"
+        );
+        check_removed(&tree, id);
+    }
 }
 
 #[test]

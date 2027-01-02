@@ -48,13 +48,16 @@ not predict UAC approval, driver availability or route compatibility.
    closed. A six-byte header holds the version,
    selection mode and count. Each of 1–6 ordered records contains a numeric
    IPv4, port and method code. Shadowsocks methods 1–3 carry exactly 24 or
-   44 padded base64 characters according to the method. VLESS code 4 carries
+   44 padded base64 characters according to the method. Codes 4–13 select
+   VLESS, Trojan, VMess, Hysteria2, TUIC, AnyTLS, Sail, HTTP, SOCKS and
+   WireGuard in that order. Each carries
    a two-byte big-endian length and up to 4096 bytes of canonical
    [private client JSON](../engine/README.md). Check the length before
-   allocating and require the exact same endpoint in the JSON and header.
+   allocating and require the same protocol and endpoint in the JSON and
+   record. VLESS still omits the protocol field.
    A final marker closes the request (24,637 bytes maximum).
    Both peers check the whole list, including cross-protocol duplicate endpoints,
-   desktop address exclusions and keys. Credentials stay off the command
+   duplicate WireGuard peers, desktop address exclusions and keys. Credentials stay off the command
    line, environment, disk configuration and logs.
    Readiness requires a valid initial report after authenticated TCP and
    UDP checks. Nine-byte readiness and update frames carry a one-based

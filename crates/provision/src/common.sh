@@ -7,7 +7,17 @@ root=
 opt=$root/opt
 units=$root/etc/systemd/system
 wants=$units/multi-user.target.wants
-transport=ss
+transport=both
+
+# The private JSON never enters a shell argument. Accept only the protocol
+# tags emitted by the typed parser. Both challenges use this one ingress.
+engine_transport() {
+    case $1 in
+        vless|trojan|vmess|anytls|sail|http|socks) echo tcp ;;
+        hysteria2|tuic|wireguard) echo udp ;;
+        *) return 1 ;;
+    esac
+}
 
 # The Bookworm ELF links BoringSSL into the binary but needs the C++ ABI.
 # Check the distro library paths without running an uploaded executable.
@@ -19,10 +29,15 @@ relay_runtime() {
     return 1
 }
 
-# These are external sockets. VLESS carries both challenges over TCP.
+# These are external sockets, independent of the inner tunnel.
 unused_port() {
-    local options=-antu listeners
-    if [[ $transport == vless ]]; then options=-ant; fi
+    local options listeners
+    case ${1:-$transport} in
+        both) options=-antu ;;
+        tcp) options=-ant ;;
+        udp) options=-anu ;;
+        *) return 40 ;;
+    esac
     listeners=$(ss -H "$options" "sport = :$port") || return 40
     [[ -z $listeners ]] || return 43
 }
@@ -225,16 +240,18 @@ compatible() {
     [[ $(property LoadState) == not-found ]] || { our_link "$link" && loaded; }
 }
 ready() {
-    local pid sockets proto state rx tx local_addr peer users tcp=0 udp=0 need_udp=1
-    if [[ $transport == vless ]]; then need_udp=0; fi
+    local pid sockets proto state rx tx local_addr peer users tcp=0 udp=0 need_tcp=1 need_udp=1
+    if [[ $transport == tcp ]]; then need_udp=0; fi
+    if [[ $transport == udp ]]; then need_tcp=0; fi
     systemctl is-active --quiet "$unit" || return 1
     pid=$(property MainPID) || return 1
     [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
     sockets=$(ss -H -ltnup "sport = :$port") || return 1
     while read -r proto state rx tx local_addr peer users; do
-        # Ignore an unrelated UDP owner for a TCP-only listener, but never
-        # count an SS process as VLESS or accept a shared TCP socket.
-        if [[ $need_udp == 0 && $proto == udp && $users != *",pid=$pid,"* ]]; then continue; fi
+        # Ignore only unrelated owners on an unused transport. A second
+        # socket owned by this process, or a shared listener, fails closed.
+        if [[ ( ( $need_udp == 0 && $proto == udp ) || ( $need_tcp == 0 && $proto == tcp ) ) &&
+              $users == *",pid="* && $users != *",pid=$pid,"* ]]; then continue; fi
         [[ $local_addr == "0.0.0.0:$port" && $users == *",pid=$pid,"* ]] || return 1
         [[ ${users#*,pid=} != *",pid="* ]] || return 1
         case "$proto $state" in
@@ -243,7 +260,7 @@ ready() {
             *) return 1 ;;
         esac
     done <<< "$sockets"
-    (( tcp == 1 && udp == need_udp )) && [[ $(property MainPID) == "$pid" ]]
+    (( tcp == need_tcp && udp == need_udp )) && [[ $(property MainPID) == "$pid" ]]
 }
 # Never change a firewall. Recognize simple allow rules, and defer complicated
 # rulesets to the operator. Cloud firewall verification requires an outside probe.
@@ -260,10 +277,13 @@ ufw_allows() {
     return 1
 }
 ufw_ready() {
-    ufw_allows tcp && { [[ $transport == vless ]] || ufw_allows udp; }
+    { [[ $transport == udp ]] || ufw_allows tcp; } &&
+        { [[ $transport == tcp ]] || ufw_allows udp; }
 }
 check_firewall() {
-    local rules
+    local rules unused=
+    if [[ $transport == tcp ]]; then unused=udp; fi
+    if [[ $transport == udp ]]; then unused=tcp; fi
     if command -v ufw >/dev/null; then
         rules=$(ufw status) || return 1
         if grep -q '^Status: active' <<< "$rules"; then
@@ -274,16 +294,16 @@ check_firewall() {
         fi
     fi
     if systemctl is-active --quiet firewalld; then
-        firewall-cmd --query-port="$port/tcp" >/dev/null &&
-            { [[ $transport == vless ]] || firewall-cmd --query-port="$port/udp" >/dev/null; }
+        { [[ $transport == udp ]] || firewall-cmd --query-port="$port/tcp" >/dev/null; } &&
+            { [[ $transport == tcp ]] || firewall-cmd --query-port="$port/udp" >/dev/null; }
         return
     fi
     if command -v nft >/dev/null; then
         rules=$(nft list ruleset) || return 1
-        if [[ $transport == vless ]]; then
-            # Ignore only simple, unambiguous UDP rules. Mixed and default
+        if [[ -n $unused ]]; then
+            # Ignore only simple rules for the other socket. Mixed and default
             # drops still need manual review.
-            rules=$(grep -Ev '^[[:space:]]*udp dport [0-9]+ (drop|reject)$' <<< "$rules") ||
+            rules=$(grep -Ev "^[[:space:]]*$unused dport [0-9]+ (drop|reject)$" <<< "$rules") ||
                 [[ $? == 1 ]] || return 1
         fi
         if grep -Eq 'hook (input|ingress)' <<< "$rules" &&
@@ -291,8 +311,8 @@ check_firewall() {
     fi
     if command -v iptables-save >/dev/null; then
         rules=$(iptables-save -t filter) || return 1
-        if [[ $transport == vless ]]; then
-            rules=$(grep -Ev '^-A INPUT -p udp( -m udp)?( --dport [0-9]+)? -j (DROP|REJECT)$' <<< "$rules") ||
+        if [[ -n $unused ]]; then
+            rules=$(grep -Ev "^-A INPUT -p $unused( -m $unused)?( --dport [0-9]+)? -j (DROP|REJECT)$" <<< "$rules") ||
                 [[ $? == 1 ]] || return 1
         fi
         if grep -Eq '^:INPUT DROP|^-A INPUT .* -j (DROP|REJECT)' <<< "$rules"; then return 1; fi

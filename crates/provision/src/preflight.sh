@@ -4,15 +4,20 @@ read -r action ssh size count extra || exit 45
    $count =~ ^[1-9][0-9]?$ && -z $extra ]] || exit 45
 (( ssh <= 65535 && size >= 64 && size <= 134217728 && count <= 16 )) || exit 45
 declare -A ids=() sources=() transports=() tcp=() udp=()
-suggest=vless
+suggest=
 ports=()
 for ((i=0; i<count; i++)); do
     read -r id port source extra || exit 45
-    transport=ss
-    if [[ $source == vless ]]; then transport=vless; source=-; else suggest=ss; fi
+    transport=both
+    if [[ $source != - && ! $source =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        transport=$(engine_transport "$source") || exit 45
+        source=-
+    fi
+    if [[ -z $suggest ]]; then suggest=$transport
+    elif [[ $suggest != "$transport" ]]; then suggest=both; fi
     [[ $action != trial || ( $id == - && $source == - ) ]] || exit 45
     [[ ( $id == - || $id =~ ^[0-9a-f]{32}$ ) && $port =~ ^[1-9][0-9]{3,4}$ &&
-       ( $source == - || $source =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ) && -z $extra ]] || exit 45
+       -z $extra ]] || exit 45
     (( port >= 1024 && port <= 65535 )) || exit 45
     [[ -z ${ids[$port]:-} ]] || exit 45
     ids[$port]=$id
@@ -103,8 +108,10 @@ inspect() {
         done
     fi
     if [[ -n ${reserved[$port]:-} ]]; then report conflict
-    elif [[ $transport == vless ]]; then
+    elif [[ $transport == tcp ]]; then
         if [[ -n ${tcp[$port]:-} ]]; then report tcp; else report free; fi
+    elif [[ $transport == udp ]]; then
+        if [[ -n ${udp[$port]:-} ]]; then report udp; else report free; fi
     elif [[ -n ${tcp[$port]:-} && -n ${udp[$port]:-} ]]; then report tcp_udp
     elif [[ -n ${tcp[$port]:-} ]]; then report tcp
     elif [[ -n ${udp[$port]:-} ]]; then report udp
@@ -121,7 +128,8 @@ if (( count > 1 )); then source=-; fi
 transport=$suggest
 for ((port=20000; known && port<=20127 && count>0; port++)); do
     [[ $port != "$ssh" && -z ${ids[$port]:-} && -z ${reserved[$port]:-} &&
-       -z ${tcp[$port]:-} && ( $transport == vless || -z ${udp[$port]:-} ) ]] || continue
+       ( $transport == udp || -z ${tcp[$port]:-} ) &&
+       ( $transport == tcp || -z ${udp[$port]:-} ) ]] || continue
     report free
     count=$((count - 1))
 done

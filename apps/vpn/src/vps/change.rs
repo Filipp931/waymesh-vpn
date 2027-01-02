@@ -18,6 +18,8 @@ pub(super) struct Input {
     rotate_key: bool,
     #[serde(default, deserialize_with = "bearer")]
     vless_uuid: Option<Uuid>,
+    #[serde(default, deserialize_with = "bearer")]
+    credential_uuid: Option<Uuid>,
     acknowledge_profiles: bool,
     fingerprint: String,
     password: Option<String>,
@@ -38,7 +40,7 @@ fn bearer<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Uuid>, D:
                 && id.get_version() == Some(uuid::Version::Random)
         })
         .map(Some)
-        .ok_or_else(|| serde::de::Error::custom("expected a random VLESS UUIDv4"))
+        .ok_or_else(|| serde::de::Error::custom("expected a random UUIDv4"))
 }
 
 #[derive(Deserialize)]
@@ -185,10 +187,15 @@ impl Operation {
                 "Confirm that all existing device profiles must be replaced.",
             ));
         }
+        let uuid = match (input.vless_uuid, input.credential_uuid) {
+            (None, uuid) => uuid,
+            (Some(uuid), None) if input.method == Method::Engine(Protocol::Vless) => Some(uuid),
+            _ => return Err(Error::Invalid.into()),
+        };
         if input.new_port < 1024
             || input.new_port == old.ssh_port
             || !input.method.supports(old.role, old.device)
-            || input.vless_uuid.is_some() && (!input.rotate_key || input.method != Method::VlessTls)
+            || uuid.is_some() && (!input.rotate_key || !input.method.custom_uuid())
         {
             return Err(Error::Invalid.into());
         }
@@ -236,13 +243,13 @@ impl Operation {
             }
         })?;
         let replacement = if input.rotate_key {
-            if let Some(uuid) = input.vless_uuid
+            if let Some(uuid) = uuid
                 && let Endpoint::Vless(current) = ctl.vault.endpoint(token, &record)?.client()
                 && uuid == current.uuid
             {
                 return Err(Error::Invalid.into());
             }
-            Relay::generate(&next, input.vless_uuid)?
+            Relay::generate(&next, uuid)?
         } else {
             ctl.vault.endpoint(token, &record)?.move_port(next.port)
         };

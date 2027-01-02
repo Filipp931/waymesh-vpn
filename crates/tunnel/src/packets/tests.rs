@@ -1,9 +1,5 @@
 use super::*;
-use crate::{
-    PoolMode,
-    pool::{Pool, measure},
-    proxy::Probes,
-};
+use crate::{PoolMode, pool::Pool, proxy::Probes};
 use sail_netstack::{
     SendControl, SeqNumber, TcpFlags, emit_tcp_segment, emit_udp_packet, parse_ip_packet,
     parse_tcp_segment, parse_udp_datagram,
@@ -11,20 +7,21 @@ use sail_netstack::{
 use shadowsocks_service::shadowsocks::{
     ProxyListener, ProxySocket, config::ServerType, context::Context, relay::socks5::Address,
 };
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use tokio::{
     io::{DuplexStream, duplex},
     task::JoinSet,
 };
-use waymesh_engine::{Egress, Server, ServerConfig, generate_pair};
+use waymesh_engine::{Egress, Server, ServerConfig, Transport, generate_pair_for};
 use waymesh_link::{Endpoint, Method, PROBE_ADDR, PROBE_LEN, desktop::TUN_IP};
 
-async fn vless() -> (ChannelEndpoint, Server, ServerConfig) {
-    let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let (client, config) = generate_pair(addr, addr).unwrap();
+async fn relay(protocol: Protocol) -> (ChannelEndpoint, Server, ServerConfig) {
+    let local = (Ipv4Addr::LOCALHOST, 0);
+    let addr = match protocol.transport() {
+        Transport::Tcp => TcpListener::bind(local).unwrap().local_addr().unwrap(),
+        Transport::Udp => UdpSocket::bind(local).unwrap().local_addr().unwrap(),
+    };
+    let (client, config) = generate_pair_for(protocol, addr, addr).unwrap();
     (
         client.into(),
         config.start(Egress::ProbesOnly).await.unwrap(),
@@ -149,10 +146,18 @@ async fn roundtrip(peer: &mut DuplexStream, port: u16, marker: u8) {
 
 #[tokio::test]
 async fn live_vless_loss_moves_both_packet_paths_to_a_verified_standby() {
-    let (first, a, primary_config) = vless().await;
-    let (second, b, _) = vless().await;
+    loss_and_recovery(Protocol::Vless, Protocol::Vless).await;
+}
+
+#[tokio::test]
+async fn active_wireguard_probes_keep_the_tun_live_then_fail_over_and_recover() {
+    loss_and_recovery(Protocol::Wireguard, Protocol::Trojan).await;
+}
+
+async fn loss_and_recovery(primary: Protocol, backup: Protocol) {
+    let (first, a, primary_config) = relay(primary).await;
+    let (second, b, _) = relay(backup).await;
     let endpoints = [first, second];
-    let channels = endpoints.clone();
     let (switch, bridge) = bridge();
     let (mut device, mut peer) = duplex(65536);
     let (stop, shutdown) = oneshot::channel();
@@ -167,21 +172,27 @@ async fn live_vless_loss_moves_both_packet_paths_to_a_verified_standby() {
         let mut pool = Pool::new(PoolMode::Priority);
         let peer = tokio::sync::Mutex::new(&mut peer);
         let mut servers = [Some(a), Some(b)];
-        for (changes, expected) in [(0, 0), (1, 1), (2, 0)] {
-            let samples = measure(&endpoints).await;
+        // Two healthy rounds on the same live peer. A separate WireGuard
+        // client for the second probe would take over the TUN's return path.
+        for (round, changes, expected) in [(1, 0, 0), (2, 0, 0), (3, 1, 1), (4, 2, 0)] {
+            let samples = probes.selector().measure().await;
             assert_eq!(samples[0].is_some(), expected == 0);
             assert_eq!(samples[1].is_some(), changes < 2);
             let status = pool
                 .confirm(samples, |index, retry| {
                     probes.verify(index, retry, async |&source| {
                         let mut peer = peer.lock().await;
-                        roundtrip(&mut peer, 30000 + source, changes + 1).await;
+                        roundtrip(&mut peer, 30000 + source + 100 * u16::from(round), round).await;
                         Ok(())
                     })
                 })
                 .await;
             assert_eq!(status.active, Some(expected));
-            assert_eq!(status.switches, u32::from(changes));
+            assert_eq!(status.switches, changes);
+            assert_eq!(status.healthy_mask, [3, 2, 1][changes as usize]);
+            if round == 1 {
+                continue;
+            }
             servers[usize::from(expected)]
                 .take()
                 .unwrap()
@@ -190,7 +201,7 @@ async fn live_vless_loss_moves_both_packet_paths_to_a_verified_standby() {
                 .unwrap();
             if changes == 1 {
                 let gone = pool
-                    .confirm(measure(&endpoints).await, async |_, _| {
+                    .confirm(probes.selector().measure().await, async |_, _| {
                         panic!("no working path")
                     })
                     .await;
@@ -204,7 +215,7 @@ async fn live_vless_loss_moves_both_packet_paths_to_a_verified_standby() {
     };
     timeout(
         Duration::from_secs(30),
-        bridge.drive(&channels, &mut device, shutdown, control),
+        bridge.drive(&endpoints, &mut device, shutdown, control),
     )
     .await
     .unwrap()
@@ -213,7 +224,13 @@ async fn live_vless_loss_moves_both_packet_paths_to_a_verified_standby() {
 
 #[tokio::test]
 async fn mixed_switches_reuse_the_adapter_and_interoperate_with_all_three_ss_methods() {
-    let (first, server, _) = vless().await;
+    for protocol in Protocol::ALL {
+        mixed_switches(protocol).await;
+    }
+}
+
+async fn mixed_switches(protocol: Protocol) {
+    let (first, server, _) = relay(protocol).await;
     let mut tasks = JoinSet::new();
     let (record, mut observed) = mpsc::channel(8);
     let mut channels = vec![first];
@@ -232,7 +249,7 @@ async fn mixed_switches_reuse_the_adapter_and_interoperate_with_all_three_ss_met
                 roundtrip(&mut peer, 31000, marker as u8 + 1),
             )
             .await
-            .expect("UDP and TCP must return on this generation");
+            .unwrap_or_else(|_| panic!("missing UDP or TCP for {protocol} at switch {marker}"));
             switch.select(index, false).await.unwrap();
         }
         switch.select(0, true).await.unwrap();
@@ -263,6 +280,10 @@ async fn uncertain_retirement_fails_closed_until_the_controller_stops() {
     let guard = bridge.refuse_until_stop();
     tokio::pin!(guard);
     for index in [0, 1, 0] {
+        tokio::select! {
+            result = &mut guard => panic!("released guard early: {result:?}"),
+            result = switch.measure() => assert_eq!(result, Samples::default()),
+        }
         tokio::select! {
             result = &mut guard => panic!("released guard early: {result:?}"),
             result = switch.select(index, false) => assert_eq!(result, Err(Error::Relay)),

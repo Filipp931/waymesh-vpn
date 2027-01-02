@@ -8,6 +8,7 @@ use waymesh_link::Endpoint;
 #[derive(Clone)]
 pub enum ChannelEndpoint {
     Shadowsocks(Endpoint),
+    /// Legacy variant name for any managed Sail TLS credential.
     Vless(ClientConfig),
 }
 
@@ -15,7 +16,7 @@ impl fmt::Debug for ChannelEndpoint {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.debug_struct(match self {
             Self::Shadowsocks(_) => "Shadowsocks",
-            Self::Vless(_) => "Vless",
+            Self::Vless(config) => config.protocol.as_str(),
         })
         .finish_non_exhaustive()
     }
@@ -34,6 +35,13 @@ impl From<ClientConfig> for ChannelEndpoint {
 }
 
 impl ChannelEndpoint {
+    pub fn supports_datagrams(&self) -> bool {
+        match self {
+            Self::Shadowsocks(_) => true,
+            Self::Vless(config) => config.protocol.supports_datagrams(),
+        }
+    }
+
     pub fn address(&self) -> SocketAddr {
         match self {
             Self::Shadowsocks(ss) => SocketAddr::from((ss.server, ss.port)),

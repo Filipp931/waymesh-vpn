@@ -14,8 +14,10 @@ pub(super) struct Check {
     password: Option<String>,
     private_key: Option<String>,
     ports: Vec<u16>,
-    #[serde(default)]
-    vless_ports: Vec<u16>,
+    #[serde(default, deserialize_with = "pro::optional")]
+    vless_ports: Option<Vec<u16>>,
+    #[serde(default, deserialize_with = "pro::optional")]
+    engine_channels: Option<Vec<Channel>>,
     source: Option<Ipv4Addr>,
 }
 
@@ -37,6 +39,38 @@ pub(super) struct Dependencies {
 object_only!(Check);
 object_only!(Dependencies);
 
+impl Check {
+    // Ports omitted from both forms require both Shadowsocks listeners.
+    // A caller can name a protocol, never supply transport or security flags.
+    pub(super) fn protocols(&self) -> waymesh_access::Result<Vec<(u16, Protocol)>> {
+        let protocols: Vec<_> = match (&self.engine_channels, &self.vless_ports) {
+            (Some(_), Some(_)) => return Err(Error::Invalid),
+            (Some(channels), None) => channels
+                .iter()
+                .map(|c| Ok((c.port, c.method.protocol().ok_or(Error::Invalid)?)))
+                .collect::<waymesh_access::Result<_>>()?,
+            (None, Some(ports)) => ports.iter().map(|p| (*p, Protocol::Vless)).collect(),
+            (None, None) => vec![],
+        };
+        if !(1..=16).contains(&self.ports.len())
+            || self
+                .ports
+                .iter()
+                .enumerate()
+                .any(|(i, p)| *p < 1024 || *p == self.ssh_port || self.ports[..i].contains(p))
+            || protocols.len() > self.ports.len()
+            || protocols.iter().enumerate().any(|(i, (p, _))| {
+                self.source.is_some()
+                    || !self.ports.contains(p)
+                    || protocols[..i].iter().any(|(prev, _)| p == prev)
+            })
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(protocols)
+    }
+}
+
 fn problem(error: Problem) -> Failure {
     if error == Problem::Input {
         return Error::Invalid.into();
@@ -50,25 +84,17 @@ pub(super) async fn check(
     Json(input): Json<Check>,
 ) -> Reply {
     let server = input.server;
-    let (guard, (target, ports, vless, saved, drafts, protected)) = app
+    let (guard, (target, ports, protocols, saved, drafts, protected)) = app
         .exclusive(owner, move |ctl, token| {
             change::ensure_clean(&ctl.db)?;
-            let vless = input.vless_ports;
-            if !(1..=16).contains(&input.ports.len())
-                || vless.len() > input.ports.len()
-                || vless.iter().enumerate().any(|(i, p)| {
-                    input.source.is_some() || !input.ports.contains(p) || vless[..i].contains(p)
-                })
-            {
-                return Err(Error::Invalid.into());
-            }
+            let protocols = input.protocols()?;
             if let Some(pro) = input.pro {
                 pro.check_preflight(
                     ctl,
                     token,
                     (input.server, input.ssh_port, &input.fingerprint),
                     &input.ports,
-                    &vless,
+                    &protocols,
                     input.source,
                 )?;
             }
@@ -93,9 +119,13 @@ pub(super) async fn check(
                 &target.fingerprint,
             )?;
             if input.ports.iter().any(|p| {
-                saved
-                    .get(p)
-                    .is_some_and(|s| (s.identity.method == Method::VlessTls) != vless.contains(p))
+                saved.get(p).is_some_and(|s| {
+                    s.identity.method.protocol()
+                        != protocols
+                            .iter()
+                            .find(|(port, _)| port == p)
+                            .map(|(_, protocol)| *protocol)
+                })
             }) {
                 return Err(Error::Conflict.into());
             }
@@ -119,7 +149,7 @@ pub(super) async fn check(
                 .collect::<Vec<_>>();
             let drafts = plans::list(&ctl.db)?;
             let protected = pro::protected_trial_ports(&ctl.db, server)?;
-            Ok((target, ports, vless, saved, drafts, protected))
+            Ok((target, ports, protocols, saved, drafts, protected))
         })
         .await?;
     app.vps.worker.idle().await?;
@@ -132,7 +162,7 @@ pub(super) async fn check(
     detached(async move {
         let _guard = guard;
         let mut report =
-            waymesh_provision::preflight_with_vless(&target, &ports, RELAY.len(), &vless)
+            waymesh_provision::preflight_with_protocols(&target, &ports, RELAY.len(), &protocols)
                 .await
                 .map_err(problem)?;
         protect(&mut report, &saved);

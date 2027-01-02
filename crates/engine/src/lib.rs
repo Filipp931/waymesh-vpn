@@ -7,6 +7,10 @@
 mod channel;
 mod config;
 mod egress;
+mod http;
+mod protocol;
+mod socks;
+mod wireguard;
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -18,8 +22,9 @@ use tokio::{
 use waymesh_link::{PROBE_ADDR, PROBE_LEN};
 
 pub use channel::ChannelEndpoint;
-pub use config::{ClientConfig, ServerConfig, generate_pair};
+pub use config::{ClientConfig, ServerConfig, generate_pair, generate_pair_for};
 pub use egress::{Egress, allows_public};
+pub use protocol::{Protocol, Transport};
 pub use sail::embed::{
     Address, DialDatagram, DialStream, TunPacketFlow, TunPacketReceiver, TunPacketSender,
 };
@@ -66,16 +71,19 @@ fn client_options() -> Options {
     base_options().dynamic_tun(true)
 }
 
-fn server_options(policy: Egress) -> Result<Options, Error> {
-    let options = base_options().settings_json(
+pub(crate) fn server_limits() -> Result<Options, Error> {
+    Ok(base_options().settings_json(
         r#"{"set":[
         "inbound.max_connections=512",
         "inbound.max_handshakes=128",
         "inbound.max_handshakes_per_source=64",
         "inbound.handshake_timeout=10s"
     ]}"#,
-    )?;
-    Ok(options.outbound_kind("waymesh-egress", move |_| Ok(Arc::new(policy)))?)
+    )?)
+}
+
+fn server_options(policy: Egress) -> Result<Options, Error> {
+    Ok(server_limits()?.outbound_kind("waymesh-egress", move |_| Ok(Arc::new(policy.device())))?)
 }
 
 async fn start(options: Options, document: Config) -> Result<Instance, Error> {
@@ -91,11 +99,23 @@ async fn start(options: Options, document: Config) -> Result<Instance, Error> {
 pub struct Client(Instance);
 
 #[must_use]
-pub struct Server(Instance);
+pub struct Server {
+    instance: Instance,
+    // Reserve the local refusal port for the lifetime of the Sail/1 inbound.
+    // Never listen or accept data on this socket.
+    _reject: Option<tokio::net::TcpSocket>,
+}
 
 impl ClientConfig {
     pub async fn start(&self) -> Result<Client, Error> {
-        start(client_options(), self.document()?).await.map(Client)
+        let (options, document) = self.settings()?;
+        if self.protocol == Protocol::Wireguard {
+            // A fresh instance starts a new handshake. Respect the responder's
+            // minimum spacing on consecutive probes with the same peer key.
+            let rate = sail::protocol::wireguard::timers::INITIATIONS_PER_SECOND;
+            tokio::time::sleep(Duration::from_secs(1) / rate).await;
+        }
+        start(options, document).await.map(Client)
     }
 
     /// Check authenticated application traffic in both directions. No target
@@ -107,7 +127,7 @@ impl ClientConfig {
         result
     }
 
-    /// Measure independent TCP and XUDP challenges with a fresh engine.
+    /// Measure independent TCP and UDP challenges with a fresh engine.
     pub async fn measure_probe(&self) -> Result<(Option<Duration>, Option<Duration>), Error> {
         let client = self.start().await?;
         let result = client.measure_probe().await;
@@ -121,20 +141,49 @@ impl ServerConfig {
         if policy == Egress::Relay && !cfg!(target_os = "linux") {
             return Err(Error::Config);
         }
-        start(server_options(policy)?, self.document()?)
-            .await
-            .map(Server)
+        if self.protocol == Protocol::Wireguard {
+            self.validate()?;
+            let socket = tokio::net::UdpSocket::bind(self.listen)
+                .await
+                .map_err(|_| Error::Engine(embed::ErrorKind::Io))?;
+            let (options, document) = crate::wireguard::server(self, policy, Some(socket))?;
+            let instance = start(options, document).await?;
+            return Ok(Server {
+                instance,
+                _reject: None,
+            });
+        }
+        let reject = if self.protocol == Protocol::Sail {
+            let socket = tokio::net::TcpSocket::new_v4().map_err(|_| Error::Config)?;
+            socket
+                .bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
+                .map_err(|_| Error::Config)?;
+            Some(socket)
+        } else {
+            None
+        };
+        let port = reject
+            .as_ref()
+            .map(|socket| socket.local_addr().map(|a| a.port()))
+            .transpose()
+            .map_err(|_| Error::Config)?;
+        let (options, document) = self.settings(policy, port)?;
+        let instance = start(options, document).await?;
+        Ok(Server {
+            instance,
+            _reject: reject,
+        })
     }
 }
 
 impl Server {
     pub fn is_running(&self) -> bool {
-        matches!(self.0.state(), State::Running { .. })
+        matches!(self.instance.state(), State::Running { .. })
     }
 
     /// Wait for a running relay to end. Monitor this alongside shutdown.
     pub async fn wait(&self) -> Result<(), Error> {
-        let mut states = self.0.states();
+        let mut states = self.instance.states();
         loop {
             match states.borrow_and_update().clone() {
                 State::Stopped => return Ok(()),
@@ -149,7 +198,7 @@ impl Server {
     }
 
     pub async fn stop(self) -> Result<(), Error> {
-        Ok(self.0.stop().await?)
+        Ok(self.instance.stop().await?)
     }
 }
 

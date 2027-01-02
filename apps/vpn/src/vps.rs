@@ -32,7 +32,7 @@ use tokio::{
 };
 use uuid::Uuid;
 use waymesh_access::Error;
-use waymesh_engine::ChannelEndpoint as Endpoint;
+use waymesh_engine::{ChannelEndpoint as Endpoint, Protocol};
 use waymesh_provision::{Credential, InstallStatus, Target};
 use waymesh_tunnel::MAX_ENDPOINTS;
 
@@ -170,6 +170,8 @@ async fn state(State(app): State<App>, owner: Bearer) -> Reply {
     snapshot["installations"] = Value::Array(installations);
     snapshot["drafts"] = Value::Array(drafts);
     snapshot["relay_available"] = json!(!RELAY.is_empty());
+    snapshot["relay_bytes"] = json!(RELAY.len());
+    snapshot["methods"] = json!(channel::catalog());
     snapshot["worker_available"] = json!(waymesh_worker::available());
     Ok(Json(snapshot))
 }
@@ -587,14 +589,14 @@ async fn setup(
         .await?;
     // Never trust a snapshot supplied by the UI. The library pins the host
     // before each login and rechecks ownership and ports under a remote lock.
-    let vless: Vec<_> = identities
+    let protocols: Vec<_> = identities
         .iter()
-        .filter(|id| id.method == Method::VlessTls)
-        .map(|id| id.port)
+        .filter_map(|id| Some((id.port, id.method.protocol()?)))
         .collect();
-    let mut report = waymesh_provision::preflight_with_vless(&target, &ports, RELAY.len(), &vless)
-        .await
-        .map_err(remote)?;
+    let mut report =
+        waymesh_provision::preflight_with_protocols(&target, &ports, RELAY.len(), &protocols)
+            .await
+            .map_err(remote)?;
     inspect::protect(&mut report, &saved);
     inspect::require_ready(&report).map_err(remote)?;
     detached(async move {
@@ -758,7 +760,10 @@ async fn measure(endpoint: &Endpoint) -> ProbeResult {
     let start = Instant::now();
     let result = match endpoint {
         Endpoint::Shadowsocks(ss) => ss.probe().await.map_err(ProbeError::from),
-        Endpoint::Vless(client) => client.probe().await.map_err(|_| ProbeError::Vless),
+        Endpoint::Vless(client) => client
+            .probe()
+            .await
+            .map_err(|_| ProbeError::Engine(client.protocol)),
     };
     let ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
     (

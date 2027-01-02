@@ -123,6 +123,10 @@ impl Selector for Proxy {
 }
 
 impl<T, P: Selector> Probes<T, P> {
+    pub fn selector(&self) -> &P {
+        &self.proxy
+    }
+
     pub async fn bind(
         count: usize,
         proxy: P,

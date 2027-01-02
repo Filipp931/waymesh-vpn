@@ -1,6 +1,7 @@
 use super::*;
 use crate::validate_pool;
 use std::cell::RefCell;
+use waymesh_engine::{Protocol, generate_pair_for};
 use waymesh_link::Endpoint;
 
 const SERVER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 9);
@@ -174,6 +175,49 @@ fn guard_never_combines_port_sets_or_opens_another_protocol() {
             .iter()
             .any(|&(first, last)| (first..=last).contains(&protocol));
         assert_eq!(blocked, !matches!(protocol, 6 | 17));
+    }
+}
+
+#[test]
+fn each_managed_port_allows_only_its_outer_transport_even_on_a_shared_host() {
+    let managed = |protocol, host, port| {
+        let addr = (host, port).into();
+        ChannelEndpoint::from(generate_pair_for(protocol, addr, addr).unwrap().0)
+    };
+    for protocol in Protocol::ALL {
+        let endpoints = [
+            managed(protocol, SERVER, 9000),
+            managed(Protocol::Wireguard, SERVER, 9001),
+            managed(Protocol::Vless, SERVER, 8999),
+            Endpoint::generate(SERVER, 9002).unwrap().into(),
+            Endpoint::generate(BACKUP, 9000).unwrap().into(),
+            managed(protocol, BACKUP, u16::MAX),
+        ];
+        let plan = Plan::survey(&endpoints, &[DEFAULT], true).unwrap();
+        assert_eq!(plan.relays.len(), 2);
+        assert_eq!(plan.changes(TUN).count(), 4);
+        let outer = match protocol {
+            Protocol::Hysteria2 | Protocol::Tuic | Protocol::Wireguard => 17,
+            _ => 6,
+        };
+        for (&host, ports) in &plan.relays {
+            let gaps: Vec<_> = ports.blocked().collect();
+            for transport in [6, 17] {
+                for port in 0..=u16::MAX {
+                    let allowed = match (host, port) {
+                        (SERVER, 8999) => transport == 6,
+                        (SERVER, 9000) | (BACKUP, u16::MAX) => transport == outer,
+                        (SERVER, 9001) => transport == 17,
+                        (SERVER, 9002) | (BACKUP, 9000) => true,
+                        _ => false,
+                    };
+                    let blocked = gaps
+                        .iter()
+                        .any(|&(p, first, last)| p == transport && (first..=last).contains(&port));
+                    assert_ne!(blocked, allowed, "{protocol} {transport} {port}");
+                }
+            }
+        }
     }
 }
 

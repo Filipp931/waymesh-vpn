@@ -6,7 +6,7 @@ use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 use uuid::{Uuid, Variant, Version};
-use waymesh_engine::ChannelEndpoint;
+use waymesh_engine::{ChannelEndpoint, Protocol};
 use waymesh_link::{Endpoint, Method};
 
 use crate::{Error, Script, Target, ssh, valid_binary, validate_address};
@@ -29,9 +29,19 @@ type Sample = (Option<Duration>, Option<Duration>);
 pub enum TrialTransport {
     Shadowsocks,
     Vless,
+    Engine(Protocol),
     /// Old receipts without a recorded transport require both ports free
     /// unless the transient unit can still identify the transport.
     Unknown,
+}
+
+impl From<Protocol> for TrialTransport {
+    fn from(protocol: Protocol) -> Self {
+        match protocol {
+            Protocol::Vless => Self::Vless,
+            other => Self::Engine(other),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -78,12 +88,14 @@ impl<'a> Trial<'a> {
         })
     }
 
-    pub(super) fn vless(
+    pub(super) fn engine(
+        protocol: Protocol,
         server: std::net::Ipv4Addr,
         port: u16,
         binary: &'a [u8],
     ) -> Result<Self, Error> {
-        let (client, relay) = waymesh_engine::generate_pair(
+        let (client, relay) = waymesh_engine::generate_pair_for(
+            protocol,
             (server, port).into(),
             (std::net::Ipv4Addr::UNSPECIFIED, port).into(),
         )
@@ -129,8 +141,20 @@ pub async fn trial_vless(
     port: u16,
     binary: &[u8],
 ) -> Result<TrialReport, Error> {
+    trial_engine(target, id, port, Protocol::Vless, binary).await
+}
+
+/// Run a single probe-only attempt with a fresh private engine pair.
+/// Persist `protocol.into()` before dispatch for use with `cleanup_trial`.
+pub async fn trial_engine(
+    target: &Target,
+    id: Uuid,
+    port: u16,
+    protocol: Protocol,
+    binary: &[u8],
+) -> Result<TrialReport, Error> {
     let server = validate_trial(target, id, port, binary)?;
-    let test = Trial::vless(server, port, binary)?;
+    let test = Trial::engine(protocol, server, port, binary)?;
     exchange(target, id, Action::Start(&test), TrialReport::measure).await
 }
 
@@ -207,15 +231,16 @@ pub(super) fn header(id: Uuid, action: Action<'_>) -> String {
             test.endpoint.address().port(),
             test.binary.len(),
             Sha256::digest(test.binary),
-            match test.endpoint {
-                ChannelEndpoint::Shadowsocks(_) => "",
-                ChannelEndpoint::Vless(_) => " vless",
+            match &test.endpoint {
+                ChannelEndpoint::Shadowsocks(_) => String::new(),
+                ChannelEndpoint::Vless(config) => format!(" {}", config.protocol),
             }
         ),
         Action::Cleanup(port, transport) => {
             let mode = match transport {
                 TrialTransport::Shadowsocks => "ss",
                 TrialTransport::Vless => "vless",
+                TrialTransport::Engine(protocol) => protocol.as_str(),
                 TrialTransport::Unknown => "unknown",
             };
             format!("cleanup {id} {port} {mode}\n")
