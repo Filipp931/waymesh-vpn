@@ -73,6 +73,17 @@ const channelLab=(()=>{
  }
  const cleanError=()=>t('Trial interrupted. Check status and confirm cleanup before retrying.',
   'Проба прервана. Перед повтором проверьте состояние и убедитесь, что очистка завершена.');
+ // Only a fresh owner status can rule out pending cleanup after a failed trial.
+ class PortBusy extends Error{
+  constructor({port,method}){
+   const tcp=info(method).transport!=='udp';
+   super(t(`Comparison stopped. Port ${port} is in use. Another service may be using it. `,
+    `Сравнение остановлено. Порт ${port} занят. Возможно, его использует другая служба. `)+
+    (tcp?t('After a TCP connection closes, the port can stay busy for about a minute. ',
+     'После закрытия TCP-соединения порт может оставаться занятым около минуты. '):'')+
+    t('Check the port again or choose another.','Проверьте порт ещё раз или выберите другой.'));
+  }
+ }
  const measured=r=>r?.median_ms!=null&&r.tcp_ms!=null&&r.udp_ms!=null;
  function accept(reply,c,seen){
   const row=reply?.results?.[0];
@@ -155,7 +166,16 @@ const channelLab=(()=>{
     for(const [index,c] of channels.entries()){
      progress(index,channels.length);
      check();
-     const reply=await send(channels,index);
+     let reply;
+     try{reply=await send(channels,index)}
+     catch(error){
+      check();
+      if(error.status===502&&error.message==='The required relay port is already in use. Review the saved installation.'){
+       ports.length=0; // The suggestions came from the same stale inventory.
+       throw new PortBusy(c);
+      }
+      throw error;
+     }
      check();
      list[index].result=accept(reply,c,seen);
      cleaned++;
@@ -461,6 +481,6 @@ const channelLab=(()=>{
   };
  }
  return {get methods(){return methods},get ss(){return ss},get auto(){return auto},get version(){return catalogVersion},
-  defaultCipher,info,isSS,label,protocol,transport,socket,free,details,preview,seed,create,protocols,cipherOptions,statusOK,
+  defaultCipher,info,isSS,label,protocol,transport,socket,free,details,preview,seed,create,protocols,cipherOptions,statusOK,PortBusy,
   edit:args=>ownerAction(args,false),cleanup:args=>ownerAction(args,true),clearSecrets};
 })();

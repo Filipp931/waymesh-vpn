@@ -404,6 +404,56 @@ for(const action of ['retry','install']){
  });
 }
 
+for(const scenario of ['en','ru','other error','pending','lost status']){
+ test('Wizard trial port conflict after preflight · '+scenario,async t=>{
+  const known='The required relay port is already in use. Review the saved installation.';
+  const indexes=[];
+  const {p,state,find,click,calls,inspect,submit,until,secret,privateState,errors,fits}=await open(t,{},(name,input,state)=>{
+   assert.equal(name,'trial');
+   indexes.push(input.index);
+   if(input.index!==1||indexes.length>2)return result(input);
+   if(scenario==='pending')state.trial_pending=[{id:crypto.randomUUID(),server,ssh_port,port,fingerprint}];
+   if(scenario==='lost status')delete state.trial_pending;
+   return {error:known+(scenario==='other error'?'<img id="unsafe-trial" onerror="alert(1)">':'')};
+  });
+  if(scenario==='ru')await click('language');
+  await inspect();
+  const saved=structuredClone(state.drafts);
+  await submit();
+  if(scenario==='pending'){
+   await find('[data-action=vpn-cleanup]:enabled').waitFor();
+   assert.ok(await find('[data-action=vpn-resume]').isDisabled());
+  }else if(scenario==='lost status')await until('Status unavailable');
+  else await find('form[data-vps="2"] .primary:enabled').waitFor();
+  const text=(await find('.vpn [role=alert]').allTextContents()).join(' ');
+  assert.ok(!(await p.content()).includes('unsafe-trial'));
+  assert.ok(!text.includes(known));
+  assert.deepEqual(indexes,[0,1]);
+  assert.deepEqual(calls,['discover','save-plan','preflight','trial','trial']);
+  assert.deepEqual(state.drafts,saved);
+  if(scenario==='en'||scenario==='ru'){
+   assert.match(text,scenario==='ru'?/Сравнение остановлено.*Порт 24465 занят.*другая служба.*TCP.*около минуты/:
+    /Comparison stopped.*Port 24465 is in use.*Another service.*TCP.*about a minute/);
+   assert.doesNotMatch(text,/cleanup|очистк/i);
+   await p.setViewportSize({width:360,height:800});await fits();
+   await submit();await until(fingerprint);await submit();
+   assert.equal(await find('#vps-secret').inputValue(),'');
+   await find('#vps-secret').fill(secret);await submit();await find('#vpn-inspection').waitFor();
+   assert.deepEqual(calls.slice(5),['discover','preflight']);
+   if(scenario==='en'){
+    await submit();await until('Install & connect');
+    assert.deepEqual(indexes,[0,1,0,1,2,3]);
+    assert.deepEqual(calls.slice(7),Array(4).fill('trial'));
+   }
+   assert.deepEqual(state.drafts,saved);
+  }else{
+   assert.match(text,/Trial interrupted.*confirm cleanup/);
+   assert.doesNotMatch(text,/Port 24465 is in use/);
+  }
+  await privateState();assert.deepEqual(errors,[]);
+ });
+}
+
 test('An uncertain trial stops the sequence and recovery survives a reload without a plan or payload',async t=>{
  const id=crypto.randomUUID();
  const {p,find,click,calls,inspect,submit,confirm,privateState,errors,preview,password,state,fits,until}=await open(t,{},(name,input,state)=>{

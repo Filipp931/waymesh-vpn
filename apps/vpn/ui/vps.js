@@ -953,7 +953,7 @@ const vpnPage=(()=>{
 
  // Long operations must never make the entire console inert. In particular,
  // the owner can request shutdown while Windows is waiting for elevation.
- async function run(name,job){
+ async function run(name,job,onRefresh){
   const epoch=ownerEpoch;
   if(name==='disconnect')stopping=true;else operation=name;
   failure='';paint();schedule();
@@ -967,7 +967,7 @@ const vpnPage=(()=>{
   }finally{
    if(epoch===ownerEpoch){
     if(name==='disconnect')stopping=false;else operation='';
-    await refresh();
+    if(await refresh()&&epoch===ownerEpoch)onRefresh?.();
     if(epoch===ownerEpoch)paint();
    }
   }
@@ -1209,6 +1209,7 @@ const vpnPage=(()=>{
   checking=group;
   const current=()=>checking===group&&authorised(f);
   const {server,ssh_port,fingerprint}=f;
+  let occupied;
   run('trial',async()=>{
    let refused=false;
    try{
@@ -1228,7 +1229,8 @@ const vpnPage=(()=>{
       return withLogin('trial',{server,ssh_port,fingerprint,setup_id:f.setup_id,channels,index});
      }});
     f.measured=true;
-   }catch{
+   }catch(error){
+    if(error instanceof channelLab.PortBusy)occupied=error.message;
     if(f===flow&&visible())throw Error(checking!==group?
      t('Comparison stopped. Check cleanup status before retrying.','Сравнение остановлено. Перед повтором проверьте состояние очистки.'):
      t('Trial interrupted. Check status and confirm cleanup before retrying.',
@@ -1237,6 +1239,8 @@ const vpnPage=(()=>{
     if(flow===f&&(!current()||!f.measured&&f.lab&&!refused))requireLogin();
     if(checking===group)checking=null;
    }
+  },()=>{
+   if(occupied&&flow===f&&!snapshot.busy&&!blocked(server))failure=occupied;
   });
  }
  function submit(form){

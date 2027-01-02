@@ -313,13 +313,14 @@ const proDeploy=(()=>{
    submit.disabled=true;
   }
  }
- function table(f,interrupted=false){
+ function table(f,interrupted=false,occupied=''){
   const {lab}=f.ctx,choose=!f.tested&&(lab.mode!=='manual'||!!f.ports),save=!interrupted&&!choose;
   const test=btn('pd-trial',trialAction(f.lab.all()),'pulse',choose?'p-strong':'');
-  const heading=interrupted?t('Trials interrupted','Испытания прерваны'):f.tested?t('Trial results','Результаты испытаний'):t('Direct channels','Прямые каналы');
+  const heading=interrupted||occupied?t('Trials interrupted','Испытания прерваны'):f.tested?t('Trial results','Результаты испытаний'):t('Direct channels','Прямые каналы');
   panel(f,heading,interrupted?'finish':'lab',`
    <b>${displayName(lab.title)} · ${esc(host(f).server)}</b>
-   ${interrupted?`<p class="error" role="alert">${t('No result applied. Refresh status on the board. Retry cleanup if it is still pending.',
+   ${occupied?`<p class="error" role="alert">${esc(occupied)}</p>`:
+    interrupted?`<p class="error" role="alert">${t('No result applied. Refresh status on the board. Retry cleanup if it is still pending.',
      'Результаты не применены. Обновите статус на доске. Если очистка не подтверждена, повторите её.')}</p>`:
      choose?`<p>${trialNote()} ${t('Local port checks cannot verify provider firewall rules.','Локальная проверка портов не учитывает файрвол провайдера.')}</p>`:
      !f.tested?`<small>${t('Manual settings have no measurements.','Для ручных настроек нет замеров.')}</small>`:''}
@@ -410,7 +411,7 @@ const proDeploy=(()=>{
  }
  async function compare(f){
   f.tested=true;
-  let complete=false;
+  let complete=false,occupied;
   try{
    await f.lab.run({
     all:f.all===true,
@@ -424,12 +425,20 @@ const proDeploy=(()=>{
     }
    });
    complete=true;
-  }catch{
-   // Only the local, validated measurements may appear in the dialog.
+  }catch(error){
+   if(error instanceof channelLab.PortBusy)occupied=error.message;
   }finally{clearLogin(f)}
   if(!current(f))return;
   const clean=await f.ctx.refreshStatus();
-  if(current(f))table(f,!complete||!clean);
+  if(!current(f))return;
+  if(clean&&occupied){
+   // Keep the choices editable, but discard stale availability and partial scores.
+   f.ports.clear();
+   f.lab.invalidate();
+   f.blocked=f.tested=false;
+   return table(f,false,occupied);
+  }
+  table(f,!complete||!clean);
  }
  function runChecked(f,all){
   const tests=f.lab.tests();

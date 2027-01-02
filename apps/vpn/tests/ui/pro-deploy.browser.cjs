@@ -766,6 +766,60 @@ test('An unexpected pending trial between measurement and Save blocks the draft 
  assert.equal(mock.requests.length,4);assert.deepEqual((await state(p)).plan,board());
  await check();
 });
+for(const scenario of ['en','ru','udp','other error','pending','lost status']){
+ test('Pro trial port conflict after preflight · '+scenario,async t=>{
+  const known='The required relay port is already in use. Review the saved installation.';
+  const failed=scenario==='udp'?2:1;
+  const mock=comparison({version:1,trial:(worker,result,index)=>{
+   if(index!==failed||mock.requests.length>failed+1)return response({cleanup_confirmed:true,results:[result]});
+   if(scenario==='pending')worker.trial_pending.push({id:result.id,...target,port:result.port});
+   if(scenario==='lost status')delete worker.trial_pending;
+   return {status:502,json:{error:known+(scenario==='other error'?'<img id="unsafe-trial" onerror="alert(1)">':'')}};
+  }});
+  const ui=await setup(t,board(),mock.handle);
+  const {p,click,find,submit,form,check,calls}=ui;
+  if(scenario==='ru')await click('language');
+  const saved=await state(p);
+  await startup(ui);
+  const alert=find('#modal [role=alert]').first();
+  await alert.waitFor();
+  const text=await alert.textContent();
+  assert.ok(!(await p.content()).includes('unsafe-trial'));
+  assert.ok(!text.includes(known));
+  assert.deepEqual(mock.requests.map(r=>r.index),failed===2?[0,1,2]:[0,1]);
+  assert.deepEqual(calls,[...checks,...Array(failed+1).fill('vps/trial')]);
+  assert.deepEqual(await state(p),saved);
+  if(['en','ru','udp'].includes(scenario)){
+   if(scenario==='udp'){
+    assert.match(text,/Comparison stopped.*Port 20001 is in use.*Another service/);
+    assert.doesNotMatch(text,/TCP|minute/);
+   }else assert.match(text,scenario==='ru'?/Сравнение остановлено.*Порт 20000 занят.*другая служба.*TCP.*около минуты/:
+    /Comparison stopped.*Port 20000 is in use.*Another service.*TCP.*about a minute/);
+   assert.doesNotMatch(text,/cleanup|очистк/i);
+   assert.doesNotMatch(await hint(ui,failed),/free|свобод/i);
+   assert.doesNotMatch(await find('[data-lab-table]').textContent(),/Suggested ports|Предложенные порты/);
+   await p.setViewportSize({width:340,height:780});await form('lab');
+   assert.equal(await find('#modal .primary:enabled').count(),0);
+   await click('pd-trial');await form('pin');await submit();await form('login');
+   assert.equal(await find('#modal [name=password]').inputValue(),'');
+   assert.deepEqual(calls.slice(checks.length+failed+1),['vps/discover']);
+   if(scenario==='en'){
+    await find('#modal [name=password]').fill(secretB);await submit();await form('lab');
+    assert.deepEqual(mock.requests.map(r=>r.index),[0,1,0,1,2,3]);
+    assert.ok(mock.options.slice(3).some(c=>c.port===20000&&c.method===tls));
+    assert.ok(mock.credentials.slice(5).every(c=>c==='second'));
+   }
+  }else{
+   assert.match(text,/No result applied.*cleanup/);
+   assert.doesNotMatch(text,/is in use/);
+   await form('finish');
+   assert.equal(await find('[data-action=pd-trial]').count(),0);
+   await submit();
+   if(scenario==='pending')assert.ok(await find('[data-action=pro-cleanup]').isEnabled());
+  }
+  assert.deepEqual(await state(p),saved);await check();
+ });
+}
 test('Interrupted response blocks promotion and deployment until fresh explicit cleanup, including after reload',async t=>{
  const mock=comparison({version:1,trial:(worker,result)=>{
   worker.trial_pending.push({id:result.id,...target,port:result.port});
