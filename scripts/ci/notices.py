@@ -102,6 +102,21 @@ def missing_license(p, root, roots, rust):
         source = f"{p['repository']}/blob/{vcs_revision(root)}/LICENSE"
         return {source: read(roots["alloc-no-stdlib-2.0.4"] / "LICENSE",
                              "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae")}
+    if ident == "asn1-rs-impl-0.2.0":
+        repo = "https://github.com/rusticata/asn1-rs"
+        commit = "a20e5f7319c896737ad0f2557037817b91ad854f"
+        vcs = json.loads(read(root / ".cargo_vcs_info.json"))
+        if (p["name"] == "asn1-rs-impl" and p["version"] == "0.2.0"
+                and p["repository"] == f"{repo}.git" and p["license"] == "MIT/Apache-2.0"
+                and vcs["git"]["sha1"] == commit and vcs["path_in_vcs"] == "impl"):
+            # Different revisions, but both files match the workspace root at the impl commit.
+            sibling = roots["asn1-rs-0.7.2"]
+            return {
+                f"{repo}/blob/{commit}/LICENSE-APACHE": read(sibling / "LICENSE-APACHE",
+                    "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"),
+                f"{repo}/blob/{commit}/LICENSE-MIT": read(sibling / "LICENSE-MIT",
+                    "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513"),
+            }
     if p["name"].startswith("protoc-bin-vendored") and p["version"] == "3.3.0":
         commit = "d7cc7356ead5b0efd14c415103406b2221a3f8fb"
         if vcs_revision(root) == commit and p["license"] == "MIT":
