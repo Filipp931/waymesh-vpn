@@ -1,189 +1,43 @@
 use super::*;
-use crate::{PoolMode, pool::Pool, proxy::Probes};
-use sail_netstack::{
-    SendControl, SeqNumber, TcpFlags, emit_tcp_segment, emit_udp_packet, parse_ip_packet,
-    parse_tcp_segment, parse_udp_datagram,
-};
-use shadowsocks_service::shadowsocks::{
-    ProxyListener, ProxySocket, config::ServerType, context::Context, relay::socks5::Address,
-};
-use std::{
-    collections::HashSet,
-    net::{Ipv4Addr, SocketAddr, UdpSocket},
-    sync::atomic::{AtomicU64, Ordering},
-};
+use crate::{PoolMode, PoolStatus, pool::Pool, proxy::Probes};
+use std::collections::HashSet;
 use tokio::{
     io::{DuplexStream, duplex},
-    net::TcpSocket,
     task::JoinSet,
 };
-use waymesh_engine::{Egress, Server, ServerConfig, Transport, generate_pair_for};
-use waymesh_link::{Endpoint, Method, PROBE_ADDR, PROBE_LEN, desktop::TUN_IP};
+use waymesh_engine::Egress;
+use waymesh_link::{Method, PROBE_ADDR};
 
-// Reserve both transports until the pair is ready. Keep the unused socket
-// through restarts so other fixtures cannot claim this relay's port.
-struct PortGuard {
-    tcp: Option<TcpSocket>,
-    udp: Option<UdpSocket>,
+#[path = "../../tests/support/mod.rs"]
+mod support;
+use support::{Echo, relay, roundtrip, ss};
+
+async fn confirm(
+    pool: &mut Pool,
+    probes: &Probes<u16, Switch>,
+    peer: &mut DuplexStream,
+    samples: Samples,
+    round: u8,
+) -> PoolStatus {
+    let peer = tokio::sync::Mutex::new(peer);
+    pool.confirm(samples, |index, retry| {
+        probes.verify(index, retry, async |&source| {
+            let mut peer = peer.lock().await;
+            roundtrip(&mut **peer, 30000 + source + 100 * u16::from(round), round).await;
+            Ok(())
+        })
+    })
+    .await
 }
 
-async fn relay(protocol: Protocol) -> (ChannelEndpoint, Server, ServerConfig, PortGuard) {
-    let mut rejected = Vec::new();
-    let (addr, tcp, udp) = loop {
-        let tcp = TcpSocket::new_v4().unwrap();
-        tcp.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-        let addr = tcp.local_addr().unwrap();
-        match UdpSocket::bind(addr) {
-            Ok(udp) => break (addr, tcp, udp),
-            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => rejected.push(tcp),
-            Err(err) => panic!("UDP reservation failed: {:?}", err.kind()),
-        }
-        assert!(rejected.len() < 128, "no matching UDP port");
-    };
-    let (client, config) = generate_pair_for(protocol, addr, addr).unwrap();
-    let mut guard = PortGuard {
-        tcp: Some(tcp),
-        udp: Some(udp),
-    };
-    match protocol.transport() {
-        Transport::Tcp => guard.tcp = None,
-        Transport::Udp => guard.udp = None,
-    }
-    let server = config
-        .start(Egress::ProbesOnly)
-        .await
-        .unwrap_or_else(|e| panic!("cannot start {protocol}: {e:?}"));
-    (client.into(), server, config, guard)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Echo {
-    Tcp(Method, u8),
-    Udp(Method, u8, u64),
-}
-
-// Use the original shadowsocks-rust server implementation on loopback.
-// Only the internal challenge address is accepted, with no egress socket.
-async fn ss(
-    method: Method,
-    tasks: &mut JoinSet<()>,
-    observed: mpsc::Sender<Echo>,
-) -> ChannelEndpoint {
-    let mut endpoint = Endpoint::generate_with_method(Ipv4Addr::LOCALHOST, 1024, method).unwrap();
-    let mut config = endpoint.server_config().unwrap();
-    let context = Context::new_shared(ServerType::Server);
-    let mut rejected = Vec::new();
-    let (tcp, udp) = loop {
-        config.set_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-        let tcp = ProxyListener::bind(context.clone(), &config).await.unwrap();
-        config.set_addr(tcp.local_addr().unwrap());
-        if let Ok(udp) = ProxySocket::bind(context.clone(), &config).await {
-            break (tcp, udp);
-        }
-        rejected.push(tcp);
-        assert!(rejected.len() < 128, "no matching UDP port");
-    };
-    endpoint.port = tcp.local_addr().unwrap().port();
-    let tcp_observed = observed.clone();
-    tasks.spawn(async move {
-        loop {
-            let (mut stream, _) = tcp.accept().await.unwrap();
-            assert_eq!(
-                stream.handshake().await.unwrap(),
-                Address::SocketAddress(PROBE_ADDR)
-            );
-            let mut data = [0; PROBE_LEN];
-            stream.read_exact(&mut data).await.unwrap();
-            tcp_observed.try_send(Echo::Tcp(method, data[0])).unwrap();
-            stream.write_all(&data).await.unwrap();
-        }
-    });
-    tasks.spawn(async move {
-        // shadowsocks 1.25 caches UDP ciphers by method, key pointer and
-        // session ID. A new fixture can reuse a previous key's allocation.
-        static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
-        let mut session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
-        let mut buf = vec![0; 65536];
-        loop {
-            let (n, peer, target, _, control) = udp.recv_from_with_ctrl(&mut buf).await.unwrap();
-            assert_eq!(n, PROBE_LEN);
-            assert_eq!(target, Address::SocketAddress(PROBE_ADDR));
-            let mut reply = control.unwrap();
-            if session == reply.client_session_id {
-                session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
-            }
-            reply.server_session_id = session;
-            observed
-                .try_send(Echo::Udp(method, buf[0], reply.server_session_id))
-                .unwrap();
-            udp.send_to_with_ctrl(peer, &target, &reply, &buf[..n])
-                .await
-                .unwrap();
-        }
-    });
-    endpoint.into()
-}
-
-async fn packet(peer: &mut DuplexStream) -> Vec<u8> {
-    let mut head = [0; 4];
-    peer.read_exact(&mut head).await.unwrap();
-    assert_eq!(head[0] >> 4, 4);
-    let size = usize::from(u16::from_be_bytes([head[2], head[3]]));
-    let mut bytes = vec![0; size];
-    bytes[..4].copy_from_slice(&head);
-    peer.read_exact(&mut bytes[4..]).await.unwrap();
-    bytes
-}
-
-async fn roundtrip(peer: &mut DuplexStream, port: u16, marker: u8) {
-    let source = SocketAddr::from((TUN_IP, port));
-    let body = [marker; PROBE_LEN];
-    let bytes = emit_udp_packet(source, PROBE_ADDR, &body, 64, 1).unwrap();
-    peer.write_all(&bytes).await.unwrap();
-    loop {
-        let bytes = packet(peer).await;
-        if let Ok(reply) = parse_udp_datagram(parse_ip_packet(&bytes, true).unwrap(), true) {
-            assert_eq!((reply.source, reply.destination), (PROBE_ADDR, source));
-            assert_eq!(reply.payload, body);
-            break;
-        }
-    }
-    let syn = SendControl {
-        sequence: SeqNumber::new(700),
-        acknowledgment: SeqNumber::new(0),
-        flags: TcpFlags::SYN,
-        window: 32_000,
-    };
-    peer.write_all(&emit_tcp_segment(source, PROBE_ADDR, syn, &[], 64, 2).unwrap())
-        .await
-        .unwrap();
-    let ack = loop {
-        let bytes = packet(peer).await;
-        let segment = parse_tcp_segment(parse_ip_packet(&bytes, true).unwrap(), true).unwrap();
-        if segment.destination != source {
-            continue;
-        }
-        assert!(segment.meta.flags.contains(TcpFlags::SYN));
-        assert_eq!(segment.meta.acknowledgment, Some(SeqNumber::new(701)));
-        break SendControl {
-            sequence: SeqNumber::new(701),
-            acknowledgment: segment.meta.sequence.wrapping_add(1),
-            flags: TcpFlags::ACK,
-            window: 32_000,
-        };
-    };
-    peer.write_all(&emit_tcp_segment(source, PROBE_ADDR, ack, &body, 64, 3).unwrap())
-        .await
-        .unwrap();
-    loop {
-        let bytes = packet(peer).await;
-        let reply = parse_tcp_segment(parse_ip_packet(&bytes, true).unwrap(), true).unwrap();
-        if reply.destination == source && !reply.payload.is_empty() {
-            assert_eq!(reply.source, PROBE_ADDR);
-            assert_eq!(reply.payload, body);
-            return;
-        }
-    }
+async fn bind(switch: Switch) -> Probes<u16, Switch> {
+    let mut source = 0u16;
+    Probes::bind(2, switch, async || {
+        source += 1;
+        Ok(source)
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -204,15 +58,8 @@ async fn loss_and_recovery(primary: Protocol, backup: Protocol) {
     let (mut device, mut peer) = duplex(65536);
     let (stop, shutdown) = oneshot::channel();
     let control = async move {
-        let mut source = 0u16;
-        let probes = Probes::bind(2, switch, async || {
-            source += 1;
-            Ok(source)
-        })
-        .await
-        .unwrap();
+        let probes = bind(switch).await;
         let mut pool = Pool::new(PoolMode::Priority);
-        let peer = tokio::sync::Mutex::new(&mut peer);
         let mut servers = [Some(a), Some(b)];
         // Two healthy rounds on the same live peer. A separate WireGuard
         // client for the second probe would take over the TUN's return path.
@@ -220,15 +67,7 @@ async fn loss_and_recovery(primary: Protocol, backup: Protocol) {
             let samples = probes.selector().measure().await;
             assert_eq!(samples[0].is_some(), expected == 0);
             assert_eq!(samples[1].is_some(), changes < 2);
-            let status = pool
-                .confirm(samples, |index, retry| {
-                    probes.verify(index, retry, async |&source| {
-                        let mut peer = peer.lock().await;
-                        roundtrip(&mut peer, 30000 + source + 100 * u16::from(round), round).await;
-                        Ok(())
-                    })
-                })
-                .await;
+            let status = confirm(&mut pool, &probes, &mut peer, samples, round).await;
             assert_eq!(status.active, Some(expected));
             assert_eq!(status.switches, changes);
             assert_eq!(status.healthy_mask, [3, 2, 1][changes as usize]);
@@ -242,18 +81,122 @@ async fn loss_and_recovery(primary: Protocol, backup: Protocol) {
                 .await
                 .unwrap();
             if changes == 1 {
-                let gone = pool
-                    .confirm(probes.selector().measure().await, async |_, _| {
-                        panic!("no working path")
-                    })
-                    .await;
-                assert_eq!(gone.active, None);
-                assert_eq!(gone.healthy_mask, 0);
+                assert_outage(&mut pool, &probes, changes).await;
                 servers[0] = Some(primary_config.start(Egress::ProbesOnly).await.unwrap());
             }
         }
         stop.send(()).unwrap();
         std::future::pending().await
+    };
+    timeout(
+        Duration::from_secs(30),
+        bridge.drive(&endpoints, &mut device, shutdown, control),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+async fn assert_outage(pool: &mut Pool, probes: &Probes<u16, Switch>, switches: u32) {
+    let outage = pool
+        .confirm(probes.selector().measure().await, async |_, _| {
+            panic!("no candidate may be selected during a total outage")
+        })
+        .await;
+    assert_eq!(
+        outage,
+        PoolStatus {
+            active: None,
+            healthy_mask: 0,
+            latency_ms: None,
+            switches,
+        }
+    );
+}
+
+fn assert_ss_echo(observed: &mut mpsc::Receiver<Echo>, method: Method, marker: u8) {
+    assert!(matches!(observed.try_recv(), Ok(Echo::Udp(m, n, _)) if (m, n) == (method, marker)));
+    assert!(observed.try_recv() == Ok(Echo::Tcp(method, marker)));
+}
+
+#[tokio::test]
+async fn mixed_priority_fails_over_returns_after_three_checks_and_recovers_from_outage() {
+    let (primary, server, config, _guard) = relay(Protocol::Anytls).await;
+    let mut tasks = JoinSet::new();
+    let (record, mut observed) = mpsc::channel(8);
+    let method = Method::Aes256Gcm;
+    let (target, allowed) = tokio::sync::watch::channel(PROBE_ADDR);
+    let backup = support::ss_echo(method, &mut tasks, record, allowed).await;
+    let endpoints = [primary, backup];
+    let (switch, bridge) = bridge();
+    let (mut device, mut peer) = duplex(65536);
+    let (_stop, shutdown) = oneshot::channel();
+    let control = async move {
+        let probes = bind(switch).await;
+        let mut pool = Pool::new(PoolMode::Priority);
+        let mut primary = Some(server);
+        // The first two wins by the recovered primary leave new flows on SS.
+        // Only the third win may switch the still-healthy attachment back.
+        for (round, active, healthy_mask, switches) in [
+            (1, 0, 0b11, 0),
+            (2, 1, 0b10, 1),
+            (3, 1, 0b11, 1),
+            (4, 1, 0b11, 1),
+            (5, 0, 0b11, 2),
+            (6, 1, 0b10, 3),
+            (7, 0, 0b01, 4),
+        ] {
+            let samples = probes.selector().measure().await;
+            // Both direct challenges finish before measure returns. Drain
+            // them here so a random probe byte cannot pass for a TUN echo.
+            if samples[1].is_some() {
+                observed.try_recv().unwrap();
+                observed.try_recv().unwrap();
+            }
+            assert!(observed.try_recv().is_err());
+            let status = confirm(&mut pool, &probes, &mut peer, samples, round).await;
+            assert_eq!(status.active, Some(active), "round {round}");
+            assert_eq!(status.healthy_mask, healthy_mask);
+            assert_eq!(status.latency_ms, samples[usize::from(active)]);
+            assert_eq!(status.switches, switches);
+            // Start an independent flow after confirmation, without issuing
+            // another selection or using a verification source.
+            roundtrip(&mut peer, 31000 + u16::from(round), round + 10).await;
+            if active == 1 {
+                assert_ss_echo(&mut observed, method, round);
+                assert_ss_echo(&mut observed, method, round + 10);
+            }
+            assert!(observed.try_recv().is_err());
+            if active == 0 {
+                primary.take().unwrap().stop().await.unwrap();
+            }
+            if round == 6 {
+                // Refuse the last relay's challenges. A direct fallback would
+                // contact these sockets instead of the encrypted echo server.
+                let (trap, tcp, udp) = support::loopback_pair();
+                let tcp = tcp.listen(1).unwrap().into_std().unwrap();
+                udp.set_nonblocking(true).unwrap();
+                target.send(trap).unwrap();
+                assert_outage(&mut pool, &probes, switches).await;
+                support::roundtrip_to(&mut peer, 32000, 99, trap).await;
+                assert_ss_echo(&mut observed, method, 99);
+                assert!(tasks.try_join_next().is_none());
+                tasks.shutdown().await;
+                assert_outage(&mut pool, &probes, switches).await;
+                assert!(
+                    tcp.accept()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+                );
+                assert!(
+                    udp.recv_from(&mut [0])
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+                );
+            }
+            if matches!(round, 2 | 6) {
+                primary = Some(config.start(Egress::ProbesOnly).await.unwrap());
+            }
+        }
+        Ok(())
     };
     timeout(
         Duration::from_secs(30),

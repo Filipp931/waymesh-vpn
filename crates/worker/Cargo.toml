@@ -17,6 +17,10 @@ zeroize.workspace = true
 [build-dependencies]
 sha2 = "0.10"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+sail-netstack.workspace = true
+shadowsocks-service = { version = "=1.25.0", default-features = false, features = ["local", "aead-cipher-2022", "security-replay-attack-detect"] }
+
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 sha2 = "0.10"
 uuid.workspace = true

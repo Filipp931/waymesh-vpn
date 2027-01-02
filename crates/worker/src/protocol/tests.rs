@@ -1,6 +1,10 @@
 use super::*;
 use tokio::io::duplex;
 
+#[cfg(target_os = "linux")]
+#[path = "../../../tunnel/tests/support/mod.rs"]
+mod support;
+
 fn ss(endpoint: &ChannelEndpoint) -> &Endpoint {
     let ChannelEndpoint::Shadowsocks(ss) = endpoint else {
         panic!("expected Shadowsocks")
@@ -48,7 +52,7 @@ fn pool() -> Request {
             Endpoint::generate_with_method(
                 ss(&request.endpoints[0]).server,
                 12345 + index as u16,
-                Method::ALL[index % 3],
+                Method::ALL[index % Method::ALL.len()],
             )
             .unwrap()
             .into(),
@@ -73,6 +77,7 @@ async fn versioned_frame_requires_exact_key_for_each_method() {
         (Method::Aes128Gcm, 2, 24),
         (Method::ChaCha20Poly1305, 3, 44),
     ] {
+        assert!(Method::ALL.contains(&method));
         let mut request = fixture();
         request.endpoints[0] =
             Endpoint::generate_with_method(ss(&request.endpoints[0]).server, 12345, method)
@@ -87,6 +92,16 @@ async fn versioned_frame_requires_exact_key_for_each_method() {
             ss(&decoded.endpoints[0]).key.expose_secret()
                 == ss(&request.endpoints[0]).key.expose_secret()
         );
+        for code in (0..=14).chain([255]) {
+            // Codes 1 and 3 share the same 32-byte key format. Only an
+            // authenticated relay exchange can establish the matching cipher.
+            if code == tag || matches!((tag, code), (1, 3) | (3, 1)) {
+                continue;
+            }
+            let mut bad = wire.clone();
+            bad[HEADER + 6] = code;
+            assert!(matches!(receive(&mut &bad[..]).await, Err(Error::Pipe)));
+        }
         ss_mut(&mut request.endpoints[0]).method = if len == 24 {
             Method::Aes256Gcm
         } else {
@@ -228,6 +243,7 @@ async fn every_private_record_pins_protocol_destination_and_credential_shape() {
         (Protocol::Socks, 12),
         (Protocol::Wireguard, 13),
     ] {
+        assert!(Protocol::ALL.contains(&protocol));
         let client = managed(protocol, 12345);
         let canonical = client.config_json().unwrap();
         let request = Request {
@@ -342,10 +358,11 @@ async fn already_cancelled_request_cannot_send_key() {
 
 #[tokio::test]
 async fn both_hops_preserve_initial_status_outage_switch_and_cleanup_error() {
-    for protocols in Protocol::ALL.chunks(MAX_ENDPOINTS - 1) {
+    let ss_count = Method::ALL.len();
+    for protocols in Protocol::ALL.chunks(MAX_ENDPOINTS - ss_count) {
         let mut mixed = pool();
         for (i, &protocol) in protocols.iter().enumerate() {
-            mixed.endpoints[i + 1] = managed(protocol, 12346 + i as u16).into();
+            mixed.endpoints[ss_count + i] = managed(protocol, 13000 + i as u16).into();
         }
         two_hops(mixed).await;
     }
@@ -400,6 +417,139 @@ async fn two_hops(mixed: Request) {
     );
     for result in [client, bootstrap, worker] {
         assert_eq!(result, Err(Error::Cleanup));
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod live {
+    use super::*;
+    use support::Echo;
+    use tokio::{sync::mpsc, task::JoinSet};
+
+    // WMW4 must reject loopback. Use a documentation address on the wire and
+    // map only that IP back to the fixture after comparing both entire frames.
+    const PIN: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
+
+    fn map_ip(endpoint: &mut ChannelEndpoint, from: Ipv4Addr, to: Ipv4Addr) {
+        assert!(endpoint.address().ip() == from);
+        match endpoint {
+            ChannelEndpoint::Shadowsocks(ss) => ss.server = to,
+            ChannelEndpoint::Vless(client) => client.endpoint.set_ip(to.into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn all_methods_carry_tcp_and_udp_over_packet_tun_after_both_ipc_hops() {
+        for protocols in Protocol::ALL.chunks(MAX_ENDPOINTS - Method::ALL.len()) {
+            let mut tasks = JoinSet::new();
+            let (record, mut observed) = mpsc::channel(2 * Method::ALL.len());
+            let mut endpoints = Vec::new();
+            let mut servers = Vec::new();
+            for method in Method::ALL {
+                endpoints.push(support::ss(method, &mut tasks, record.clone()).await);
+            }
+            for &protocol in protocols {
+                let (endpoint, server, _, guard) = support::relay(protocol).await;
+                endpoints.push(endpoint);
+                servers.push((server, guard));
+            }
+            let mut request = Request {
+                endpoints,
+                mode: PoolMode::RoundRobin,
+            };
+            assert!(matches!(encode(&request), Err(Error::Pipe)));
+            for endpoint in &mut request.endpoints {
+                map_ip(endpoint, Ipv4Addr::LOCALHOST, PIN);
+            }
+            timeout(Duration::from_secs(60), exercise(request))
+                .await
+                .expect("IPC or packet session stalled");
+            for (index, method) in Method::ALL.into_iter().enumerate() {
+                let marker = index as u8 + 1;
+                let Echo::Udp(seen, data, _) = observed.try_recv().unwrap() else {
+                    panic!("expected UDP before TCP");
+                };
+                assert_eq!((seen, data), (method, marker));
+                assert_eq!(observed.try_recv().unwrap(), Echo::Tcp(method, marker));
+            }
+            assert!(observed.try_recv().is_err());
+            assert!(tasks.try_join_next().is_none());
+            tasks.shutdown().await;
+            for (server, _guard) in servers {
+                server.stop().await.unwrap();
+            }
+        }
+    }
+
+    // The test drives selection in order and reports a synthetic latency.
+    // Automatic failover is exercised by the tunnel's pool and bridge tests.
+    fn selected(index: u8) -> PoolStatus {
+        PoolStatus {
+            active: Some(index),
+            healthy_mask: 1 << index,
+            switches: index.into(),
+            ..status()
+        }
+    }
+
+    async fn exercise(request: Request) {
+        let expected = encode(&request).unwrap();
+        let count = request.endpoints.len() as u8;
+        let (owner, broker) = duplex(16);
+        let (proxy, worker) = duplex(16);
+        let (stop, shutdown) = oneshot::channel();
+        let (ready, signal) = oneshot::channel();
+        let (reports, mut changes) = watch::channel(None);
+        let (advance, mut steps) = mpsc::channel(1);
+        let bootstrap = serve(broker, |request, shutdown, ready, reports| {
+            assert!(encode(&request).unwrap()[..] == expected[..]);
+            control(proxy, request, shutdown, ready, reports)
+        });
+        let session = serve(worker, |request, shutdown, ready, reports| {
+            assert!(encode(&request).unwrap()[..] == expected[..]);
+            async move {
+                let mut ready = Some(ready);
+                for (i, mut endpoint) in request.endpoints.into_iter().enumerate() {
+                    map_ip(&mut endpoint, PIN, Ipv4Addr::LOCALHOST);
+                    let client = endpoint.start().await.unwrap();
+                    let mut flow = client.attach_tun(1400, 8).await.unwrap();
+                    timeout(
+                        Duration::from_secs(5),
+                        support::roundtrip(&mut flow, 31000 + i as u16, i as u8 + 1),
+                    )
+                    .await
+                    .unwrap_or_else(|_| panic!("missing UDP or TCP for {endpoint:?}"));
+                    reports.send_replace(Some(selected(i as u8)));
+                    if let Some(signal) = ready.take() {
+                        signal.send(()).unwrap();
+                    }
+                    steps.recv().await.unwrap();
+                    client.detach_tun().await.unwrap();
+                    client.stop().await.unwrap();
+                }
+                shutdown.await.unwrap();
+                Ok(())
+            }
+        });
+        let (client, bootstrap, worker, ()) = tokio::join!(
+            control(owner, request, shutdown, ready, reports),
+            bootstrap,
+            session,
+            async {
+                signal.await.unwrap();
+                for index in 0..count {
+                    if index != 0 {
+                        changes.changed().await.unwrap();
+                    }
+                    assert_eq!(*changes.borrow_and_update(), Some(selected(index)));
+                    advance.send(()).await.unwrap();
+                }
+                stop.send(()).unwrap();
+            }
+        );
+        for result in [client, bootstrap, worker] {
+            assert_eq!(result, Ok(()));
+        }
     }
 }
 

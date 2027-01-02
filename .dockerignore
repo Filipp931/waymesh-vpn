@@ -167,6 +167,7 @@
 !crates/tunnel/src/windows/filters.rs
 !crates/tunnel/src/windows/mod.rs
 !crates/tunnel/src/windows/routes.rs
+!crates/tunnel/tests/support/mod.rs
 !crates/worker/Cargo.toml
 !crates/worker/build.rs
 !crates/worker/src/lib.rs

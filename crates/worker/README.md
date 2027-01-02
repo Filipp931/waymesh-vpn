@@ -97,8 +97,15 @@ cargo clippy --locked --offline -p waymesh-worker --all-targets -- -D warnings
 cargo clippy --locked --offline -p waymesh-worker --target x86_64-pc-windows-gnu --all-targets -- -D warnings
 ```
 
-Tests inject in-memory streams and fake sessions, including mixed pools,
-oversized frames, route mismatches and stale versions. Cross-compilation checks
-Windows bindings only. UAC approval and cancellation, OS pipe permissions,
-staging conflicts, real driver startup and shutdown after parent loss require
-separate validation on a disposable Windows machine.
+Tests use in-memory IPC streams, including mixed pools, oversized frames,
+route mismatches and stale versions. On Linux the two-hop test checks the
+complete WMW4 frame at each receiver for all three Shadowsocks ciphers and
+every managed protocol in batches of at most six. Only then does the test
+map the documentation IP to loopback, preserving the decoded port and
+credentials. Each client must return both a UDP and a TCP challenge through
+Sail's in-memory TUN before the test reports its index to the controller.
+The [tunnel tests](../tunnel/README.md) exercise automatic selection separately.
+
+Cross-compilation checks Windows bindings only. UAC approval and cancellation,
+OS pipe permissions, staging conflicts, real driver startup and shutdown after
+parent loss require separate validation on a disposable Windows machine.

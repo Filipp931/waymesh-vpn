@@ -5260,8 +5260,10 @@ dependencies = [
 name = "waymesh-worker"
 version = "0.1.0"
 dependencies = [
+ "sail-netstack",
  "secrecy",
  "sha2 0.10.9",
+ "shadowsocks-service",
  "thiserror 2.0.30",
  "tokio",
  "uuid",

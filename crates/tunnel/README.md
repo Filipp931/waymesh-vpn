@@ -279,10 +279,17 @@ associations can reuse one socket for multiple destinations
 
 Tests use synthetic routes, virtual time and a fake network. Linux and
 Windows tests also replace the real pinned balancer entry and inspect both
-protocol handles. Loopback packet tests exercise TCP and UDP through the
-real Sail packet stack, failover and recovery with VLESS and WireGuard,
-and switches between each managed protocol and all three Shadowsocks methods.
-They never load Wintun or edit machine settings.
+protocol handles. The [loopback packet tests](src/packets/tests.rs) drive
+Sail's packet stack through an in-memory adapter. They check TCP and UDP
+across manual switches between each managed protocol and all three
+Shadowsocks methods, plus automatic failover with VLESS and WireGuard.
+The mixed priority test stops AnyTLS, checks new flows on Shadowsocks
+and requires three healthy rounds before returning to AnyTLS. When both
+health checks fail, a separate TCP and UDP exchange still reaches the
+encrypted Shadowsocks listener and leaves the direct sockets untouched.
+The test then stops both relays and verifies recovery on the same adapter.
+The [worker tests](../worker/README.md) reuse these packet fixtures after
+IPC decoding. None of these tests load Wintun or edit machine settings.
 A separate disposable Windows machine
 is required to validate installation, real TCP and UDP, DNS selection,
 IPv6 blocking, LAN access, driver teardown and crash recovery. Check
