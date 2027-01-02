@@ -15,6 +15,7 @@ const vpnPage=(()=>{
  const engine=r=>!channelLab.isSS(method(r));
  const xudp=r=>channelLab.info(method(r))?.datagrams==='XUDP';
  const listener=r=>channelLab.socket(method(r));
+ const combined=channels=>channels.every(c=>listener(c)===listener(channels[0]))?listener(channels[0]):'TCP + UDP';
  const knownPlan=plan=>plan.channels.every(c=>channelLab.info(c.method));
  const pendingChange=()=>snapshot?.installations.find(r=>r.change_pending);
  const pendingTrials=()=>snapshot?.trial_pending??[];
@@ -112,12 +113,17 @@ const vpnPage=(()=>{
    const next=await api('vps');
    if(ticket!==sequence)return;
    // Preserve the last disconnect handle if the status response is incomplete.
+   const version=channelLab.version;
    if(!channelLab.statusOK(next)||!Object.hasOwn(status(),next.connection)||
     next.drafts!==undefined&&(!Array.isArray(next.drafts)||next.drafts.some(d=>!Array.isArray(d?.channels)))||
     next.pool&&(!Array.isArray(next.pool.channels)||!Array.isArray(next.pool.history)))throw Error();
    const changed=offline||JSON.stringify(next)!==JSON.stringify(snapshot);
    const previous=snapshot?.pool?.history[0];
    snapshot=next;offline=false;
+   if(flow&&flow.step>1&&version!==channelLab.version&&!flow.remove){
+    flow=login=null;
+    failure=t('Channel methods changed. Review the saved settings again.','Методы каналов изменились. Проверьте сохранённые настройки заново.');
+   }
    if(flow&&operation!=='trial'&&(pendingChange()||blocked(flow.server)))flow=login=null;
    if(flow&&!['plan','install','batch','exit','remove'].includes(operation)&&(!validTarget(flow)||next.active_id)){
     if(flow.replace_id&&!next.active_id)editSettings();else flow=login=null;
@@ -136,6 +142,7 @@ const vpnPage=(()=>{
    if(!offline){offline=true;if(login)requireLogin();paint()}
   }
   if(ticket===sequence)schedule();
+  return ticket===sequence&&!offline;
  }
 
  function header(){
@@ -530,7 +537,7 @@ const vpnPage=(()=>{
    <div class="switch">${[1,3,6,12].map(n=>choice('preset',n,n===3?t('All 3 ciphers','Все 3 шифра'):String(n),
     n===channels.length&&channels.every((c,i)=>c.method===channelLab.ss[i%channelLab.ss.length]))).join('')}</div>
    ${channels.map((c,i)=>`<div class="plan-line" data-plan="${i}">
-    ${num('port',t('Port','Порт')+` ${i+1}`,c.port,65535,1024)}
+    ${num('port',t('Port','Порт')+` ${i+1} · ${listener(c)}`,c.port,65535,1024)}
     <div class="stack tight">
      <label>${t('Protocol','Протокол')} ${i+1}<select name="protocol">${channelLab.protocols(c.method)}</select></label>
      ${engine(c)?`<small>${channelLab.details(c.method)}</small>`:
@@ -546,7 +553,7 @@ const vpnPage=(()=>{
   if(!device&&advanced&&flow.role==='direct')return plan();
   const desktop=!device&&flow.role==='direct';
   const channel=flow.channels[0];
-  const socket=desktop&&!flow.auto?listener(channel):'TCP + UDP';
+  const socket=flow.auto?combined(channelLab.seed(port,desktop)):desktop?listener(channel):'TCP + UDP';
   const inputs=`<div class="cols">${num('ssh_port','SSH',ssh_port,65535)}${num('port','VPN · '+socket,port,65535,1024)}</div>`;
   if(!flow.auto&&desktop)return `<section class="stack item plan">${inputs}
    <label>${t('Protocol','Протокол')}<select name="protocol">${channelLab.protocols(channel.method)}</select></label>
@@ -557,7 +564,7 @@ const vpnPage=(()=>{
    <h3>Shadowsocks 2022 · TCP + UDP</h3>${inputs}
    <label>${t('Cipher','Шифр')}<select name="deviceCipher">${cipherOptions(flow.deviceCipher)}</select></label>
   </section>`;
-  return `<details ${flow.expanded?'open':''}><summary>${t('Ports','Порты')} · SSH <span id="ssh-value">${esc(ssh_port)}</span> · VPN <span id="relay-value">${esc(port)}</span></summary>${inputs}</details>`;
+  return `<details ${flow.expanded?'open':''}><summary>${t('Ports','Порты')} · SSH <span id="ssh-value">${esc(ssh_port)}</span> · VPN <span id="relay-value">${esc(port)}</span> · ${socket}</summary>${inputs}</details>`;
  }
  function chainOptions(){
   const exits=snapshot.installations.filter(r=>availableExit(r,flow.replace_id));
@@ -583,7 +590,7 @@ const vpnPage=(()=>{
  function preview(){
   const {channels,remove}=flow;
   if(flow.auto)return `<div class="stack tight item">
-   <b>${t('Trial port','Порт для проб')} · ${esc(flow.port)}</b>
+   <b>${t('Trial port','Порт для проб')} · ${esc(flow.port)} · ${combined(channelLab.seed(flow.port,!flow.device))}</b>
    <small>${t('Choose what to install after comparing channels.','После сравнения выберите канал для установки.')}</small>
   </div>`;
   return `<div class="stack tight item">
@@ -595,8 +602,9 @@ const vpnPage=(()=>{
  const platform=r=>['debian','ubuntu'].includes(r.os)&&r.x86_64&&r.root&&r.systemd;
  const portOK=p=>p.state==='free'||['owned','incomplete'].includes(p.state)&&(!!flow.id||
   !!flow.draft&&snapshot.installations.some(i=>i.server===flow.server&&i.port===p.port));
- const readyToInstall=r=>platform(r)&&r.space&&r.paths&&!r.busy&&!r.missing.length&&
-  r.ports.every(p=>portOK(p)&&p.firewall!=='restricted');
+ const platformReady=r=>platform(r)&&r.space&&r.paths&&!r.busy&&!r.missing.length;
+ const readyToInstall=r=>platformReady(r)&&r.ports.every(p=>portOK(p)&&p.firewall!=='restricted');
+ const freePort=p=>p?.state==='free'&&p.firewall!=='restricted';
  const canRepair=r=>platform(r)&&r.apt&&!r.busy&&r.missing.length&&r.packages.length;
  const firewalls=()=>({
   unknown:t('Unknown','Неизвестно'),allowed:t('Allowed','Разрешено'),restricted:t('Review rules','Проверьте правила')
@@ -649,9 +657,12 @@ const vpnPage=(()=>{
     r.ports.some(p=>p.state==='unknown')?t('Could not inspect sockets. Resolve the cause and check again.','Не удалось проверить сокеты. Устраните причину и повторите проверку.'):
     t('Choose a free port without stopping existing services.','Выберите свободный порт, не останавливая работающие службы.'));
   }
-  const sockets=[...new Set(flow.channels.map(listener))];
+  const sockets=[...new Set(r.checked.map(listener))];
   if(r.ports.some(p=>p.firewall==='restricted'))
    tips.push(t('Review inbound rules on the VPS.','Проверьте входящие правила на VPS.'));
+  if(r.ports.some(p=>p.firewall==='unknown'))
+   tips.push(t('UFW is inactive, unavailable or could not be read. Inbound access is unconfirmed.',
+    'UFW выключен, недоступен или его правила не удалось прочитать. Входящий доступ не подтверждён.'));
   return `<section class="stack inspection" id="vpn-inspection">
    <div class="split"><h3 class="row ${good?'accent':'error'}" role="status">${icon(good?'check':'pulse')}${good?
     flow.auto?t('Ready for trials','Можно начать испытания'):t('Ready to install','Можно устанавливать'):t('Action needed','Нужны исправления')}</h3>
@@ -660,16 +671,15 @@ const vpnPage=(()=>{
     ${icon(pass?'check':'close',15)}${label}</span>`).join('')}</div>
    <div class="sockets">
     <small>${t('Port','Порт')}</small><small>${sockets.length===1?sockets[0]:t('Sockets','Сокеты')}</small><small>${t('Firewall','Файрвол')} · UFW</small>
-    ${r.ports.map((p,i)=>`<b>${esc(p.port)}</b><span class="${portOK(p)?'accent':'error'}">${p.state==='free'?channelLab.free(method(flow.channels[i])):portStates()[p.state]}</span>
-      <span class="${p.firewall==='restricted'?'error':p.firewall==='allowed'?'accent':'muted'}">${firewalls()[p.firewall]}</span>`).join('')}
+    ${r.ports.map((p,i)=>`<b>${esc(p.port)}</b><span class="${portOK(p)?'accent':'error'}">${p.state==='free'?channelLab.free(method(r.checked[i])):portStates()[p.state]}</span>
+      <span data-ufw="${p.port}" class="${p.firewall==='restricted'?'error':p.firewall==='allowed'?'accent':'muted'}"><small>${listener(r.checked[i])}</small> <span>${firewalls()[p.firewall]}</span></span>`).join('')}
    </div>
    ${tips.map(text=>`<p>${text}</p>`).join('')}
    ${swap.length?`<div class="stack tight item">
-    ${swap.map(({from,to})=>`<div class="split"><b>${from} → ${to.port}</b><small>UFW · ${firewalls()[to.firewall]}</small></div>`).join('')}
+    ${swap.map(({from,to})=>`<div class="split"><b>${from} → ${to.port}</b><small>UFW · ${combined(r.checked)} · ${firewalls()[to.firewall]}</small></div>`).join('')}
     ${btn('vpn-suggest',t('Use free ports and recheck','Выбрать свободные порты и проверить'),'refresh','','',disabled(locked()))}</div>`:''}
-   <small>${sockets.length===1&&sockets[0]!=='TCP + UDP'?t('Check inbound '+sockets[0]+' on the VPS and at the provider.',
-    'Проверьте входящий '+sockets[0]+' на VPS и у провайдера.'):t('Local checks only. Verify TCP and UDP rules on the VPS and at the provider. Waymesh leaves firewalls unchanged.',
-    'Проверка локальная. Сверьте правила TCP и UDP на VPS и у провайдера. Waymesh не меняет файрвол.')}</small>
+   <small>${t('Verify the listed inbound rules on the VPS and at the provider. Waymesh leaves firewalls unchanged.',
+    'Сверьте указанные входящие правила на VPS и у провайдера. Waymesh не меняет файрвол.')}</small>
    ${canRepair(r)?packageOffer(r):''}
   </section>`;
  }
@@ -680,14 +690,66 @@ const vpnPage=(()=>{
   return `<small>${t('Each test starts one temporary service on this VPS and removes it before the next test. Installation is separate.',
    'Для каждой пробы на VPS запустится временная служба. Перед следующей пробой проверим её удаление. Установка выполняется отдельно.')}</small>`;
  }
- function startLab(compact=false){
-  const {device,channels,server,ssh_port,report,setup_id}=flow;
-  const suggested=report.suggested.filter(p=>p.firewall!=='restricted'&&p.port!==ssh_port&&!reserved(server,p.port,setup_id));
+ // A combined free result covers either listener. A denied combined rule
+ // says nothing about either individual listener, so check them separately.
+ function checkedPort(c){
+  const {report}=flow;
+  for(const r of [...report.extra,report]){
+   const i=r.checked.findIndex(other=>other.port===c.port);
+   const p=i>=0?r.ports[i]:r.suggested.find(p=>p.port===c.port);
+   const socket=i>=0?listener(r.checked[i]):combined(r.checked);
+   if(p&&(socket===listener(c)||socket==='TCP + UDP'&&freePort(p)))return p;
+  }
+ }
+ function portHint(c){
+  const p=checkedPort(c);
+  if(!p)return listener(c)+' · UFW · '+t('Check needed','Нужна проверка');
+  const state=p.state==='free'?channelLab.free(method(c)):listener(c)+' · '+portStates()[p.state];
+  return `<span class="${freePort(p)?'':'error'}">${state} · UFW · ${firewalls()[p.firewall]}</span>`;
+ }
+ // Preflight accepts one method per port. Keep separate inventories when
+ // sequential trials reuse that number for different outer transports.
+ async function checkListeners(f,channels,current){
+  const scans=new Map();
+  for(const c of channels){
+   if(checkedPort(c))continue;
+   const socket=listener(c);
+   if(!scans.has(socket))scans.set(socket,new Map());
+   if(!scans.get(socket).has(c.port))scans.get(socket).set(c.port,c);
+  }
+  for(const group of scans.values()){
+   if(!current())return false;
+   const r=await inspect(f,[...group.values()]);
+   if(!current())return false;
+   if(!platformReady(r))throw Error();
+   f.report.extra.unshift(r);
+  }
+  return true;
+ }
+ function candidates(){
+  const {device,channels}=flow;
   const defaults=channelLab.seed(channels[0].port,!device);
-  const choices=flow.auto?defaults:channels.length===1?[channels[0],...defaults.filter(c=>c.method!==method(channels[0]))]:channels;
+  return flow.auto?defaults:channels.length===1?[channels[0],...defaults.filter(c=>c.method!==method(channels[0]))]:channels;
+ }
+ function openLab(){
+  const f=flow,choices=candidates();
+  if(choices.every(checkedPort))return startLab();
+  run('preflight',async()=>{
+   try{
+    if(await checkListeners(f,choices,()=>authorised(f)))startLab();
+   }catch{
+    if(flow===f)requireLogin();
+    throw Error(t('Port check interrupted. Verify the server again.','Проверка портов прервана. Проверьте сервер заново.'));
+   }
+  });
+ }
+ function startLab(compact=false){
+  const {device,server,ssh_port,report,setup_id}=flow;
+  const suggested=report.suggested.filter(p=>freePort(p)&&p.port!==ssh_port&&!reserved(server,p.port,setup_id));
+  const choices=candidates().map(c=>({...c,test:freePort(checkedPort(c))}));
   flow.measured=false;
   flow.compact=compact;
-  flow.lab=channelLab.create({channels:choices,desktop:!device,uniqueMethod:true,suggested,
+  flow.lab=channelLab.create({channels:choices,desktop:!device,uniqueMethod:true,suggested,portHint,
    onEdit:()=>{
     $('#lab-next').innerHTML=trialFooter();
     $('[data-action="vpn-trial"]').outerHTML=trialButton();
@@ -701,7 +763,7 @@ const vpnPage=(()=>{
  }
  function trialFooter(compact=false){
   let chosen,reason='';
-  try{chosen=flow.lab.selected()}
+  try{chosen=flow.lab.selected();allowedPorts(chosen)}
   catch(error){reason=error.message}
   const batch=chosen?.length>1;
   const connect=canConnect(flow);
@@ -725,6 +787,8 @@ const vpnPage=(()=>{
   return `<div class="split"><h3>${t('Compare channels','Сравнение каналов')}</h3>
    <span class="badge">${icon('server',15)} ${esc(flow.server)}</span></div>
    ${flow.lab.html()}
+   <small>${t('Select only free listeners. Check unknown UFW rules and the provider firewall separately.',
+    'Выберите только свободные сокеты. При неизвестном статусе UFW проверьте правила вручную. Отдельно сверьте файрвол провайдера.')}</small>
    ${trialNote()}
    ${flow.lab.preview()}
    <div class="row">
@@ -797,9 +861,10 @@ const vpnPage=(()=>{
       content=inventory(report)+channelLab.preview(channelLab.seed(flow.port,!device))+trialNote();
       submit=t('Test channels','Проверить каналы');
      }
-      content+=btn('vpn-open-lab',flow.auto?t('Customize tests','Настроить пробы'):t('Preliminary trials','Предварительные испытания'),'pulse','','',disabled(locked()));
     }
    }
+   if(comparable()&&platformReady(report)&&(!device||readyToInstall(report)))
+    content+=btn('vpn-open-lab',flow.auto?t('Customize tests','Настроить пробы'):t('Preliminary trials','Предварительные испытания'),'pulse','','',disabled(locked()));
   }
   return `<section class="card pad setup ${flow.lab?'lab-setup':''}"><aside class="stack"><h2>${title}</h2><p>${context}</p>
    <ol class="steps stack muted">${labels.map((label,i)=>`<li class="row" ${i+1===progressStep?'aria-current="step"':''}><span>${i+1<progressStep?icon('check',14):i+1}</span>${label}</li>`).join('')}</ol>${step>1&&!flow.lab?preview():''}</aside>
@@ -1037,13 +1102,13 @@ const vpnPage=(()=>{
    r.suggested.every(p=>validPort(p)&&p.state==='free'&&p.port>=20000&&p.port<=20127&&!seen.has(p.port)&&seen.add(p.port));
   if(!valid)throw new TypeError();
  }
- async function inspect(current){
-  const {server,ssh_port,fingerprint,channels,source}=current;
+ async function inspect(current,channels=current.channels){
+  const {server,ssh_port,fingerprint,source}=current;
   const engine_channels=channels.filter(engine).map(c=>({port:c.port,method:method(c)}));
   const report=await withLogin('preflight',{server,ssh_port,fingerprint,ports:channels.map(c=>c.port),
    ...(engine_channels.length?{engine_channels}:{}),...(isExit(current)?{source}:{})});
   validateReport(report,channels);
-  return report;
+  return {...report,checked:channels,extra:[]};
  }
  function checkServer(dependencies,changed=false){
   if(!login||!validTarget(flow))return;
@@ -1066,7 +1131,10 @@ const vpnPage=(()=>{
      if(!visible()||current!==flow||!login||offline||snapshot.active_id||!validTarget(current))return;
      operation='preflight';paint();
     }
-    const report=await inspect(current);
+    // A mixed Auto group sharing one port needs both listeners even if
+    // its first catalog row happens to use a single socket.
+    const both=current.auto&&combined(channelLab.seed(current.port,!current.device))==='TCP + UDP';
+    const report=await inspect(current,both?[{port:current.port,method:defaultCipher}]:channels);
     if(!visible()||current!==flow||!login)return;
     current.report=report;
     current.step=4;
@@ -1095,6 +1163,7 @@ const vpnPage=(()=>{
   const previous=operation;
   current.channels=channels;
   current.port=channels[0].port;
+  current.auto=false;
   current.batch=channels.length>1;
   current.advanced=current.batch||channels[0].method!==defaultCipher;
   current.report=null;
@@ -1107,7 +1176,7 @@ const vpnPage=(()=>{
   if(!authorised(current)||!continuing())return false;
   current.report=report;
   operation=previous;
-  if(!readyToInstall(report)){current.lab=null;return false}
+  if(!(previous==='trial'?platformReady(report):readyToInstall(report))){current.lab=null;return false}
   return true;
  }
  function allowedPorts(channels){
@@ -1116,7 +1185,7 @@ const vpnPage=(()=>{
  }
  function compare(all=false){
   const f=flow;
-  if(!f.lab||f.lab.all()!==all||!authorised(f)||!comparable()||!readyToInstall(f.report))return;
+  if(!f.lab||f.lab.all()!==all||!authorised(f)||!comparable()||!platformReady(f.report))return;
   const declared=new Map();
   let channels;
   try{
@@ -1124,22 +1193,40 @@ const vpnPage=(()=>{
    allowedPorts(channels);
    for(const c of channels)if(!declared.has(c.port)||!engine(c))declared.set(c.port,c);
   }catch(error){failure=error.message;paint();return}
+  // A suggestion belongs to a particular inventory window. Switching
+  // transports can change that window, so declare those ports explicitly.
+  const savedSocket=combined(f.channels),suggestedSocket=combined(f.report.checked);
   const external=channels.some(c=>!f.channels.some(d=>d.port===c.port)&&
-   !f.report.suggested.some(p=>p.port===c.port&&p.firewall!=='restricted'));
+   (!f.report.suggested.some(p=>p.port===c.port&&freePort(p))||savedSocket!==suggestedSocket||
+    savedSocket!=='TCP + UDP'&&savedSocket!==listener(c)));
   if(f.device&&external&&declared.size!==1){
    failure=t('Choose one device port or use the suggested alternatives.','Выберите один порт устройства или предложенные свободные порты.');
    paint();return;
   }
   const group={done:0,total:channels.length};
   f.measured=false;
+  f.lab.invalidate();
   checking=group;
   const current=()=>checking===group&&authorised(f);
   const {server,ssh_port,fingerprint}=f;
   run('trial',async()=>{
+   let refused=false;
    try{
+    if(!await refresh()||!current()||snapshot.busy||blocked(server))throw Error();
     if(external&&!await replaceSelection(f,[...declared.values()],current))return;
+    if(!await checkListeners(f,channels,current))return;
+    if(channels.some(c=>!freePort(checkedPort(c)))){
+     refused=true;
+     failure=t('Choose free ports or uncheck rows with blocked listeners or UFW rules.',
+      'Выберите свободные порты или снимите отметки со строк с занятыми сокетами и ограничениями UFW.');
+     return;
+    }
     await f.lab.run({all,current,progress:(index,total)=>{group.done=index+1;group.total=total;paint()},
-     send:(channels,index)=>withLogin('trial',{server,ssh_port,fingerprint,setup_id:f.setup_id,channels,index})});
+     send:async(channels,index)=>{
+      if((snapshot.busy||blocked(server))&&!await refresh())throw Error();
+      if(!current()||snapshot.busy||blocked(server))throw Error();
+      return withLogin('trial',{server,ssh_port,fingerprint,setup_id:f.setup_id,channels,index});
+     }});
     f.measured=true;
    }catch{
     if(f===flow&&visible())throw Error(checking!==group?
@@ -1147,7 +1234,7 @@ const vpnPage=(()=>{
      t('Trial interrupted. Check status and confirm cleanup before retrying.',
       'Проба прервана. Перед повтором проверьте состояние и убедитесь, что очистка завершена.'));
    }finally{
-    if(flow===f&&(!current()||!f.measured&&f.lab))requireLogin();
+    if(flow===f&&(!current()||!f.measured&&f.lab&&!refused))requireLogin();
     if(checking===group)checking=null;
    }
   });
@@ -1172,10 +1259,11 @@ const vpnPage=(()=>{
    if(!field.value||!form.checkValidity())return;
    login=field.value;field.value='';
    if(!flow.remove)return checkServer();
-  }else if(!login||!flow.report||!readyToInstall(flow.report))return;
+  }else if(!login||!flow.report||!(flow.lab?platformReady(flow.report):readyToInstall(flow.report)))return;
   let channels=flow.channels;
   if(flow.auto&&!flow.lab){startLab(true);return compare()}
   if(flow.lab){
+   if(!flow.measured)return;
    try{channels=flow.lab.selected();allowedPorts(channels)}
    catch(error){failure=error.message;paint();return}
   }
@@ -1194,6 +1282,7 @@ const vpnPage=(()=>{
   outcome=null;
   const name=remove?'remove':batch?'batch':'install';
   run(isExit(flow)&&!remove?'exit':name,async()=>{
+   if(current.lab&&(!await refresh()||!authorised(current)||snapshot.busy))return;
    if(revised){
     try{
      if(!await replaceSelection(current,channels,()=>true))return;
@@ -1226,7 +1315,7 @@ const vpnPage=(()=>{
     outcome={server,results:result.results};
     if(current.lab&&snapshot.worker_available&&!members.length){
      const verified=result.results.filter(r=>r.id&&r.status==='ready');
-     if(verified.length>=2){members=verified.map(r=>r.id);mode='priority'}
+     if(verified.length>=2){members=verified.slice(0,poolLimit).map(r=>r.id);mode='priority'}
     }
    }
    const selected=batch?result.results.find(r=>r.id&&r.status==='ready'):result;
@@ -1295,10 +1384,10 @@ const vpnPage=(()=>{
   if(r&&blocked(r.server))return;
   switch(name){
    case 'vpn-open-lab':case 'vpn-trial':case 'vpn-close-lab':case 'vpn-lab-details':
-    if(flow?.step!==4||!comparable()||!authorised(flow)||!readyToInstall(flow.report))return;
+    if(flow?.step!==4||!comparable()||!authorised(flow)||!platformReady(flow.report))return;
     if(name==='vpn-trial')return compare(id==='all');
     if(name==='vpn-lab-details'){flow.compact=false;break}
-    if(name==='vpn-open-lab')startLab();else flow.lab=null;
+    if(name==='vpn-open-lab')openLab();else flow.lab=null;
     break;
    case 'vpn-edit':
     if(flow&&flow.step>1&&!flow.id&&!flow.draft)editSettings();

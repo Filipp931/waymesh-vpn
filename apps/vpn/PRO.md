@@ -82,27 +82,39 @@ provider console before confirming. The console saves the pin if necessary.
 The editor and the root login dialog show the [Auto methods](TRIALS.md)
 marked `auto` in the owner catalog and the expected upload to the VPS.
 Each trial sends one copy of the relay (`relay_bytes`), excluding SSH
-overhead and any later installation. **Test selected** checks local port
-availability and compares the methods on temporary listeners. Waymesh
-can use suggested free ports and reuse a port between trials.
+overhead and any later installation. **Test selected** checks ports on the
+VPS over SSH and compares the methods on temporary listeners. Waymesh can
+use suggested ports and reuse a port between trials.
 
 Turn off **Auto** for manual control. Set a port and method for one channel
 or use **Add backups manually** to prepare a pool without measurements.
-**Preliminary trials** checks ports for the chosen method. The table
-starts with that method followed by the other Auto choices. Edit the
-ports and check the rows to compare. **All methods** fills the table
-without running any trials. Review the selection and upload size, then
-choose **Test all** to start all thirteen trials. Each trial repeats the
-inventory for its own method and outer socket. The available ports shown
-in the editor cannot establish reachability from the client.
+**Preliminary trials** starts with the chosen method followed by the other
+Auto choices. Waymesh checks the starting port and alternatives separately
+for each required listener type. Shadowsocks needs both TCP and UDP. The
+other methods need one TCP or UDP listener. A busy port or a restrictive
+UFW rule for one type can leave another type available on that port.
+If any Auto method lacks a usable port, no trial starts. The table leaves
+those rows unchecked. Change the ports or test a smaller selection.
+An unknown UFW status gives no assurance of reachability. Check the
+provider's inbound rules separately.
+
+Select up to thirteen distinct port and method pairs. You can compare the
+same method on different ports. **All methods** and **Auto** reset the
+table to one row per method, preferring the primary over a backup and a
+backup over other duplicates. Neither button starts a trial. Review the
+selection and upload size, then choose **Test all** for thirteen trials.
+Waymesh checks new port and listener combinations before starting the
+series. The server repeats the inventory for each attempt.
 
 The [trial table](TRIALS.md) shows TCP and UDP application measurements.
 The best complete result is selected as primary, with successful backups
 on distinct ports in score order. Choose another primary, exclude rows or
 edit the parameters and test again. Changing a port or method clears that
-row's measurements. Saving tested channels requires at least one complete
-result and confirmed cleanup. A failed comparison never selects an
-untested fallback. A new run requires a fresh SSH login.
+row's measurements. Each new comparison requires a fresh SSH login and
+discards all previous scores. Explicit choices survive for unchanged
+pairs that pass again. Saving tested channels requires at least one
+complete result and confirmed cleanup. Waymesh rechecks status before
+saving. A failed comparison never selects an untested fallback.
 
 Close the dialog to stop after the current attempt. After interruption or a
 lost response, use **Refresh status** on the board. Wait for in-flight work

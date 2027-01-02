@@ -45,13 +45,20 @@ Direct desktop channels can switch among all
 the complete pair. TLS and QUIC get a new private CA, server name,
 certificate, server key and device credential. WireGuard gets new keys
 for both peers. TUIC always gets a new password even with an explicit UUID.
-Use a securely generated, unused UUID when supplying one.
-The server checks the UUID format and rejects the current bearer and
-installation ID. It cannot verify the randomness of an owner's input.
-Keep this field hidden and clear it after submission. Never persist it in
-the browser, a draft or Pro. The API never returns the bearer. A port-only
-move preserves the entire credential on both sides. Check the external
-TCP or UDP listener required by the new method in both firewalls.
+In both editors, **New UUIDv4** appears only while rotating a method
+marked `custom_uuid` in the owner catalog. Leave the field blank for
+automatic generation. Otherwise supply a securely generated, unused
+UUIDv4 in the RFC 4122 variant. The editor sends it as `credential_uuid`
+only with that change. Changing methods, cancelling rotation, submitting
+or closing the dialog clears the field. The server rejects the current
+bearer and the installation ID. It cannot verify the randomness of an
+owner's input. Never persist a bearer in the browser, a draft or Pro.
+The API never returns it.
+
+A port-only move preserves the entire credential on both sides. Check the
+displayed inbound transport for the target port in UFW and at the provider.
+Shadowsocks needs both TCP and UDP. The other methods need one listener.
+Both application probes still have to pass after a change.
 
 The Shadowsocks 2022 editor supports direct channels and entry A with an
 already confirmed, exclusively bound exit B. Both the old and new entry

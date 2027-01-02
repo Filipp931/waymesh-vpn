@@ -26,7 +26,9 @@ Sail/1. This changes only the table. Check the ports and upload estimate,
 then click **Test all** to start all thirteen. The same explicit action
 is required if you build a thirteen-row selection manually. Uncheck rows
 to compare a smaller selection. **Auto** in the table restores the
-catalog defaults without starting a trial.
+catalog defaults without starting a trial. Both presets keep one port
+per method. When several rows use the same method, the primary port takes
+precedence, followed by a selected backup.
 
 In the wizard, save a direct setup and call `POST /api/vps/preflight` with
 its port list. Include the [managed engine channels](README.md#multiple-channels)
@@ -34,7 +36,9 @@ as `engine_channels` with one `{port, method}` per engine port. For example,
 `{"ports":[18000,18001],"engine_channels":[{"port":18001,"method":"tuic"}]}`
 checks both sockets on 18000 and UDP on 18001. The older `vless_ports`
 list is still accepted by itself. Use free declared or suggested ports.
-Select up to thirteen distinct desktop methods. Several methods may use
+Select up to thirteen distinct desktop methods. The wizard can install
+the same method on multiple ports in a permanent batch. To compare that
+method on multiple ports in one run, use Pro. Several methods may use
 one port in sequence. Each trial repeats the inventory for the saved list.
 For a declared port it checks the selected method on that attempt. A
 suggested port must still be present. A mixed inventory or a trial with
@@ -50,7 +54,17 @@ port and method pairs on the same host.
 Ports must be at least 1024. Exclude SSH sockets, saved installations, other
 wizard reservations, unfinished batches and dedicated hops. Use only a
 `free` port without a `restricted` firewall report. An `unknown` firewall
-result gives no assurance that either transport can reach the VPS.
+result may mean UFW is inactive, unavailable or unreadable. Check the
+rules on the VPS and at the provider separately. Waymesh leaves both
+firewalls unchanged.
+
+If the wizard cannot use both sockets on the Auto port, open
+**Customize tests**. The wizard checks individual listeners over the
+pinned SSH connection and unchecks unavailable rows. Review the revised
+selection and upload estimate before testing. A new combination of port
+and transport may need another read-only check. The wizard can replace
+its saved port list before a trial when a suggestion was checked for
+a different transport.
 
 Shadowsocks needs both inbound TCP and UDP. The other methods use one
 TCP or UDP listener. Pass the selected `method` to trial options to check
@@ -75,6 +89,13 @@ The combined score is the median of the slower time in each paired round.
 Missing measurements are null. Rank only fully measured rows with
 confirmed cleanup by ascending combined score. Use TCP, then UDP, then
 selection order to break ties.
+
+Editing a port or method clears that row's measurements and selection.
+Unchecking a test excludes the row. Starting another comparison clears
+all previous measurements, including omitted rows. Explicitly selected
+roles on unchanged pairs survive a successful rerun. Promoting a backup
+swaps it with the primary. Only successful rows from the current run
+can be used as tested channels.
 
 Wait for confirmed cleanup before submitting the next index. Stop on any
 HTTP error, lost response, uncertain cleanup, cancellation or page exit.

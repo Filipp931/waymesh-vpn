@@ -211,8 +211,9 @@ const proBoard=(()=>{
   let pro;
   if(kind==='change'){
    const c=channel(key),h=host(c?.host_id);
-   if(!canRun()||s?.action!=='keep'||JSON.stringify(previous)!==JSON.stringify(review)||!record.changeable||
-    !record.pro_managed||record.device||record.role==='exit'||record.role!==c?.role||record.port!==c.port||
+   if(!canRun()||s?.action!=='keep'||JSON.stringify(previous)!==JSON.stringify(review)||record.changeable!==true||
+    record.pro_managed!==true||record.device!==false||!Number.isSafeInteger(record.generation)||record.generation<1||
+    !['direct','entry'].includes(record.role)||record.role!==c?.role||record.port!==c.port||s.host_id!==h?.id||s.role!==c.role||
     record.method!==c.method||!channelLab.info(c.method)||record.server!==h?.server||record.ssh_port!==h.ssh_port||record.fingerprint!==h.fingerprint||
     (c.role==='entry'&&s.exit_id!==record.exit_id))
     throw Error(t('Review the saved channel again before editing.','Перед изменением снова сверьте сохранённый канал.'));
@@ -373,7 +374,7 @@ const proBoard=(()=>{
     <span class="p-index">${i+1}</span><div><b>${name(c)}</b><small>${esc(roles()[c.role]||'—')}
      ${s.depends_on?' → '+name(channel(s.depends_on)):''}</small></div>
     <div>${h?name(h):'—'}<small>${esc(h?.server||'—')}:${esc(c.port)}</small></div>
-    <div>${esc(channelLab.label(c.method))}<small>${channelLab.transport(c.method)}</small></div>
+    <div>${esc(channelLab.label(c.method))}<small>${t('Port','Порт')} · ${channelLab.socket(c.method)}</small></div>
     <span class="row"><span class="badge" data-status="${esc(s.action)}">${esc(actions()[s.action]||'—')}</span>
     ${editLive(c)}</span>
    </div>`;

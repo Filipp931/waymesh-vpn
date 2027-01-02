@@ -4,7 +4,7 @@ const channelLab=(()=>{
  // The first-generation profile has no method field. Its identity is fixed
  // even if the owner catalog changes order.
  const defaultCipher='2022-blake3-aes-256-gcm';
- let catalog=new Map(),methods=[],ss=[],auto=[],relayBytes=0;
+ let catalog=new Map(),methods=[],ss=[],auto=[],relayBytes=0,catalogVersion=0;
  const info=method=>catalog.get(method);
  const isSS=method=>info(method)?.protocol==='shadowsocks';
  const label=method=>{
@@ -41,7 +41,7 @@ const channelLab=(()=>{
  const protocols=method=>(info(method)?'':`<option selected disabled>${t('Unavailable','Недоступно')}</option>`)+
   options([defaultCipher,...methods.filter(m=>!isSS(m))],isSS(method)?defaultCipher:method,protocol);
  const portOK=n=>Number.isInteger(n)&&n>=1024&&n<=65535;
- const randomId=id=>typeof id==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4})-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(id);
+ const randomId=id=>typeof id==='string'&&id.length===36&&/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(id);
  // Commit the catalog only with a complete status, including cleanup data.
  function statusOK(s){
   if(typeof s?.busy!=='boolean'||!Array.isArray(s.methods)||!Number.isSafeInteger(s.relay_bytes)||
@@ -52,6 +52,7 @@ const channelLab=(()=>{
     .every(k=>typeof c?.[k]==='string'&&c[k].trim())||
     !['device','cascade','custom_uuid','experimental','auto'].every(k=>typeof c[k]==='boolean')||
     c.supports_datagrams!==true||!['tcp','udp','tcp+udp'].includes(c.transport)||entries.has(c.method)||
+    c.custom_uuid&&!['vless-tls','vmess','tuic'].includes(c.method)||
     c.device!==(c.protocol==='shadowsocks')||c.cascade!==c.device)return false;
    entries.set(c.method,c);
   }
@@ -62,6 +63,7 @@ const channelLab=(()=>{
    !Array.isArray(s.installations)||!s.installations.every(r=>r?.change_pending===null||
     randomId(r?.change_pending?.change_id)&&portOK(r.change_pending.new_port)&&entries.has(r.change_pending.method)&&
     Number.isInteger(r.generation)&&r.generation>0&&typeof r.change_pending.rotate_key==='boolean'))return false;
+  if(relayBytes!==s.relay_bytes||JSON.stringify([...catalog.values()])!==JSON.stringify(s.methods))catalogVersion++;
   catalog=entries;
   methods=[...entries.keys()];
   ss=[defaultCipher,...methods.filter(m=>m!==defaultCipher&&isSS(m))];
@@ -87,57 +89,68 @@ const channelLab=(()=>{
   a.result.udp_ms-b.result.udp_ms;
 
  function create({channels,desktop=true,limit=desktop?methods.length:ss.length,maxSelected=limit,
-  uniqueMethod=false,suggested=[],onEdit=()=>{}}){
+  uniqueMethod=false,suggested=[],portHint,onEdit=()=>{}}){
+  const version=catalogVersion;
   const allowed=desktop?methods:ss;
   const ports=[...new Set(suggested.map(p=>p.port??p).filter(portOK))];
-  const rows=channels.map((c,i)=>({...pair(c),test:true,
-   use:!i?'primary':desktop&&i<maxSelected&&!channels.slice(0,i).some(other=>other.port===c.port)?'backup':''}));
+  const rows=channels.map((c,i)=>({...pair(c),test:c.test!==false,
+   use:c.test===false?'':!i?'primary':desktop&&i<maxSelected&&!channels.slice(0,i).some(other=>other.port===c.port)?'backup':''}));
   let attempted=false,running=false,revision=0,cleaned=0,noResults=false;
   const testing=()=>rows.filter(r=>r.test);
   const all=()=>desktop&&testing().length===allowed.length;
   function preset(ids){
-   // Preserve edited ports and measured results for unchanged pairs.
+   // Presets have one slot per method. Prefer an explicitly chosen port.
    const next=ids.map(method=>{
-    const row=rows.find(r=>r.method===method);
+    const matches=rows.filter(r=>r.method===method);
+    const row=matches.find(r=>r.use==='primary')||matches.find(r=>r.use==='backup')||matches.find(r=>r.test)||matches[0];
     return row?{...row,test:true}:{port:rows[0].port,method,test:true,use:''};
    });
    rows.splice(0,rows.length,...next);
    noResults=false;
   }
   function validate(list,trial){
+   if(version!==catalogVersion)throw Error(t('Methods changed. Reopen the comparison.','Методы изменились. Откройте сравнение заново.'));
    const keys=new Set();
    if(!list.length||list.length>limit||list.some(c=>!portOK(+c.port)||!info(c.method)||!allowed.includes(c.method)))
     throw Error(t('Choose a channel and a port from 1024 to 65535.','Выберите канал и порт от 1024 до 65535.'));
    for(const c of list){
-    const key=trial?(uniqueMethod?c.method:c.port+'-'+c.method):+c.port;
+    const key=trial?(uniqueMethod?c.method:+c.port+'-'+c.method):+c.port;
     if(keys.has(key))throw Error(!trial?t('Use a different port for each permanent channel.','Для установки нужны разные порты.'):
-     uniqueMethod?t('Test each method only once per comparison.','Каждый метод можно проверить только один раз за сравнение.'):
+     uniqueMethod?t('Test each method once in this wizard. Use Pro to test the same method on different ports.',
+      'В мастере каждый метод проверяется один раз. Чтобы сравнить его на разных портах, откройте «Профи».'):
       t('Choose distinct port and method pairs.','Выберите разные сочетания порта и метода.'));
     keys.add(key);
    }
    return list.map(pair);
   }
   function tests(){return validate(testing(),true)}
+  function invalidate(){
+   cleaned=0;
+   noResults=false;
+   for(const row of rows)row.result=null;
+  }
   function selected(manual=false){
+   if(running)throw Error(cleanError());
    const first=rows.find(r=>r.use==='primary');
    if(!first)throw Error(t('Select a primary channel.','Выберите основной канал.'));
    const backups=rows.filter(r=>r.use==='backup');
    if(backups.length>=maxSelected)
     throw Error(t('Maximum permanent channels','Максимум постоянных каналов')+' · '+maxSelected);
    const chosen=[first,...backups.sort((a,b)=>measured(a.result)&&measured(b.result)?rank(a,b):0)];
-   if(!manual&&chosen.some(r=>!measured(r.result)))
+   if(!manual&&chosen.some(r=>!r.test||!measured(r.result)))
     throw Error(t('Test the selected channels first.','Сначала проверьте выбранные каналы.'));
    return validate(chosen,false);
   }
   async function run({send,current=()=>true,progress=()=>{},all:explicitAll=false}){
    if(running||all()!==explicitAll||!relayBytes)throw Error(cleanError());
    const channels=tests(),list=testing(),seen=new Set(),start=revision;
-   const check=()=>{if(start!==revision||!current())throw Error(cleanError())};
+   const check=()=>{if(start!==revision||version!==catalogVersion||!current())throw Error(cleanError())};
    check();
    attempted=running=true;
-   noResults=false;
-   cleaned=0;
-   for(const row of rows){row.use='';if(row.test)row.result=null}
+   // Preserve explicit choices across a rerun of the same measured pairs.
+   // A previous score can never qualify a row in a new comparison.
+   invalidate();
+   for(const row of rows)row.use='';
    try{
     for(const [index,c] of channels.entries()){
      progress(index,channels.length);
@@ -147,14 +160,19 @@ const channelLab=(()=>{
      list[index].result=accept(reply,c,seen);
      cleaned++;
     }
-    const used=new Set();
-    for(const row of list.filter(r=>measured(r.result)).sort(rank)){
-     if(used.has(+row.port))continue;
-     row.use=used.size?'backup':'primary';
+    const ranked=list.filter(r=>measured(r.result)).sort(rank);
+    const backups=ranked.filter(r=>r.chosen==='backup');
+    const primary=ranked.find(r=>r.chosen==='primary')||
+     ranked.find(r=>r.chosen===undefined&&!backups.some(b=>+b.port===+r.port));
+    if(primary)primary.use='primary';
+    const used=new Set(primary?[+primary.port]:[]);
+    for(const row of [...backups,...ranked]){
+     if(!desktop||used.size>=maxSelected)break;
+     if(row.chosen===''||used.has(+row.port))continue;
+     row.use='backup';
      used.add(+row.port);
-     if(!desktop||used.size===maxSelected)break;
     }
-    noResults=used.size===0;
+    noResults=!ranked.length;
    }finally{running=false}
   }
   function metrics(r){
@@ -175,6 +193,7 @@ const channelLab=(()=>{
      ${desktop?`<select aria-label="${t('Protocol','Протокол')} ${n}" data-lab="protocol">${protocols(r.method)}</select>`:'<b>Shadowsocks 2022</b>'}
      ${isSS(r.method)?`<select aria-label="${t('Cipher','Шифр')} ${n}" data-lab="cipher">${cipherOptions(r.method)}</select>`:
       `<small>${details(r.method)}</small>`}
+     ${portHint?`<small data-lab-hint>${portHint(pair(r))}</small>`:''}
     </div>
     ${metrics(r)}
     <select data-lab="use" aria-label="${t('Use','Выбор')} ${n}">${options(desktop?Object.keys(role):['','primary'],r.use,k=>role[k])}</select>
@@ -192,7 +211,7 @@ const channelLab=(()=>{
     ${rows.map(row).join('')}
     <div class="split">
      <button type="button" data-lab="add" ${rows.length>=limit?'disabled':''}>${icon('plus',15)}${t('Add','Добавить')} · ${rows.length}/${limit}</button>
-     ${ports.length?`<small>${t('Free ports','Свободные порты')} · ${ports.join(', ')}</small>`:''}
+     ${ports.length?`<small>${portHint?t('Suggested ports','Предложенные порты'):t('Free ports','Свободные порты')} · ${ports.join(', ')}</small>`:''}
     </div>
     ${noResults?`<p class="error">${t('No channel passed both checks. Edit the candidates and try again.',
      'Ни один канал не прошёл обе проверки. Измените варианты и повторите испытания.')}</p>`:''}
@@ -216,11 +235,16 @@ const channelLab=(()=>{
     else if(cmd==='remove'){if(rows.length>1)rows.splice(index,1)}
     else if(cmd==='test'){
      r.test=field.checked;
-     if(!r.test)r.use='';
+     if(!r.test){r.use='';r.result=null;delete r.chosen}
     }else if(cmd==='use'){
+     const wasBackup=r.use==='backup';
      r.use=field.value;
+     if(measured(r.result))r.chosen=r.use;
      if(r.use)for(const other of rows){
-      if(r!==other&&(r.use==='primary'&&other.use==='primary'||+other.port===+r.port))other.use='';
+      if(r!==other&&(r.use==='primary'&&other.use==='primary'||+other.port===+r.port)){
+       other.use=wasBackup&&+r.port!==+other.port?'backup':'';
+       if(measured(other.result))other.chosen=other.use;
+      }
      }
     }else if(['port','cipher','protocol'].includes(cmd)){
      if(cmd==='port'){
@@ -228,6 +252,7 @@ const channelLab=(()=>{
       r.port=field.value;
      }else r.method=field.value;
      r.result=null;
+     delete r.chosen;
      if(attempted)r.use='';
     }else return;
     revision++;
@@ -237,6 +262,7 @@ const channelLab=(()=>{
      line.dataset.use=r.use;
      line.querySelector('[data-lab=use]').value=r.use;
      line.querySelector('.lab-result').outerHTML=metrics(r);
+     if(portHint)line.querySelector('[data-lab-hint]').innerHTML=portHint(pair(r));
     }else{
      box.innerHTML=contents();
      if(cmd!=='use')container.querySelector('.lab-preview').outerHTML=preview(testing());
@@ -245,6 +271,7 @@ const channelLab=(()=>{
     onEdit();
    }
    box.oninput=e=>{if(e.target.dataset.lab==='port')update(e.target)};
+   box.onkeydown=e=>{if(e.key==='Enter'&&e.target.dataset.lab==='port')e.preventDefault()};
    box.onchange=e=>{if(e.target.dataset.lab!=='port')update(e.target)};
    box.onclick=e=>{const b=e.target.closest('button[data-lab]');if(b&&!b.disabled)update(b)};
   }
@@ -256,7 +283,7 @@ const channelLab=(()=>{
      ${metrics(winner)}</div>
     <small class="row accent">${icon('check',15)}${t('Cleanups confirmed','Очистка подтверждена')} · ${cleaned}</small>`:'';
   }
-  return {tests,selected,run,bind,summary,all,preview:()=>preview(testing()),
+  return {tests,selected,run,invalidate,bind,summary,all,preview:()=>preview(testing()),
    html:()=>`<div class="lab stack" data-lab-table>${contents()}</div>`};
  }
 
@@ -277,9 +304,10 @@ const channelLab=(()=>{
    <small data-engine></small>
    <label class="row"><input type="checkbox" name="rotate_key">${t('Rotate key','Сменить ключ')}</label>
   </div>
-  <div class="stack tight" data-uuid>
+  <small data-inbound></small>
+  <div hidden class="stack tight" data-uuid>
    <label>${t('New UUIDv4 · optional','Новый UUIDv4 · необязательно')}
-    <input type="password" maxlength="64" autocomplete="off" spellcheck="false" name="vless_uuid" data-lab-secret></label>
+    <input disabled type="password" maxlength="64" autocomplete="off" spellcheck="false" name="credential_uuid" data-lab-secret></label>
    <small>${t('Leave empty to generate a random UUID. Use only a fresh random UUIDv4. Rotation also replaces the CA, TLS name and keys.',
     'Оставьте пустым для автоматической генерации или укажите новый случайный UUIDv4. При смене обновятся также центр сертификации, имя TLS и ключи.')}</small>
   </div>
@@ -302,7 +330,7 @@ const channelLab=(()=>{
  }
  function bindChoices(form,record){
   const fields=form.elements;
-  let explicitRotation=false;
+  let explicitRotation=false,previous;
   function refresh(){
    for(const name of ['password','private_key']){
     const field=fields[name];
@@ -318,21 +346,25 @@ const channelLab=(()=>{
    const engine=form.querySelector('[data-engine]');
    engine.hidden=isSS(method);
    engine.innerHTML=details(method);
-   const hide=method!=='vless-tls'||!fields.rotate_key.checked;
-   form.querySelector('[data-uuid]').hidden=fields.vless_uuid.disabled=hide;
-   if(hide)fields.vless_uuid.value='';
+   form.querySelector('[data-inbound]').textContent=t('Check the new port in UFW and at the provider','Проверьте новый порт в UFW и у провайдера')+' · '+socket(method);
+   const hide=!info(method)?.custom_uuid||!fields.rotate_key.checked;
+   form.querySelector('[data-uuid]').hidden=fields.credential_uuid.disabled=hide;
+   if(hide||method!==previous)fields.credential_uuid.value='';
+   previous=method;
   }
   form.onchange=refresh;
   refresh();
  }
  function proposal(fields,record,pro){
   const method=newMethod(fields),new_port=+fields.new_port.value,rotate_key=fields.rotate_key.checked;
-  const uuid=fields.vless_uuid.value;
+  const uuid=fields.credential_uuid.value;
+  if(!info(method)||!portOK(new_port)||new_port===record.ssh_port)
+   throw Error(t('Choose an available method and a free port different from SSH.','Выберите доступный метод и свободный порт, отличный от SSH.'));
   if(!rotate_key&&new_port===record.port)throw Error(t('Change the port or rotate the key.','Измените порт или смените ключ.'));
-  if(uuid&&(!randomId(uuid)||uuid.toLowerCase()===record.id))
+  if(uuid&&(!rotate_key||fields.credential_uuid.disabled||!info(method).custom_uuid||!randomId(uuid)||uuid.toLowerCase()===record.id.toLowerCase()))
    throw Error(t('Enter a new random UUIDv4 with hyphens.','Укажите новый случайный UUIDv4 с дефисами.'));
   return {new_port,method,rotate_key,acknowledge_profiles:!!fields.acknowledge_profiles?.checked,
-   ...(uuid?{vless_uuid:uuid}:{}),...(pro?{pro}:{})};
+   ...(uuid?{credential_uuid:uuid}:{}),...(pro?{pro}:{})};
  }
  function resolution(result,record){
   if(result?.id!==record.id||result.generation!==record.generation+1||!['committed','reverted'].includes(result.outcome)||
@@ -348,7 +380,7 @@ const channelLab=(()=>{
   if(!session||isGuest()||!current())return;
   if(!cleanup&&!record.change_pending&&!info(record.method))return;
   const {id,server,ssh_port,port,fingerprint,generation,change_pending:pending}=record;
-  const epoch=ownerEpoch;
+  const epoch=ownerEpoch,version=catalogVersion;
   const title=cleanup?t('Retry cleanup','Повторить очистку'):pending?t('Recover channel','Восстановить канал'):t('Edit channel','Изменить канал');
   const target=`<div class="lab-target row"><span class="tile">${icon('server')}</span>
    <div class="grow stack tight"><b>${esc(server)}:${esc(port)} · SSH ${esc(ssh_port)}</b>
@@ -390,7 +422,7 @@ const channelLab=(()=>{
    form.onsubmit=async event=>{
     event.preventDefault();event.stopPropagation();
     if(!stillHere(form))return;
-    if(!current()){clearSecrets();return panel(`<p class="error">${unavailable}</p>`)}
+    if(!current()||!cleanup&&!pending&&version!==catalogVersion){clearSecrets();return panel(`<p class="error">${unavailable}</p>`)}
     const fields=form.elements;
     let input;
     try{
@@ -401,7 +433,7 @@ const channelLab=(()=>{
     input[auth]=fields[auth].value;
     clearSecrets();
     const request=api(cleanup?'vps/trial-cleanup':pending?'vps/reconcile':'vps/change',input);
-    delete input[auth];delete input.vless_uuid;
+    delete input[auth];delete input.credential_uuid;
     const wait=panel(`<p role="status">${t('Waiting for confirmation…','Ждём подтверждения…')}</p>`);
     started();
     let message,failed=false;
@@ -428,7 +460,7 @@ const channelLab=(()=>{
    };
   };
  }
- return {get methods(){return methods},get ss(){return ss},get auto(){return auto},
+ return {get methods(){return methods},get ss(){return ss},get auto(){return auto},get version(){return catalogVersion},
   defaultCipher,info,isSS,label,protocol,transport,socket,free,details,preview,seed,create,protocols,cipherOptions,statusOK,
   edit:args=>ownerAction(args,false),cleanup:args=>ownerAction(args,true),clearSecrets};
 })();
