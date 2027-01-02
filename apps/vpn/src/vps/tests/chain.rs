@@ -10,7 +10,7 @@ fn exit() -> Install {
         server: Ipv4Addr::new(32, 10, 0, 2),
         role: Kind::Exit,
         source: Some(entry_server()),
-        method: Method::Aes128Gcm,
+        method: Method::Shadowsocks(waymesh_link::Method::Aes128Gcm),
         ..request()
     }
 }
@@ -20,7 +20,7 @@ fn entry(exit_id: Uuid, device: bool) -> Install {
         server: entry_server(),
         role: Kind::Entry,
         exit_id: Some(exit_id),
-        method: Method::ChaCha20Poly1305,
+        method: Method::Shadowsocks(waymesh_link::Method::ChaCha20Poly1305),
         device,
         ..request()
     }
@@ -43,6 +43,59 @@ fn reserve(
 ) -> waymesh_access::Result<(Uuid, Prepared)> {
     let (identity, _) = request.split().map_err(|_| Error::Invalid)?;
     ctl.vault.reserve(&mut ctl.db, token, identity)
+}
+
+#[test]
+fn exit_pending_cleanup_blocks_entry_use_and_removal_requires_both_reviewed_generations() {
+    let (_root, mut ctl, secret) = fixture();
+    let token = secret.expose_secret();
+    let (b, _) = reserve(&mut ctl, token, exit()).unwrap();
+    store::finish(&mut ctl.db, b, Deployment::installed()).unwrap();
+    let (a, _) = reserve(&mut ctl, token, entry(b, false)).unwrap();
+    store::finish(&mut ctl.db, a, Deployment::installed()).unwrap();
+    ctl.db
+        .execute(
+            "INSERT INTO vps_trials(id,server,ssh_port,fingerprint,port) VALUES(?1,?2,22,?3,24000)",
+            rusqlite::params![
+                Uuid::new_v4().to_string(),
+                exit().server.to_string(),
+                exit().fingerprint
+            ],
+        )
+        .unwrap();
+    assert!(ready(&ctl, token, a, false).is_err());
+    assert!(reserve(&mut ctl, token, entry(b, false)).is_err());
+    ctl.db.execute("DELETE FROM vps_trials", []).unwrap();
+    assert!(ready(&ctl, token, a, false).is_ok());
+
+    let direct = json!({"id":a,"fingerprint":request().fingerprint,"password":"fixture"});
+    let emergency = json!({"id":b,"fingerprint":exit().fingerprint,"password":"fixture",
+        "emergency_entry_id":a});
+    let allowed = |body| {
+        serde_json::from_value::<Remove>(body)
+            .is_ok_and(|input| removal_identity(&ctl, token, &input).is_ok())
+    };
+    assert!(allowed(direct.clone()));
+    assert!(allowed(emergency.clone()));
+    ctl.db
+        .execute("UPDATE vps SET generation=2 WHERE id=?1", [a.to_string()])
+        .unwrap();
+    for (mut body, field) in [
+        (direct.clone(), "expected_generation"),
+        (emergency.clone(), "emergency_entry_generation"),
+    ] {
+        assert!(!allowed(body.clone()));
+        for stale in [json!(null), json!(0), json!(1), json!(3)] {
+            body[field] = stale;
+            assert!(!allowed(body.clone()));
+        }
+        body[field] = json!(2);
+        assert!(allowed(body));
+    }
+    let mut extra = direct;
+    extra["expected_generation"] = json!(2);
+    extra["emergency_entry_generation"] = json!(2);
+    assert!(!allowed(extra));
 }
 
 fn snapshot() -> Preflight {
@@ -234,7 +287,7 @@ async fn separate_exit_and_mobile_entry_never_expose_the_upstream() {
     let (_root, mut ctl, secret) = fixture();
     let token = secret.expose_secret();
     let (b, upstream) = reserve(&mut ctl, token, exit()).unwrap();
-    let b_key = upstream.endpoint.key.expose_secret();
+    let b_key = upstream.endpoint.ss().key.expose_secret();
     assert!(upstream.exit);
     let b_config: Value = serde_json::from_str(upstream.config.expose_secret()).unwrap();
     assert_eq!(b_config["route"], json!({"exit":{"source":entry_server()}}));
@@ -255,7 +308,7 @@ async fn separate_exit_and_mobile_entry_never_expose_the_upstream() {
     assert!(ready(&ctl, token, b, false).is_err());
     let (a, entrance) = reserve(&mut ctl, token, entry(b, true)).unwrap();
     assert!(!entrance.exit);
-    let a_key = entrance.endpoint.key.expose_secret();
+    let a_key = entrance.endpoint.ss().key.expose_secret();
     assert!(a_key != b_key);
     let config: Value = serde_json::from_str(entrance.config.expose_secret()).unwrap();
     assert!(config["key"] == a_key);
@@ -332,6 +385,8 @@ async fn separate_exit_and_mobile_entry_never_expose_the_upstream() {
     }
     let wrong = Remove {
         id: b,
+        expected_generation: Some(1),
+        emergency_entry_generation: None,
         fingerprint: exit().fingerprint,
         password: request().password,
         private_key: None,
@@ -402,9 +457,10 @@ fn binding_is_atomic_and_both_ids_are_authenticated_even_on_retry() {
         ctl.vault
             .endpoint(token, &bound)
             .unwrap()
+            .ss()
             .key
             .expose_secret()
-            == upstream.endpoint.key.expose_secret()
+            == upstream.endpoint.ss().key.expose_secret()
     );
     bound.identity = original.identity;
     assert!(ctl.vault.endpoint(token, &bound).is_err());
@@ -504,7 +560,7 @@ fn binding_is_atomic_and_both_ids_are_authenticated_even_on_retry() {
     );
     store::finish(&mut ctl.db, a, Deployment::installed()).unwrap();
     let pool = resolve_pool(&ctl, token, &[direct, a]).ok().unwrap();
-    assert!(pool[1].key.expose_secret() == entrance.endpoint.key.expose_secret());
+    assert!(pool[1].ss().key.expose_secret() == entrance.endpoint.ss().key.expose_secret());
     assert!(resolve_pool(&ctl, token, &[direct, b]).is_err());
 }
 
@@ -550,7 +606,7 @@ async fn entry_rollback_and_lost_replies_retain_the_pair_until_ordered_removal()
         let failure = verify_installation(
             InstallStatus::Created,
             plan.exit,
-            || async { (Err(waymesh_link::Error::Udp), None) },
+            || async { (Err(waymesh_link::Error::Udp.into()), None) },
             |_| async {},
             || async {
                 removed = true;
@@ -593,7 +649,7 @@ async fn entry_rollback_and_lost_replies_retain_the_pair_until_ordered_removal()
     store::finish_removal(&mut ctl.db, b, None).unwrap();
     let (rotated, fresh) = reserve(&mut ctl, token, exit()).unwrap();
     assert_ne!(rotated, b);
-    assert!(upstream.endpoint.key.expose_secret() != fresh.endpoint.key.expose_secret());
+    assert!(upstream.endpoint.ss().key.expose_secret() != fresh.endpoint.ss().key.expose_secret());
 }
 
 #[tokio::test]
@@ -611,6 +667,8 @@ async fn emergency_exit_removal_blocks_entry_before_ssh_command_and_preserves_it
     let app = App::new(ctl, None);
     let bad_pin = Remove {
         id: b,
+        expected_generation: Some(1),
+        emergency_entry_generation: Some(1),
         fingerprint: format!("SHA256:{}", STANDARD_NO_PAD.encode([43; 32])),
         password: exit().password,
         private_key: None,
@@ -690,8 +748,8 @@ async fn emergency_exit_removal_blocks_entry_before_ssh_command_and_preserves_it
         let token = s.expose_secret();
         let record = store::get(&ctl.db, a)?;
         assert!(
-            ctl.vault.endpoint(token, &record)?.key.expose_secret()
-                == plan.endpoint.key.expose_secret()
+            ctl.vault.endpoint(token, &record)?.ss().key.expose_secret()
+                == plan.endpoint.ss().key.expose_secret()
         );
         assert!(ready(ctl, token, a, true).is_err());
         assert!(reserve(ctl, token, entry(b, true)).is_err());

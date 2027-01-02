@@ -17,11 +17,12 @@ const board=(channels=[direct])=>({schema:1,hosts:[a,b],channels,
 const pub='ssh-ed25519 '+Buffer.concat([Buffer.from('0000000b7373682d6564323535313900000020','hex'),
  Buffer.from('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a','hex')]).toString('base64');
 const secretA=crypto.randomUUID(),secretB=crypto.randomUUID(),privateKey=crypto.randomUUID()+'\n'+crypto.randomUUID();
-const privateData=[secretA,secretB,privateKey.split('\n')[0],pub];
+const bearer=crypto.randomUUID();
+const privateData=[secretA,secretB,privateKey.split('\n')[0],pub,bearer];
 const clean=text=>!privateData.some(s=>text.includes(s));
 const state=p=>p.evaluate(()=>api('pro'));
 const idle=p=>p.waitForFunction(()=>!busy);
-const ready=()=>({connection:'disconnected',active_id:null,busy:false,installations:[],worker_available:true,relay_available:true});
+const ready=()=>({connection:'disconnected',active_id:null,busy:false,installations:[],trial_pending:[],worker_available:true,relay_available:true});
 const response=json=>({json}),unavailable={status:502,json:{error:'Unavailable'}};
 async function setup(t,plan,intercept){
  const calls=[],worker=ready(),unexpected=[];
@@ -29,7 +30,7 @@ async function setup(t,plan,intercept){
   p.on('console',message=>{if(!clean(message.text()))unexpected.push('console')});
   p.on('request',req=>{
    const url=new URL(req.url());
-   if(!clean(req.url())||url.search||!/^\/api\/(pro\/(access|key)|vps\/(install|preflight|dependencies))$/.test(url.pathname)
+   if(!clean(req.url())||url.search||!/^\/api\/(pro\/(access|key)|vps\/(install|preflight|dependencies|trial|trial-options|trial-cleanup|change|reconcile))$/.test(url.pathname)
     &&!clean(req.postData()||''))unexpected.push('private data outside login');
   });
   await p.route(/\/api\/(vps|pro)(?:\/.*)?$/,async route=>{
@@ -186,8 +187,9 @@ test('host becomes unreachable or changes in another tab, SSH credentials never 
 
 // Model only the steps and identities. Every mutation consumes a fresh review.
 // Unknown routes, login reuse, exits in probes and silent package changes fail.
-function journal(channels){
- const plan=board(channels),order=[exit,direct,entry].filter(c=>channels.includes(c));
+function journal(channels,saved){
+ const {plan=board(channels),version=1}=saved||{},group_id=plan.groups[0].id;
+ const order=[exit,...channels.filter(c=>c.role==='direct'),entry].filter(c=>channels.includes(c));
  const rows=order.map(c=>({channel_id:c.id,host_id:c.host_id,role:c.role,action:'create',
   depends_on:c.exit_id||null,installation_id:null,setup_id:null,source:c===exit?a.server:null,exit_id:null}));
  const step=c=>rows.find(s=>s.channel_id===c.id);
@@ -199,11 +201,11 @@ function journal(channels){
  const settings={index:0,missing:false,fail:'',conflict:false,badReply:false,plan,step,confirmed};
  let reviewed=false;
  const connection=()=>plan.groups[0].channels.every(id=>rows.some(s=>s.channel_id===id&&s.action==='keep'))?
-  {group_id:'home',mode:'priority',ids:plan.groups[0].channels.map(id=>rows.find(s=>s.channel_id===id).installation_id)}:null;
+  {group_id,mode:'priority',ids:plan.groups[0].channels.map(id=>rows.find(s=>s.channel_id===id).installation_id)}:null;
  const intercept=(op,body,worker)=>{
   assert.ok(reviewed);reviewed=false;
   if(op==='vps/connect'||op==='vps/pool'){
-   const {ids,mode}=connection(),pro={version:1,group_id:'home'};
+   const {ids,mode}=connection(),pro={version,group_id};
    assert.deepEqual(body,ids.length>1?{ids,mode,pro}:{id:ids[0],pro});
    assert.equal(op,ids.length>1?'vps/pool':'vps/connect');
    if(settings.fail===op)return unavailable;
@@ -213,7 +215,7 @@ function journal(channels){
   const c=order[settings.index],s=step(c),h=c===exit?b:a;
   if(op==='vps/discover')return discover(body,h);
   const {password,private_key,...data}=body;
-  const pro={version:1,channel_id:c.id,action:s.action};
+  const pro={version,channel_id:c.id,action:s.action};
   const base={pro,server:h.server,ssh_port:h.ssh_port,fingerprint:h.fingerprint};
   const {role,port,method}=c;
   const route=c===exit?{source:a.server}:c===entry?{exit_id:step(exit).installation_id}:{};
@@ -233,7 +235,7 @@ function journal(channels){
   }
   assert.ok(!private_key&&password===(c===exit?secretB:secretA));
   if(op==='vps/preflight'){
-   assert.deepEqual(data,{...base,ports:[port],...(c===exit?route:{})});
+   assert.deepEqual(data,{...base,ports:[port],...(method==='vless-tls'?{vless_ports:[port]}:{}),...(c===exit?route:{})});
    if(settings.fail===op)return unavailable;
    if(c===exit&&s.action==='keep')settings.index++;
    const state=settings.missing?'unknown':settings.conflict?'conflict':s.action==='resume'?'free':'owned';
@@ -258,18 +260,19 @@ function journal(channels){
   }
  };
  intercept.review=body=>{
-  assert.deepEqual(body,{version:1});reviewed=true;
-  return response({version:1,saved:true,valid:true,issues:[],steps:rows,preview:['test'],extra:[extra],connection:connection()});
+  assert.deepEqual(body,{version});reviewed=true;
+  return response({version,saved:true,valid:true,issues:[],steps:rows,extra:saved?[]:[extra],preview:saved?[]:['test'],connection:connection()});
  };
  const extra=crypto.randomUUID();
  return {plan,step,confirmed,settings,intercept,extra};
 }
 test('B before A, verify existing service, opt in to APT, checkpoint UUIDs and guarded pool with separate UAC',async t=>{
- const j=journal([entry,exit,direct]);
+ const tls={...direct,method:'vless-tls'};
+ const j=journal([entry,exit,tls]);
  j.settings.missing=true;
  j.confirmed(direct);j.step(direct).action='verify';
  const {p,find,click,form,login,submit,calls,check,fits,worker}=await setup(t,j.plan,j.intercept);
- worker.installations.push({id:j.extra,server:b.server,port:34567});
+ worker.installations.push({id:j.extra,server:b.server,port:34567,change_pending:null});
  await click('pro-review');await idle(p);
  assert.ok((await find('.pro').textContent()).includes(b.server+':34567'));
  assert.deepEqual(calls,[]);
@@ -281,6 +284,7 @@ test('B before A, verify existing service, opt in to APT, checkpoint UUIDs and g
  assert.deepEqual(calls.slice(3),['vps/dependencies','vps/preflight']);
  await shot(p,'deploy');
  await submit();await login();await form('probe');
+ assert.match(await find('#modal').textContent(),/TCP \+ XUDP/);
  await submit();await login();await form('install');
  await p.setViewportSize({width:375,height:812});await fits();
  await submit();await form('complete');
@@ -377,5 +381,297 @@ test('retained B receives only SSH inventory, retained A gets a direct probe',as
  await login(secretB);await login();await form('probe');
  await submit();await form('complete');await click('pd-finish');await idle(p);
  assert.deepEqual(calls,['vps/discover','vps/preflight','vps/discover','vps/preflight','vps/probe']);
+ await check();
+});
+
+const ss=[direct.method,'2022-blake3-aes-128-gcm','2022-blake3-chacha20-poly1305'];
+const tls='vless-tls';
+const target={server:a.server,ssh_port:a.ssh_port,fingerprint:a.fingerprint};
+const emptyPlan=()=>({schema:1,hosts:[{...a,fingerprint:''}],channels:[],groups:[],rules:[]});
+const row=(ui,i,field)=>ui.find('[data-lab-row="'+i+'"] [data-lab="'+field+'"]');
+const startup=async ui=>{
+ await ui.click('pro-channel','');
+ assert.equal(await ui.find('[name=auto]').isChecked(),true);
+ assert.equal(await ui.find('[name=method]').isVisible(),false);
+ await ui.submit();await ui.login();
+};
+function comparison(override={}){
+ const requests=[],credentials=[],pro={host_id:a.id,version:override.version||2};
+ const handle=async(op,body,worker)=>{
+  if(op==='vps/discover')return discover(body,a);
+  const {password,private_key,...input}=body;
+  credentials.push(password===secretA?'first':password===secretB?'second':'invalid');
+  assert.ok([secretA,secretB].includes(password)&&!private_key);
+  if(op==='vps/trial-options'){
+   assert.deepEqual(input,{...target,pro,port:override.port||24465,method:override.method||ss[0]});
+   const free=port=>({port,state:'free',firewall:'unknown'});
+   return response({os:'debian',systemd:true,x86_64:true,root:true,busy:false,paths:true,space:true,
+    apt:true,indexes:false,missing:[],packages:[],ports:[free(input.port)],suggested:[20000,20001,20002,20003,20004].map(free)});
+  }
+  if(op==='vps/trial-cleanup'){
+   assert.deepEqual(input,{...target,id:worker.trial_pending[0].id});
+   assert.ok(password===secretB);
+   worker.trial_pending=[];
+   return response({ok:true,cleanup_confirmed:true});
+  }
+  const {channels,index,...guard}=input;
+  assert.equal(op,'vps/trial');
+  assert.deepEqual(guard,{...target,pro});
+  requests.push({channels,index});
+  const score=[75,null,43,32][index],result={...channels[index],id:crypto.randomUUID(),cleanup_confirmed:true,
+   tcp_ms:score==null?42:score-3,udp_ms:score,median_ms:score};
+  if(override.trial)return override.trial(worker,result,index);
+  return response({cleanup_confirmed:true,results:[result]});
+ };
+ return {handle,requests,credentials};
+}
+test('Auto trials on a new host pin before login, save a real priority pool and deploy only after approval',async t=>{
+ const mock=comparison();
+ let deployment;
+ const handle=(...args)=>(deployment?.intercept||mock.handle)(...args);
+ const ui=await setup(t,emptyPlan(),handle);
+ const {p,click,find,submit,form,check,fits,calls}=ui;
+ await click('theme');await click('language');
+ await startup(ui);await form('lab');
+ assert.deepEqual(calls,['vps/discover','vps/trial-options',...Array(4).fill('vps/trial')]);
+ const channels=[...ss,tls].map((method,i)=>({port:[24465,20000,20001,20002][i],method}));
+ assert.deepEqual(mock.requests,channels.map((_,index)=>({channels,index})));
+ const before=await state(p);
+ assert.equal(before.version,2);
+ assert.equal(before.plan.hosts[0].fingerprint,a.fingerprint);
+ assert.equal(before.plan.channels.length,0);
+ assert.deepEqual(await find('[data-lab=use]').evaluateAll(el=>el.map(e=>e.value)),['backup','','backup','primary']);
+ assert.match(await find('#modal').textContent(),/Очистка подтверждена/);
+ assert.match(await find('#modal').textContent(),/XUDP/);
+ await check();await fits();await shot(p,'lab');
+ await row(ui,0,'use').selectOption('primary');
+ await row(ui,3,'use').selectOption('backup');
+ await row(ui,1,'use').selectOption('backup');
+ assert.equal(await find('#modal .primary').isDisabled(),true);
+ await row(ui,1,'use').selectOption('');
+ await row(ui,2,'port').fill('24000');
+ assert.equal(await row(ui,2,'use').inputValue(),'');
+ assert.doesNotMatch(await find('[data-lab-row="2"] .lab-result').textContent(),/43/);
+ await p.setViewportSize({width:340,height:760});
+ await form('lab');await fits();await submit();
+ const {plan,version}=await state(p);
+ assert.equal(version,3);assert.equal(plan.channels.length,2);
+ assert.deepEqual(plan.channels.map(({port,method})=>({port,method})),[channels[0],channels[3]]);
+ assert.ok(plan.channels.every(c=>c.role==='direct'&&c.host_id===a.id));
+ assert.deepEqual(plan.groups[0].channels,plan.channels.map(c=>c.id));
+ assert.equal(plan.groups[0].mode,'priority');
+ assert.equal(plan.rules[0].group_id,plan.groups[0].id);
+ await click('pro-review');await idle(p);
+ assert.equal(await find('[data-status=create]').count(),2);
+ assert.equal(await find('[data-action=pro-deploy]').isEnabled(),true);
+ await fits();await check();
+ // Keep the real saved draft and local review. Only simulate the later
+ // checkpoints and confirmations that would require real services.
+ const approved=await p.evaluate(version=>api('pro/review',{version}),version);
+ deployment=journal(plan.channels,{plan,version});
+ assert.deepEqual(deployment.intercept.review({version}).json,approved);
+ handle.review=deployment.intercept.review;
+ const start=calls.length;
+ await click('pro-deploy');
+ for(const channel of plan.channels){
+  await ui.login();await form('install');
+  assert.ok((await find('#modal').textContent()).includes(String(channel.port)));
+  await submit();
+ }
+ await form('complete');
+ const sequence=['vps/discover','vps/save-plan','vps/preflight','vps/install'];
+ assert.deepEqual(calls.slice(start),[...sequence,...sequence]);
+ assert.equal(deployment.settings.index,2);
+ await check();
+});
+test('Manual mixed channels and trial subsets preserve existing entry, exit, primary ID, other groups and domain rules',async t=>{
+ const plan=board([entry,exit,direct]);
+ plan.groups.push({id:'extra',name:'Custom',mode:'quality',channels:[direct.id]});
+ const mock=comparison({version:1,port:direct.port,method:tls});
+ const ui=await setup(t,plan,mock.handle);
+ const {p,click,find,submit,form,login,check,calls}=ui;
+ await click('pro-channel',direct.id);
+ await find('[name=method]').selectOption(tls);
+ await click('pro-trial');await login();await form('lab');
+ assert.deepEqual(calls,['vps/discover','vps/trial-options']);
+ assert.equal(await row(ui,0,'protocol').inputValue(),tls);
+ await row(ui,1,'test').uncheck();
+ await row(ui,2,'port').fill('25001');
+ await row(ui,3,'test').uncheck();
+ await click('pd-trial');await p.locator('#pd-selection').waitFor();
+ assert.deepEqual(mock.requests.map(r=>r.index),[0,1]);
+ assert.deepEqual(mock.requests[0].channels,[{port:direct.port,method:tls},{port:25001,method:ss[1]}]);
+ await submit();
+ let saved=(await state(p)).plan;
+ assert.deepEqual(saved.groups,plan.groups);assert.deepEqual(saved.rules,plan.rules);
+ assert.deepEqual(saved.channels,[entry,exit,{...direct,method:tls}]);
+ await click('pro-channel',direct.id);await click('pro-manual');await form('lab');
+ assert.equal(await row(ui,0,'protocol').inputValue(),tls);
+ await row(ui,1,'protocol').selectOption(ss[0]);await row(ui,1,'cipher').selectOption(ss[2]);
+ await row(ui,1,'port').fill(String(entry.port));await submit();
+ await find('#problem:not(:empty)').waitFor();
+ await row(ui,1,'port').fill('26500');await submit();
+ saved=(await state(p)).plan;
+ assert.deepEqual(saved.channels.slice(0,3),[entry,exit,{...direct,method:tls}]);
+ assert.equal(saved.channels[3].method,ss[2]);
+ assert.deepEqual(saved.groups[0].channels,[entry.id,direct.id,saved.channels[3].id]);
+ assert.deepEqual(saved.groups[1],plan.groups[1]);assert.deepEqual(saved.rules,plan.rules);
+ assert.deepEqual(calls,['vps/discover','vps/trial-options','vps/trial','vps/trial']);
+ await check();
+});
+
+test('Interrupted response blocks promotion and deployment until fresh explicit cleanup, including after reload',async t=>{
+ const mock=comparison({version:1,trial:(worker,result)=>{
+  worker.trial_pending.push({id:result.id,...target,port:result.port});
+  return response({cleanup_confirmed:false,results:[{...result,cleanup_confirmed:false}]});
+ }});
+ const ui=await setup(t,board(),mock.handle);
+ const {p,click,find,submit,form,check,calls,password}=ui;
+ await startup(ui);await form('finish');
+ assert.match(await find('#modal').textContent(),/No result applied/);
+ await submit();await click('pro-review');await idle(p);
+ assert.equal(await find('[data-action=pro-deploy]').isDisabled(),true);
+ await click('logout');
+ await find('[name=password]').fill(password);await find('.auth-pro').click();
+ await find('[data-action=pro-cleanup]').waitFor({timeout:15000});
+ await click('pro-cleanup');await find('.lab-pin').waitFor();
+ await submit();
+ assert.equal(await find('#modal [name=password]').inputValue(),'');
+ await find('#modal [name=password]').fill(secretB);await submit();
+ await ui.until('Cleanup confirmed.');
+ await find('[data-action=pro-cleanup]').waitFor({state:'detached'});
+ assert.deepEqual(calls,['vps/discover','vps/trial-options','vps/trial','vps/discover','vps/trial-cleanup']);
+ assert.deepEqual((await state(p)).plan,board());
+ await check();
+});
+test('Escape during a dispatched trial stops further indices and leaves an explicit status path',async t=>{
+ let release,started;
+ const held=new Promise(resolve=>{release=resolve});
+ const dispatched=new Promise(resolve=>{started=resolve});
+ const mock=comparison({trial:async(worker,result)=>{
+  worker.busy=true;worker.trial_pending.push({id:result.id,...target,port:result.port});started();
+  await held;worker.busy=false;
+  return unavailable;
+ }});
+ const ui=await setup(t,emptyPlan(),mock.handle);
+ const {p,click,find,check,calls}=ui;
+ await startup(ui);await dispatched;
+ await p.keyboard.press('Escape');
+ await find('#modal').waitFor({state:'hidden'});
+ await click('pro-status');await idle(p);
+ assert.equal(await find('[data-action=pro-cleanup]').isDisabled(),true);
+ const lost=p.waitForResponse('**/api/vps/trial');
+ release();await lost;
+ await click('pro-status');await idle(p);
+ assert.equal(await find('[data-action=pro-cleanup]').isEnabled(),true);
+ assert.equal(await find('#modal').isVisible(),false);
+ assert.deepEqual(calls,['vps/discover','vps/trial-options','vps/trial']);
+ assert.deepEqual((await state(p)).plan.channels,[]);
+ await check();
+});
+test('A failed series cannot be applied, a fresh retry keeps the original CAS guard against other tabs',async t=>{
+ let retry=false;
+ const mock=comparison({trial:(_,r)=>response({cleanup_confirmed:true,results:[retry?r:{...r,median_ms:null,udp_ms:null}]})});
+ const ui=await setup(t,emptyPlan(),mock.handle);
+ const {p,click,find,submit,form,check}=ui;
+ await startup(ui);await form('lab');
+ assert.equal(await find('#modal .primary').isDisabled(),true);
+ await row(ui,0,'use').selectOption('primary');
+ assert.equal(await find('#modal .primary').isDisabled(),true);
+ await click('pd-trial');await form('pin');await submit();await form('login');
+ assert.equal(await find('#modal [name=password]').inputValue(),'');
+ retry=true;
+ await find('#modal [name=password]').fill(secretB);await submit();await form('lab');
+ assert.equal(mock.requests.length,8);
+ assert.deepEqual(mock.credentials.slice(-4),Array(4).fill('second'));
+ await p.evaluate(async()=>{
+  const saved=await api('pro');
+  saved.plan.hosts[0].name='Changed in another tab';
+  await api('pro',saved);
+ });
+ await submit();await find('.p-versions').waitFor();
+ assert.equal((await state(p)).plan.hosts[0].name,'Changed in another tab');
+ assert.deepEqual((await state(p)).plan.channels,[]);
+ await check();
+});
+test('VLESS direct deployment keeps its method from checkpoint through TCP-only preflight and installation',async t=>{
+ const c={...direct,method:tls},j=journal([c]);
+ const {p,click,find,submit,login,form,calls,check}=await setup(t,j.plan,j.intercept);
+ await click('pro-review');await idle(p);
+ assert.match(await find('.p-step').textContent(),/VLESS TLS/);
+ await click('pro-deploy');await login();await form('install');
+ assert.match(await find('#modal').textContent(),/TCP free/);
+ assert.match(await find('#modal').textContent(),/TCP \+ XUDP/);
+ await submit();await form('complete');
+ assert.deepEqual(calls,['vps/discover','vps/save-plan','vps/preflight','vps/install']);
+ await check();
+});
+
+test('Managed keep edit checks identity, rotates to write-only VLESS and reconciles the recorded generation',async t=>{
+ const plan=board([entry,exit,direct]);
+ const j=journal(plan.channels),id=j.confirmed(direct);
+ j.confirmed(exit);j.confirmed(entry);
+ const record={id,...target,port:direct.port,role:'direct',device:false,method:direct.method,
+  pro_managed:true,changeable:true,generation:4,change_pending:null,status:'ready'};
+ const change_id=crypto.randomUUID(),new_port=25987;
+ const pending={change_id,new_port,method:tls,rotate_key:true};
+ let version=1;
+ const handle=async(op,body)=>{
+  if(op==='vps/discover')return discover(body,a);
+  const {password,vless_uuid,...fields}=body;
+  const guard={id,expected_generation:4,fingerprint:a.fingerprint};
+  if(op==='vps/change'){
+   assert.deepEqual(fields,{...guard,new_port,method:tls,rotate_key:true,acknowledge_profiles:false,
+    pro:{version,channel_id:direct.id,action:'keep'}});
+   assert.ok(password===secretA&&vless_uuid===bearer);
+   Object.assign(record,{changeable:false,change_pending:pending,status:'pending'});
+   return unavailable;
+  }
+  assert.equal(op,'vps/reconcile');
+  assert.deepEqual(fields,{...guard,change_id});assert.ok(password===secretB&&!vless_uuid);
+  Object.assign(record,{changeable:true,change_pending:null,port:new_port,method:tls,generation:5,status:'ready'});
+  const next=await state(p);
+  Object.assign(next.plan.channels[2],{port:new_port,method:tls});
+  version=(await p.evaluate(saved=>api('pro',saved),next)).version;
+  return response({id,generation:5,verified:true,outcome:'committed',profiles_invalidated:false});
+ };
+ handle.review=body=>{
+  assert.equal(body.version,version);
+  const result=j.intercept.review({version:1});
+  result.json.version=version;
+  return result;
+ };
+ const ui=await setup(t,plan,handle);
+ const {p,click,find,submit,worker,check,calls,fits}=ui;
+ worker.installations.push(record);
+ await click('pro-review');await idle(p);
+ assert.equal(await find('[data-action=pro-change][data-value=exit]').count(),0);
+ await click('pro-change',direct.id);await find('.lab-pin').waitFor();
+ assert.equal(await find('#modal [name=password]').count(),0);
+ await submit();
+ await find('[name=new_port]').fill(String(new_port));await find('[name=protocol]').selectOption(tls);
+ assert.equal(await find('[name=rotate_key]').isChecked(),true);
+ assert.equal(await find('[name=rotate_key]').isDisabled(),true);
+ assert.equal(await find('[name=vless_uuid]').getAttribute('type'),'password');
+ await fits();await shot(p,'lab-edit');
+ await find('[name=vless_uuid]').fill(bearer);
+ await find('#modal [name=password]').fill(secretA);await submit();
+ await find('[data-action=pro-reconcile]').waitFor();
+ await check();
+ assert.equal(await find('[data-action=pro-deploy]').isDisabled(),true);
+ assert.deepEqual((await state(p)).plan,plan);
+ await click('pro-reconcile');await find('.lab-pin').waitFor();await submit();
+ assert.equal(await find('[name=vless_uuid],[name=new_port]').count(),0);
+ assert.equal(await find('#modal [name=password]').inputValue(),'');
+ await find('#modal [name=password]').fill(secretB);await submit();
+ // The recovery button also disappears while the request is in flight.
+ // Wait for the acknowledged generation and the reloaded board.
+ await ui.until('Changes saved. Channel verified.');
+ await find('[data-action=pro-reconcile]').waitFor({state:'detached'});
+ assert.deepEqual(calls,['vps/discover','vps/change','vps/discover','vps/reconcile']);
+ assert.match(await find('.pro').textContent(),/25987/);
+ const saved=await state(p);
+ assert.equal(saved.version,2);assert.deepEqual(saved.plan.groups,plan.groups);assert.deepEqual(saved.plan.rules,plan.rules);
+ assert.deepEqual(saved.plan.channels,[entry,exit,{...direct,port:new_port,method:tls}]);
  await check();
 });

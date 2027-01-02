@@ -1,10 +1,6 @@
 // Public, versioned owner draft. Only the separate SSH adapter may act on it.
 const proBoard=(()=>{
- const ciphers=[
-  ['2022-blake3-aes-256-gcm','AES-256-GCM'],
-  ['2022-blake3-aes-128-gcm','AES-128-GCM'],
-  ['2022-blake3-chacha20-poly1305','ChaCha20-Poly1305']
- ];
+ const methods=direct=>channelLab.methods.filter(m=>direct||m!=='vless-tls').map(m=>[m,channelLab.label(m)]);
  const modes=()=>({
   quality:t('Quality','Качество'),priority:t('Priority','Приоритет'),round_robin:t('Rotation','Ротация')
  });
@@ -31,7 +27,12 @@ const proBoard=(()=>{
  const add=(kind,label,disabled=false,value='',cls='')=>btn('pro-'+kind,label,'plus',cls,value,disable(disabled));
  const adapter=()=>typeof proDeploy!=='undefined'?proDeploy:null;
  let plan,version,review,conflict,editor,showReview=false,pending=false,selected='',issue='',ticket=0;
- const extraAddresses=new Map();
+ let inventory,uncertain=false;
+ const trials=()=>inventory?.trial_pending||[];
+ const changes=()=>inventory?.installations.filter(r=>r.change_pending)||[];
+ const blocked=()=>uncertain||changes().length>0||trials().some(r=>plan.hosts.some(h=>r.server===h.server));
+ const idle=()=>inventory?.busy===false&&!inventory.active_id&&['disconnected','failed'].includes(inventory.connection);
+ const stepFor=c=>review?.steps.find(s=>s.channel_id===c?.id);
  const dirty=()=>pending;
  function confirmDiscard(){
   return !pending||confirm(t('Discard unsaved Pro changes?','Отменить несохранённые изменения в «Профи»?'));
@@ -41,7 +42,7 @@ const proBoard=(()=>{
  }
  function reset(){
   close();plan=review=version=conflict=null;showReview=pending=false;selected=issue='';
-  extraAddresses.clear();
+  inventory=null;uncertain=false;
  }
  function snapshotOK(s){
   return Number.isInteger(s?.version)&&s.version>=0&&s.plan?.schema===1&&
@@ -73,21 +74,20 @@ const proBoard=(()=>{
    Array.isArray(next.steps)&&next.steps.every(s=>typeof s?.channel_id==='string')&&
    Array.isArray(next.extra)&&Array.isArray(next.preview);
  }
+ async function status(){
+  const epoch=ownerEpoch;
+  const state=await api('vps').catch(e=>{if(epoch!==ownerEpoch)throw e});
+  inventory=channelLab.statusOK(state)?state:null;
+  if(inventory?.busy===false)uncertain=false;
+ }
  async function inspect(){
   if(pending||conflict)return;
   const epoch=ownerEpoch;
   review=null;
+  await status();
   try{
    const next=await api('pro/review',{version});
    if(!reviewOK(next))throw Error();
-   extraAddresses.clear();
-   if(showReview&&next.extra.length){
-    // Informational labels only. The review remains authoritative for IDs.
-    const state=await api('vps').catch(e=>{if(epoch!==ownerEpoch)throw e});
-    if(Array.isArray(state?.installations))for(const item of state.installations){
-     if(next.extra.includes(item?.id)&&item.server&&item.port)extraAddresses.set(item.id,item.server+':'+item.port);
-    }
-   }
    review=next;issue='';
   }catch(error){await failed(error,epoch)}
  }
@@ -124,10 +124,10 @@ const proBoard=(()=>{
   const to=index+delta;
   if(index>=0&&to>=0&&to<list.length)[list[to],list[index]]=[list[index],list[to]];
  }
- const canRun=()=>!pending&&!conflict&&review?.saved&&review.version===version&&review.valid&&
+ const canRun=()=>!pending&&!conflict&&idle()&&!blocked()&&review?.saved&&review.version===version&&review.valid&&
   !review.issues.length&&review.steps.length===plan.channels.length&&review.steps.length&&
   review.steps.every(step=>['create','resume','verify','keep'].includes(step.action));
- async function open(kind,key){
+ async function open(kind,key,lab){
   const remote=['deploy','connect'].includes(kind);
   if(!adapter()||pending||conflict||remote&&!showReview)return;
   if(remote){
@@ -142,7 +142,17 @@ const proBoard=(()=>{
   const turn=++ticket;
   const isCurrent=()=>turn===ticket&&!!session&&page==='pro'&&!isGuest();
   const ctx={
-   ...structuredClone({host:host(key),plan,review,version}),isCurrent,reviewOK,
+   ...structuredClone({host:host(key),plan,review,version}),isCurrent,reviewOK,lab,
+   markUncertain(){
+    if(isCurrent()){uncertain=true;inventory=null;render()}
+   },
+   async refreshStatus(){
+    if(!isCurrent())return false;
+    await status();
+    if(!isCurrent())return false;
+    render();
+    return !!inventory&&idle()&&!changes().length&&!trials().some(r=>r.server===host(key).server);
+   },
    publishReview(next){
     if(!isCurrent()||pending||conflict||!next?.saved||next.version!==version)return;
     review=structuredClone(next);
@@ -169,6 +179,56 @@ const proBoard=(()=>{
   };
   return adapter().open(kind,ctx);
  }
+ function operations(){
+  if(idle()&&!uncertain&&!changes().length&&!trials().length)return '';
+  const refresh=btn('pro-status',t('Refresh status','Обновить статус'),'refresh');
+  const pendingRow=(row,recovery)=>`<div class="split">
+   <b>${esc(row.server)}:${esc(row.port)} · ${recovery?t('Change pending','Изменение не завершено'):t('Cleanup pending','Ожидает очистки')}</b>
+   ${btn(recovery?'pro-reconcile':'pro-cleanup',recovery?t('Recover channel','Восстановить канал'):t('Retry cleanup','Повторить очистку'),
+    'shield','',row.id,disable(!idle()||recovery&&!inventory.relay_available))}</div>`;
+  return `<section class="card boardtop stack p-warning" role="status">
+   <div class="split"><strong>${uncertain==='change'?t('Change unconfirmed. Refresh status before continuing.','Изменение не подтверждено. Обновите статус перед продолжением.'):
+    uncertain?t('Trial cleanup pending. Refresh status before continuing.','Очистка после испытаний не подтверждена. Обновите статус перед продолжением.'):
+    !inventory?t('VPS status unavailable.','Не удалось получить состояние VPS.'):
+    inventory.busy?t('Operation in progress. Refresh when it finishes.','Операция выполняется. Обновите статус после завершения.'):
+    !idle()?t('Disconnect in VPN and refresh status here.','Отключите туннель во вкладке VPN и обновите статус здесь.'):
+    t('Resolve interrupted operations before deployment.','До деплоя завершите прерванные операции.')}</strong>${refresh}</div>
+   ${trials().map(r=>pendingRow(r,false)).join('')}${changes().map(r=>pendingRow(r,true)).join('')}
+  </section>`;
+ }
+ // Keep step and installation ID must both still match before showing SSH login.
+ async function manage(kind,key){
+  const previous=review,expected=version;
+  if(kind==='change'){
+   await inspect();
+   render();
+  }else await status();
+  const s=review?.steps.find(step=>step.channel_id===key);
+  const record=kind==='cleanup'?by(trials(),key):kind==='reconcile'?by(changes(),key):by(inventory?.installations||[],s?.installation_id);
+  if(!idle()||!record)throw Error(t('Refresh status and disconnect the tunnel first.','Обновите статус и отключите туннель.'));
+  let pro;
+  if(kind==='change'){
+   const c=channel(key),h=host(c?.host_id);
+   if(!canRun()||s?.action!=='keep'||JSON.stringify(previous)!==JSON.stringify(review)||!record.changeable||
+    !record.pro_managed||record.device||record.role==='exit'||record.role!==c?.role||record.port!==c.port||
+    record.method!==c.method||record.server!==h?.server||record.ssh_port!==h.ssh_port||record.fingerprint!==h.fingerprint||
+    (c.role==='entry'&&s.exit_id!==record.exit_id))
+    throw Error(t('Review the saved channel again before editing.','Перед изменением снова сверьте сохранённый канал.'));
+   pro={version,channel_id:key,action:'keep'};
+  }
+  const turn=++ticket;
+  const current=()=>turn===ticket&&version===expected&&!!session&&!isGuest()&&page==='pro';
+  const started=()=>{uncertain=kind==='cleanup'?'trial':'change';inventory=null;render()};
+  const done=async()=>{
+   if(page!=='pro'||modal.open||busy||isGuest()||!session)return;
+   await perform(async()=>{
+    if(pending||conflict||version!==expected)await status();
+    else await enter();
+    render();
+   });
+  };
+  void (kind==='cleanup'?channelLab.cleanup:channelLab.edit)({record,pro,current,started,done});
+ }
  function warning(){
   if(!issue)return '';
   const count=p=>`${p.hosts.length} VPS · ${p.channels.length} ${t('channels','кан.') } · ${p.groups.length} ${t('pools','пул.')}`;
@@ -194,7 +254,7 @@ const proBoard=(()=>{
     add('host',t('Add VPS','Добавить VPS'),plan.hosts.length>=64,'',plan.hosts.length?'':'primary')+
     btn('pro-review',t('Review plan','Сверить план')+(count&&plan.hosts.length?' · '+count:''),'shield',plan.hosts.length?'primary':'','',disable(!plan.hosts.length||pending||conflict))}
    </div></div>
-   ${warning()}
+   ${operations()}${warning()}
    ${showReview?reviewView():`<div class="p-layout"><div class="stack">${diagram()}${servers()}</div>
     <aside class="stack">${groups()}${rules()}</aside></div>`}
   </section>`;
@@ -220,14 +280,15 @@ const proBoard=(()=>{
   return `${readonly?'<div class="p-node">':`<button type="button" class="p-node" data-action="pro-channel" data-value="${esc(c.id)}">`}
    <span class="tile">${icon('server',19)}</span><span class="grow">
     <small>${esc(roles()[c.role]||'—')}${h?.zone?' · '+displayName(h.zone):''}</small>
-    <b>${name(c)}</b><small>${h?name(h):'—'} · ${esc(c.port)}</small></span>${readonly?'</div>':icon('edit',14)+'</button>'}`;
+    <b>${name(c)}</b><small>${h?name(h):'—'} · ${esc(c.port)}</small>
+    <small>${esc(channelLab.label(c.method))}</small></span>${readonly?'</div>':icon('edit',14)+'</button>'}`;
  }
  const wire=()=>'<span class="p-wire"></span>';
  const end=(pic,text)=>`<span class="p-end"><span class="end-icon">${icon(pic)}</span>${text}</span>`;
  function lane(c,readonly=false){
   const exit=c.role==='entry'?channel(c.exit_id):null;
   if(c.role==='exit')return `<div class="p-lane p-loose"><span>${t('Unpaired exit','Выход без входа')}</span>${wire()}${node(c,readonly)}</div>`;
-  const direct=readonly&&c.role==='direct';
+  const direct=c.role==='direct'&&(readonly||c.method==='vless-tls'||stepFor(c)?.installation_id);
   const peer=exit?node(exit,readonly):readonly?t('Missing exit B','Нет выхода B'):
    btn('pro-link',t('Link exit B','Связать с B'),'link','p-link',c.id,disable(plan.hosts.length<2));
   return `<div class="p-lane${direct?' p-direct':''}">${end('device',t('This PC','Этот ПК'))}${wire()}${node(c,readonly)}${wire()}
@@ -248,7 +309,7 @@ const proBoard=(()=>{
      <p>${t('Route directly through one server or pair an entry with a dedicated exit.','Отправляйте трафик через один сервер или свяжите вход с отдельным выходом.')}</p></div>`}</div>
     <div class="foot"><small class="row">${icon('network',16)}${active?esc(modes()[active.mode]||'—')+' · '+t('Pool order','Порядок в пуле'):
      !items.length?t('VPS → Check SSH → Channel → Pool → Review plan','VPS → Проверить SSH → Канал → Пул → Сверить план'):
-     t('Select a channel to edit its role, port or cipher.','Нажмите на канал, чтобы изменить роль, порт или шифр.')}</small>
+     t('Select a channel to edit its role, port or protocol.','Нажмите на канал, чтобы изменить роль, порт или протокол.')}</small>
     <small>${t('Draft only','Только черновик')}</small></div></section>`;
  }
  function groups(){
@@ -281,7 +342,7 @@ const proBoard=(()=>{
    ssh_port:'Введите порт SSH от 1 до 65535.',server:'Укажите публичный IPv4 вне адресов туннеля, DNS и проверки.',
    duplicate_host:'Используйте уже добавленный VPS.',fingerprint:'Сверьте отпечаток SSH по независимому каналу.',
    host:'Выберите существующий VPS.',port:'Нужен уникальный порт от 1024 до 65535, отличный от SSH.',
-   method:'Выберите шифр Shadowsocks 2022.',exit:'Выберите выделенный выход B.',source:'Для входа и выхода нужны разные публичные IPv4.',
+   method:'Выберите шифр Shadowsocks 2022. VLESS TLS доступен только для прямого канала.',exit:'Выберите выделенный выход B.',source:'Для входа и выхода нужны разные публичные IPv4.',
    role:'Только вход может ссылаться на выход.',pair:'Назначьте выходу ровно один вход.',cycle:'Удалите цикл между серверами.',
    mode:'Выберите режим переключения.',size:'В пуле должно быть от одного до шести каналов.',
    member:'Выберите разные прямые или входные каналы.',group:'Выберите существующий пул.',
@@ -302,6 +363,7 @@ const proBoard=(()=>{
  function reviewView(){
   if(!review)return '';
   const g=group(main()?.group_id);
+  const extraAddresses=new Map((inventory?.installations||[]).filter(r=>r.server&&r.port).map(r=>[r.id,r.server+':'+r.port]));
   const steps=review.steps.map((s,i)=>{
    const c=channel(s.channel_id),h=host(s.host_id);
    if(!c)return '';
@@ -309,8 +371,9 @@ const proBoard=(()=>{
     <span class="p-index">${i+1}</span><div><b>${name(c)}</b><small>${esc(roles()[c.role]||'—')}
      ${s.depends_on?' → '+name(channel(s.depends_on)):''}</small></div>
     <div>${h?name(h):'—'}<small>${esc(h?.server||'—')}:${esc(c.port)}</small></div>
-    <div>${esc(ciphers.find(([key])=>key===c.method)?.[1]||'—')}<small>TCP + UDP</small></div>
-    <span class="badge" data-status="${esc(s.action)}">${esc(actions()[s.action]||'—')}</span>
+    <div>${esc(channelLab.label(c.method))}<small>${channelLab.transport(c.method)}</small></div>
+    <span class="row"><span class="badge" data-status="${esc(s.action)}">${esc(actions()[s.action]||'—')}</span>
+    ${editLive(c)}</span>
    </div>`;
   }).join('');
   return `<div class="p-layout"><div class="stack">
@@ -446,24 +509,59 @@ const proBoard=(()=>{
   return plan.channels.filter(c=>c.role==='exit'&&c.id!==key&&c.host_id!==hostId&&
    !plan.channels.some(other=>other.id!==key&&other.exit_id===c.id));
  }
+ function editLive(c,full=false){
+  if(c?.role==='exit'||stepFor(c)?.action!=='keep')return '';
+  const label=t('Edit on VPS','Изменить на VPS');
+  return full?btn('pro-change',label,'edit','p-strong',c.id,disable(!canRun())):
+   ib('pro-change',label+' · '+named(c),'edit',c.id,!canRun());
+ }
  function channelEditor(key,from){
   const c=channel(key);
+  if(from&&(from.method==='vless-tls'||stepFor(from)?.installation_id))return;
   const servers=plan.hosts.filter(h=>h.id!==from?.host_id);
   const h=host(c?.host_id)||servers[0];
-  editor={key,list:'channels',from:from?.id};
+  const locked=stepFor(c)?.action==='keep';
+  editor={key,list:'channels',from:from?.id,locked};
   const link=from&&availableExits(from.id,from.host_id);
   dialog(from?t('Link exit B','Связать с выходом B'):c?t('Edit channel','Изменить канал'):t('Add channel','Добавить канал'),'pro-channel',
    `${from?`<p>${t('Entry A','Вход A')} · <b>${name(from)}</b> → ${t('Dedicated exit B on another VPS','Выделенный выход B на другом VPS')}</p>
     ${link.length?select('link',t('Exit B','Выход B'),[['',t('Create new','Создать новый')],...pick(link)],''):''}`:''}
    <div id="pro-channel-fields" class="stack">
     ${input('name',t('Channel name','Название канала'),c?.name,`placeholder="${t('Server name by default','По умолчанию — имя VPS')}"`)}
-    <div class="p-field-pair">${select('host_id','VPS',pick(servers),h?.id)}
-     ${num('port',t('TCP + UDP port','Порт TCP + UDP'),c?.port??freePort(h),65535,1024)}</div>
-    ${select('method','Shadowsocks 2022',ciphers,c?.method)}
-    ${from?'':`${select('role',t('Role','Роль'),Object.entries(roles()),c?.role)}
-      <div id="pro-target"></div>${position(plan.channels,key)}`}
+    ${locked?`<div class="p-callout stack tight"><b>${name(h)} · ${esc(c.port)} · ${channelLab.label(c.method)}</b>
+     <small>${t('This service is installed. Saving the draft changes its label and order only.','Служба установлена. В плане можно изменить название и порядок.')}</small>
+     ${editLive(c,true)}</div>${position(plan.channels,key)}`:`
+     <div class="p-field-pair">${select('host_id','VPS',pick(servers),h?.id)}
+      ${from?'':select('role',t('Role','Роль'),Object.entries(roles()),c?.role)}</div>
+     ${from?'':`<div id="pro-target"></div><div id="pro-auto">${check('auto',t('Auto · channel type','Авто · тип канала'),!c)}</div>`}
+     <div class="p-field-pair">${num('port',t('Port','Порт'),c?.port??freePort(h),65535,1024)}
+      ${select('method',t('Protocol / cipher','Протокол / шифр'),methods(!from),c?.method)}</div>
+     <small id="pro-transport"></small>
+     <div id="pro-trial-actions" class="row">
+      ${btn('pro-trial',t('Preliminary trials','Предварительные испытания'),'pulse','p-strong')}
+      ${btn('pro-manual',t('Add backups manually','Добавить резервы вручную'),'plus')}
+     </div>${position(plan.channels,key)}`}
    </div>`,saveBtn(),removeBtn());
-  if(!from)targetOptions(c?.exit_id);
+  if(!locked){
+   if(!from)targetOptions(c?.exit_id);
+   channelType();
+  }
+ }
+ function channelType(){
+  const form=$('form[data-form="pro-channel"]'),fields=form.elements;
+  const direct=fields.role?.value==='direct',auto=direct&&fields.auto.checked;
+  if(fields.auto)$('#pro-auto').hidden=!direct;
+  fields.method.innerHTML=options(methods(direct),fields.method.value);
+  fields.method.closest('label').hidden=auto;
+  form.querySelector('.primary').textContent=auto?t('Choose automatically','Подобрать автоматически'):saveBtn();
+  $('#pro-trial-actions').hidden=!direct||auto;
+  $('#pro-transport').textContent=auto?
+   t('Compare three Shadowsocks 2022 ciphers and VLESS TLS on temporary listeners. Review the results before saving.',
+    'Сравним три шифра Shadowsocks 2022 и VLESS TLS на временных каналах. Перед сохранением вы увидите результаты.'):
+   fields.method.value==='vless-tls'?t('TLS 1.3 · TCP + XUDP on one TCP port. Direct channels only.','TLS 1.3 · TCP + XUDP через один TCP-порт. Только прямой канал.'):
+   'Shadowsocks 2022 · TCP + UDP';
+  fields.method.closest('label').firstChild.textContent=direct?t('Protocol / cipher','Протокол / шифр'):
+   t('Shadowsocks 2022 cipher','Шифр Shadowsocks 2022');
  }
  function targetOptions(value){
   const form=$('form[data-form="pro-channel"]');
@@ -476,6 +574,12 @@ const proBoard=(()=>{
  function saveChannel(v,next){
   const from=channel(editor.from),link=v.get('link'),h=host(v.get('host_id'));
   const key=link||editor.key||id();
+  if(editor.locked){
+   const c=by(next.channels,key);
+   c.name=v.get('name').trim()||c.name;
+   return apply(next);
+  }
+  if(v.get('role')==='direct'&&v.has('auto'))return startLab(v,'auto');
   if(!link){
    const port=Number(v.get('port')),role=from?'exit':v.get('role');
    if(!h||port===h.ssh_port||plan.channels.some(c=>c.id!==key&&c.host_id===h.id&&c.port===port))
@@ -494,6 +598,50 @@ const proBoard=(()=>{
   }
   if(from)put(next.channels,{...from,role:'entry',exit_id:key});
   return apply(next);
+ }
+ function startLab(v,mode){
+  const c=channel(editor.key),h=host(v.get('host_id')),port=Number(v.get('port'));
+  if(!adapter()||!h?.server||pending||conflict||editor.locked||v.get('role')!=='direct'||c&&c.role!=='direct')
+   throw Error(t('Save a direct channel or a VPS with its IP first.','Сначала сохраните прямой канал или VPS с IP-адресом.'));
+  if(blocked())throw Error(t('Resolve pending operations on the board first.','Сначала завершите прерванные операции на доске.'));
+  const reserved=[h.ssh_port,...plan.channels.filter(other=>other.host_id===h.id&&other!==c).map(other=>other.port)];
+  if(reserved.includes(port))throw Error(t('Choose a port separate from SSH and other channels.','Укажите порт, отличный от SSH и других каналов.'));
+  const title=v.get('name').trim()||h.name;
+  const existing=plan.groups.find(g=>g.channels.includes(c?.id));
+  const poolOptions=select('pool',t('Save channels to','Добавить каналы в'),
+   [['',t('New priority pool','Новый пул по приоритету')],...plan.groups.map(g=>[g.id,named(g)+' · '+modes()[g.mode]])],existing?.id);
+  return open('lab',h.id,{mode,title,port,method:mode==='auto'?channelLab.methods[0]:v.get('method'),reserved,poolOptions,
+   save(rows,pool){
+    // Clone only after the pin checkpoint has been saved. The existing direct
+    // channel retains its ID in every other group; only this pool gains backups.
+    const next=structuredClone(plan),keys=[];
+    if(rows.some(r=>reserved.includes(r.port)))throw Error(t('Port reserved by SSH or another channel.','Порт занят SSH или другим каналом.'));
+    if(next.channels.length+rows.length-Number(!!c)>128)
+     throw Error(t('Channel limit reached.','Достигнут лимит каналов.'));
+    for(const [i,row] of rows.entries()){
+     const key=i===0&&c?c.id:id();
+     const name=i?Array.from(title).slice(0,55).join('')+' · '+row.port:title;
+     put(next.channels,{id:key,name,host_id:h.id,port:row.port,method:row.method,role:'direct'});
+     keys.push(key);
+    }
+    const g=by(next.groups,pool);
+    if(g){
+     const at=g.channels.indexOf(keys[0]);
+     if(at===-1)g.channels.push(...keys);
+     else g.channels.splice(at,1,...keys);
+     if(g.channels.length>6)throw Error(t('This pool would exceed six channels. Choose a new pool.','В этом пуле будет больше шести каналов. Выберите новый пул.'));
+    }else{
+     if(pool||next.groups.length>=64)throw Error(t('Choose an existing pool.','Выберите существующий пул.'));
+     next.groups.push({id:id(),name:title,mode:'priority',channels:keys});
+    }
+    selected=g?.id||next.groups.at(-1).id;
+    if(!main()){
+     if(next.rules.length>=128)throw Error(t('Rule limit reached.','Достигнут лимит правил.'));
+     setMain(next,selected);
+    }
+    return apply(next);
+   }
+  });
  }
  function groupEditor(key){
   const g=group(key);
@@ -578,6 +726,7 @@ const proBoard=(()=>{
    const next=structuredClone(plan);setMain(next,node.value);perform(()=>apply(next));return;
   }
   if(!editor)return;
+  if(node.form?.dataset.form==='pro-channel'&&['method','role','auto'].includes(node.name))channelType();
   if(node.name==='mode')$('#pro-mode-hint').textContent=hints()[node.value];
   if(node.name==='host_id'||node.name==='role'){
    if(!editor.from)targetOptions(node.form.elements.exit_id?.value);
@@ -587,6 +736,13 @@ const proBoard=(()=>{
  }
  async function action(a,key){
   switch(a){
+   case 'pro-status':if(pending||conflict)await status();else await inspect();break;
+   case 'pro-cleanup':case 'pro-reconcile':case 'pro-change':return manage(a.slice(4),key);
+   case 'pro-trial':case 'pro-manual':{
+    const form=$('form[data-form="pro-channel"]');
+    if(form.reportValidity())return startLab(new FormData(form),a==='pro-trial'?'trial':'manual');
+    return;
+   }
    case 'pro-board':showReview=false;break;
    case 'pro-review':showReview=true;await inspect();break;
    case 'pro-retry':if(pending)return save();await inspect();break;

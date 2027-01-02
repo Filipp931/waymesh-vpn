@@ -6,13 +6,12 @@ use axum::{
     extract::{DefaultBodyLimit, State},
     routing::{get, post},
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use waymesh_access::Error;
-use waymesh_link::Method;
 
-use super::{Identity, Role, plans, store, worker};
+use super::{Identity, Method, Role, plans, store, worker};
 use crate::{
     api::{Bearer, Failure},
     control::Control,
@@ -29,7 +28,9 @@ mod review;
 #[path = "pro/tests.rs"]
 mod tests;
 
+pub(super) use guard::protected_trial_ports;
 pub(crate) use guard::{ConnectionGuard, HostGuard, StepGuard};
+pub(super) use guard::{Edit, managed};
 use review::{Action, Review, Step};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -170,13 +171,25 @@ impl Snapshot {
     }
 
     fn write(mut self, db: &mut Connection) -> Result<Self> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        super::change::ensure_clean(&tx)?;
+        self.write_in(&tx)?;
+        store::commit(tx)?;
+        Ok(self)
+    }
+
+    fn body(&self) -> Result<Vec<u8>> {
         self.plan.storable()?;
         let body = serde_json::to_vec(&self.plan).map_err(|_| Error::Storage)?;
         if body.len() > BODY_LIMIT {
             return Err(Error::Invalid);
         }
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::current(&tx, self.version)?;
+        Ok(body)
+    }
+
+    fn write_in(&mut self, tx: &Transaction<'_>) -> Result<()> {
+        let body = self.body()?;
+        Self::current(tx, self.version)?;
         let next = self.version.checked_add(1).ok_or(Error::Conflict)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS pro_plan(
@@ -194,9 +207,8 @@ impl Snapshot {
         {
             return Err(Error::Conflict);
         }
-        store::commit(tx)?;
         self.version = next;
-        Ok(self)
+        Ok(())
     }
 }
 

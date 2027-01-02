@@ -1,4 +1,5 @@
 //! Live operations are mounted on the local owner router only.
+mod channel;
 mod plans;
 mod store;
 #[cfg(test)]
@@ -31,7 +32,7 @@ use tokio::{
 };
 use uuid::Uuid;
 use waymesh_access::Error;
-use waymesh_link::{Endpoint, Method};
+use waymesh_engine::ChannelEndpoint as Endpoint;
 use waymesh_provision::{Credential, InstallStatus, Target};
 use waymesh_tunnel::MAX_ENDPOINTS;
 
@@ -40,6 +41,7 @@ use crate::{
     control::Control,
     http::App,
 };
+use channel::{Method, ProbeError, Relay};
 pub use store::Vault;
 pub(crate) use store::saved_relay;
 use store::{Identity, Measurement, Prepared, Role};
@@ -63,8 +65,13 @@ pub fn router() -> Router<App> {
         .route("/pro/zone", post(inventory::zone))
         .route("/vps/save-plan", post(save_plan))
         .route("/vps/preflight", post(inspect::check))
+        .route("/vps/trial-options", post(trial::options))
+        .route("/vps/trial", post(trial::start))
+        .route("/vps/trial-cleanup", post(trial::cleanup))
         .route("/vps/dependencies", post(inspect::dependencies))
         .route("/vps/install", post(install))
+        .route("/vps/change", post(change::start))
+        .route("/vps/reconcile", post(change::reconcile))
         .route("/vps/batch", post(batch))
         .route("/vps/forget-plan", post(forget_plan))
         .route("/vps/remove", post(remove))
@@ -145,14 +152,21 @@ impl App {
 }
 
 async fn state(State(app): State<App>, owner: Bearer) -> Reply {
-    let (installations, drafts) = app
-        .owner(owner, |ctl, _| {
-            Ok((store::list(&ctl.db)?, plans::public(&ctl.db)?))
+    let operation = app.vps.operation.clone();
+    let (installations, drafts, trials, busy) = app
+        .owner(owner, move |ctl, _| {
+            Ok((
+                store::list(&ctl.db)?,
+                plans::public(&ctl.db)?,
+                trial::pending(&ctl.db)?,
+                operation.try_lock().is_err(),
+            ))
         })
         .await?;
     let worker = app.vps.worker.0.lock().await;
     let mut snapshot = json!(&*worker);
-    snapshot["busy"] = json!(app.vps.operation.try_lock().is_err());
+    snapshot["busy"] = json!(busy);
+    snapshot["trial_pending"] = json!(trials);
     snapshot["installations"] = Value::Array(installations);
     snapshot["drafts"] = Value::Array(drafts);
     snapshot["relay_available"] = json!(!RELAY.is_empty());
@@ -221,10 +235,12 @@ macro_rules! object_only {
     };
 }
 
+mod change;
 mod inspect;
 mod inventory;
 #[path = "pro.rs"]
 pub(crate) mod pro;
+mod trial;
 
 #[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -453,9 +469,12 @@ impl Settings {
         if (batch && self.device)
             || (!batch && channels.len() != 1)
             || !(1..=16).contains(&channels.len())
-            || channels
-                .iter()
-                .any(|c| c.port < 1024 || c.port == ssh_port || !ports.insert(c.port))
+            || channels.iter().any(|c| {
+                c.port < 1024
+                    || c.port == ssh_port
+                    || !ports.insert(c.port)
+                    || !c.method.supports(role, self.device)
+            })
         {
             return Err(Error::Invalid.into());
         }
@@ -525,7 +544,9 @@ async fn save_plan(State(app): State<App>, owner: Bearer, Json(input): Json<Save
 }
 
 async fn forget_plan(State(app): State<App>, owner: Bearer, Json(Id { id }): Json<Id>) -> Reply {
-    let (_guard, ()) = app.exclusive(owner, |_, _| Ok(())).await?;
+    let (_guard, ()) = app
+        .exclusive(owner, |ctl, _| Ok(change::ensure_clean(&ctl.db)?))
+        .await?;
     app.vps.worker.idle().await?;
     app.complete(move |ctl| plans::forget(&mut ctl.db, id))
         .await?;
@@ -566,7 +587,12 @@ async fn setup(
         .await?;
     // Never trust a snapshot supplied by the UI. The library pins the host
     // before each login and rechecks ownership and ports under a remote lock.
-    let mut report = waymesh_provision::preflight(&target, &ports, RELAY.len())
+    let vless: Vec<_> = identities
+        .iter()
+        .filter(|id| id.method == Method::VlessTls)
+        .map(|id| id.port)
+        .collect();
+    let mut report = waymesh_provision::preflight_with_vless(&target, &ports, RELAY.len(), &vless)
         .await
         .map_err(remote)?;
     inspect::protect(&mut report, &saved);
@@ -583,6 +609,7 @@ fn preflight(
     token: &str,
     identities: &mut [Identity],
 ) -> waymesh_access::Result<(Vec<waymesh_provision::PortRequest>, store::Saved)> {
+    change::ensure_clean(&ctl.db)?;
     let mut ports = Vec::with_capacity(identities.len());
     let first = identities.first().ok_or(Error::Invalid)?;
     let saved = ctl.vault.host(
@@ -725,9 +752,14 @@ impl Deployment {
     }
 }
 
-async fn measure(endpoint: &Endpoint) -> (Result<(), waymesh_link::Error>, Option<Measurement>) {
+type ProbeResult = (Result<(), ProbeError>, Option<Measurement>);
+
+async fn measure(endpoint: &Endpoint) -> ProbeResult {
     let start = Instant::now();
-    let result = endpoint.probe().await;
+    let result = match endpoint {
+        Endpoint::Shadowsocks(ss) => ss.probe().await.map_err(ProbeError::from),
+        Endpoint::Vless(client) => client.probe().await.map_err(|_| ProbeError::Vless),
+    };
     let ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
     (
         result,
@@ -736,11 +768,11 @@ async fn measure(endpoint: &Endpoint) -> (Result<(), waymesh_link::Error>, Optio
 }
 
 async fn deploy(target: &Target, id: Uuid, plan: &Prepared) -> Deployment {
+    let port = plan.endpoint.address().port();
     let result = if plan.verify_only {
-        waymesh_provision::verify_installed(target, id, plan.endpoint.port, &plan.config, RELAY)
-            .await
+        waymesh_provision::verify_installed(target, id, port, &plan.config, RELAY).await
     } else {
-        waymesh_provision::install(target, id, plan.endpoint.port, &plan.config, RELAY).await
+        waymesh_provision::install(target, id, port, &plan.config, RELAY).await
     };
     let installation = match result {
         Ok(status) => status,
@@ -764,12 +796,10 @@ async fn verify_installation<M, W, F>(
     rollback: impl FnOnce() -> F,
 ) -> Deployment
 where
-    M: Future<Output = (Result<(), waymesh_link::Error>, Option<Measurement>)>,
+    M: Future<Output = ProbeResult>,
     W: Future<Output = ()>,
     F: Future<Output = Result<(), waymesh_provision::Error>>,
 {
-    use waymesh_link::Error::{Tcp, Timeout, Udp};
-
     if exit {
         // Only A is allowed to contact B. The SSH installer has verified
         // ownership of both local sockets, not the end-to-end path.
@@ -779,7 +809,7 @@ where
     // Retry both transports together. A partial success from an earlier
     // challenge cannot satisfy this check. Only time the final attempt.
     let mut check = measure().await;
-    if matches!(check.0, Err(Tcp | Udp | Timeout)) {
+    if check.0.as_ref().is_err_and(ProbeError::retry) {
         wait(Duration::from_secs(1)).await;
         check = measure().await;
     }
@@ -790,22 +820,23 @@ where
 
 async fn verify<F: Future<Output = Result<(), waymesh_provision::Error>>>(
     installation: InstallStatus,
-    probe: Result<(), waymesh_link::Error>,
+    probe: Result<(), ProbeError>,
     rollback: impl FnOnce() -> F,
 ) -> Deployment {
     let mut outcome = Deployment::installed();
     let Err(error) = probe else {
         return outcome;
     };
+    let inbound = error.inbound();
     let action = match installation {
         InstallStatus::Unchanged => {
-            "Existing installation retained. Check inbound TCP and UDP.".into()
+            format!("Existing installation retained. Check inbound {inbound}.")
         }
         InstallStatus::Created => {
             outcome.status = DeploymentStatus::Rollback;
             match rollback().await {
                 Ok(()) => {
-                    "New installation removed. Check inbound TCP and UDP before retrying.".into()
+                    format!("New installation removed. Check inbound {inbound} before retrying.")
                 }
                 Err(reason) => {
                     outcome.halt = true;
@@ -822,38 +853,61 @@ async fn verify<F: Future<Output = Result<(), waymesh_provision::Error>>>(
 #[serde(remote = "Self", deny_unknown_fields)]
 struct Remove {
     id: Uuid,
+    #[serde(default, deserialize_with = "pro::optional")]
+    expected_generation: Option<u32>,
     fingerprint: String,
     password: Option<String>,
     private_key: Option<String>,
     emergency_entry_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "pro::optional")]
+    emergency_entry_generation: Option<u32>,
 }
 
 object_only!(Remove);
 
+// The exclusive VPS lease covers this check, login and deletion. An edit
+// keeps the UUID and pin, so neither proves which generation was reviewed.
+// Requests from builds predating edits can only name generation one.
+fn removal_identity(
+    ctl: &Control,
+    token: &str,
+    input: &Remove,
+) -> waymesh_access::Result<Identity> {
+    change::ensure_clean(&ctl.db)?;
+    let record = store::get(&ctl.db, input.id)?;
+    trial::ensure_clean(&ctl.db, record.identity.server)?;
+    if input.expected_generation.unwrap_or(1) != record.generation
+        || input.fingerprint != record.identity.fingerprint
+    {
+        return Err(Error::Conflict);
+    }
+    // Authenticate the stored destination before sending fresh credentials.
+    ctl.vault.endpoint(token, &record)?;
+    if let Some(peer) = store::removal_peer(&ctl.db, &record.identity, input.emergency_entry_id)? {
+        if input.emergency_entry_generation.unwrap_or(1) != peer.generation {
+            return Err(Error::Conflict);
+        }
+        ctl.vault.endpoint(token, &peer)?;
+    } else if input.emergency_entry_generation.is_some() {
+        return Err(Error::Conflict);
+    }
+    Ok(record.identity)
+}
+
 async fn remove(State(app): State<App>, owner: Bearer, Json(input): Json<Remove>) -> Reply {
     let id = input.id;
     let emergency = input.emergency_entry_id;
-    let (guard, identity) = app
+    let (guard, target) = app
         .exclusive(owner, move |ctl, token| {
-            let record = store::get(&ctl.db, id)?;
-            // Authenticate the stored destination before sending fresh credentials.
-            ctl.vault.endpoint(token, &record)?;
-            if let Some(peer) = store::removal_peer(&ctl.db, &record.identity, emergency)? {
-                ctl.vault.endpoint(token, &peer)?;
-            }
-            Ok(record.identity)
+            let identity = removal_identity(ctl, token, &input)?;
+            Ok(Target {
+                address: (identity.server, identity.ssh_port).into(),
+                fingerprint: identity.fingerprint,
+                credential: credential(input.password, input.private_key)?,
+            })
         })
         .await?;
     app.vps.worker.idle().await?;
-    let credential = credential(input.password, input.private_key)?;
-    if input.fingerprint != identity.fingerprint {
-        return Err(Error::Conflict.into());
-    }
-    let target = Target {
-        address: (identity.server, identity.ssh_port).into(),
-        fingerprint: identity.fingerprint,
-        credential,
-    };
     detached(async move {
         let _guard = guard;
         let removal = waymesh_provision::Removal::prepare(&target, id)
@@ -994,7 +1048,7 @@ fn resolve_pool(ctl: &Control, token: &str, ids: &[Uuid]) -> Result<Vec<Endpoint
         .iter()
         .map(|&id| ready(ctl, token, id, false))
         .collect::<Result<Vec<_>, _>>()?;
-    waymesh_tunnel::validate_pool(&endpoints).map_err(|_| Error::Invalid)?;
+    waymesh_tunnel::validate_channels(&endpoints).map_err(|_| Error::Invalid)?;
     Ok(endpoints)
 }
 
@@ -1031,7 +1085,7 @@ async fn launch(app: &App, ids: Vec<Uuid>, endpoints: Vec<Endpoint>, mode: worke
     app.vps
         .worker
         .start(ids, mode, move |shutdown, ready, reports| {
-            waymesh_worker::run_pool(endpoints, mode.into(), shutdown, ready, reports)
+            waymesh_worker::run_channels(endpoints, mode.into(), shutdown, ready, reports)
         })
         .await?;
     ok()
@@ -1047,8 +1101,11 @@ async fn export(State(app): State<App>, owner: Bearer, Json(Id { id }): Json<Id>
     let (_guard, endpoint) = app
         .exclusive(owner, move |ctl, token| ready(ctl, token, id, true))
         .await?;
+    let Endpoint::Shadowsocks(endpoint) = endpoint else {
+        return Err(Error::Denied.into());
+    };
     let mut profile = json!({"format":"waymesh-client/v1","server":endpoint.server,"port":endpoint.port,"key":endpoint.key.expose_secret()});
-    if endpoint.method != Method::Aes256Gcm {
+    if endpoint.method != waymesh_link::Method::Aes256Gcm {
         profile["format"] = json!("waymesh-client/v2");
         profile["method"] = json!(endpoint.method);
     }

@@ -32,6 +32,13 @@ exclusive exit on another server. The board references channel IDs. The
 installer receives only the corresponding verified installation UUIDs.
 Exit source addresses come from the entry host.
 
+Use the three [Shadowsocks 2022 methods](README.md#multiple-channels) for
+any role. Direct desktop channels also accept `vless-tls`. This method uses
+one TCP listener for TLS 1.3 and carries UDP traffic through XUDP. Include
+the reviewed port in `vless_ports` on `/api/vps/preflight` for VLESS only.
+Each group can mix these desktop methods. The board stores only the method
+and other public settings. The vault owns the private credentials.
+
 Choose one to six distinct direct or entry channels per group. The default
 rule selects the Windows group. One member uses the single connection path.
 For a pool, `priority` uses the listed order, `quality` uses worker assessments,
@@ -63,6 +70,45 @@ fingerprint first. Both SSH actions require a disconnected desktop tunnel.
 None of these endpoints stores credentials or edits the board. The key
 action writes only the supplied public key on the selected VPS.
 
+## Choosing direct channels
+
+Select **Channel** and choose a VPS. New direct channels default to **Auto**.
+You can start with one saved host and no channels, groups or rules.
+**Choose automatically** reads the SSH fingerprint. Compare it with the
+provider console before confirming. The console saves the pin if necessary.
+After a fresh root login, **Run trials** checks local port availability and
+tries three Shadowsocks 2022 ciphers and VLESS TLS on temporary listeners.
+It can use suggested free ports and reuse a port between trials. No permanent
+service is installed during this comparison.
+
+Turn off **Auto** for manual control. Set a port and method for one channel
+or use **Add backups manually** to prepare a pool without measurements.
+**Preliminary trials** lets you inspect the ports first, edit the candidate
+list, and run just the checked rows. A VLESS inventory checks TCP only.
+Each actual trial repeats the inventory for its own method. The available
+ports shown in the editor cannot establish reachability from the client.
+
+The [trial table](TRIALS.md) shows TCP and UDP or XUDP measurements.
+The best complete result is selected as primary, with successful backups
+on distinct ports in score order. Choose another primary, exclude rows or
+edit the parameters and test again. Changing a port or method clears that
+row's measurements. Saving tested channels requires at least one complete
+result and confirmed cleanup. A failed comparison never selects an
+untested fallback. A new run requires a fresh SSH login.
+
+Close the dialog to stop after the current attempt. After interruption or a
+lost response, use **Refresh status** on the board. Wait for in-flight work
+to finish, then use **Retry cleanup** for each pending trial. Recovery
+requires independent SSH confirmation and a fresh login. It can only remove
+the recorded temporary service. The owner may also recover after a restart.
+
+**Save to draft** records the chosen direct channels and their order. A new
+pool uses priority and becomes the Windows default if none exists. Choosing
+an existing pool keeps its mode and appends the selection. When editing an
+existing direct channel, the primary keeps its ID and position in that pool
+and backups follow it. Other memberships and domain rules are retained.
+The board stores neither measurements nor temporary service IDs.
+
 ## Owner workflow
 
 1. In **Pro**, enter a VPS IPv4 address and SSH port. The zone field previews
@@ -93,6 +139,16 @@ A valid response gives ordered `steps`, exits first. `keep` means an existing
 confirmed local identity matches. It provides no current evidence about the
 remote host. Use a fresh pinned SSH preflight for each server and port.
 A direct or entry probe checks both transports. Never probe an exit directly.
+
+To [edit an installed channel](CHANNEL-EDIT.md), select **Edit on VPS**
+on its reviewed `keep` step or in the channel dialog. Confirm the pin and
+provide a fresh SSH login. A method change requires rotation. A direct
+VLESS rotation can accept a new write-only UUIDv4 or generate one. When
+a change is pending, choose **Recover channel** on the board and sign in
+again to reconcile that operation. Leave the old values in the
+board until the operation finishes. A confirmed change commits the new
+port and method together with the installation, preserving the channel ID,
+group membership and routing rules. A rollback keeps the prior board.
 
 Pass `pro: {version, channel_id, action}` on the existing VPS operations. The
 server verifies the current saved board and actual identities under the VPS

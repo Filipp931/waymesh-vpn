@@ -2,6 +2,107 @@
 //! lease as execution, after owner authentication. Never accept a reviewed
 //! step or installation descriptor supplied by the browser as authority.
 use super::*;
+use std::collections::BTreeSet;
+
+// Pro can be an incomplete draft. Even an ordinary wizard must never
+// repurpose a saved SSH socket or a dedicated hop for a direct trial.
+pub(in crate::vps) fn protected_trial_ports(db: &Connection, server: Ipv4Addr) -> Result<Vec<u16>> {
+    let plan = Snapshot::read(db)?.plan;
+    let mut ports = vec![];
+    for host in plan.hosts.iter().filter(|h| h.server == server.to_string()) {
+        ports.extend(u16::try_from(host.ssh_port));
+        ports.extend(
+            plan.channels
+                .iter()
+                .filter(|c| c.host_id == host.id && c.role != "direct")
+                .filter_map(|c| u16::try_from(c.port).ok()),
+        );
+    }
+    Ok(ports)
+}
+
+pub(in crate::vps) fn managed(db: &Connection) -> Result<BTreeSet<(Ipv4Addr, u16)>> {
+    let plan = Snapshot::read(db)?.plan;
+    Ok(plan
+        .channels
+        .iter()
+        .filter_map(|channel| {
+            let host = plan.hosts.iter().find(|h| h.id == channel.host_id)?;
+            Some((host.server.parse().ok()?, channel.port.try_into().ok()?))
+        })
+        .collect())
+}
+
+// Keep only the CAS and channel reference with the encrypted candidate.
+// The board is read again inside the final installation transaction.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::vps) struct Edit {
+    version: u32,
+    channel_id: String,
+}
+
+impl Edit {
+    pub(in crate::vps) fn prepare(
+        ctl: &mut Control,
+        token: &str,
+        guard: Option<StepGuard>,
+        previous: &Identity,
+        next: &Identity,
+    ) -> Result<Option<Self>> {
+        let board = Snapshot::read(&ctl.db)?;
+        for host in board
+            .plan
+            .hosts
+            .iter()
+            .filter(|h| h.server == previous.server.to_string())
+        {
+            require(
+                host.ssh_port != u32::from(next.port)
+                    && (host.ssh_port != u32::from(previous.ssh_port)
+                        || host.fingerprint.is_empty()
+                        || host.fingerprint == previous.fingerprint),
+            )?;
+            for c in board.plan.channels.iter().filter(|c| c.host_id == host.id) {
+                if c.port == u32::from(previous.port) || c.port == u32::from(next.port) {
+                    require(guard.as_ref().is_some_and(|g| g.channel_id == c.id))?;
+                }
+            }
+        }
+        let Some(guard) = guard else { return Ok(None) };
+        let (step, expected) = guard.resolve(ctl, token, false)?;
+        require(step.action == Action::Keep && expected == *previous)?;
+        let edit = Self {
+            version: guard.version,
+            channel_id: guard.channel_id,
+        };
+        edit.updated(&ctl.db, next)?;
+        Ok(Some(edit))
+    }
+
+    fn updated(&self, db: &Connection, next: &Identity) -> Result<Snapshot> {
+        let mut board = Snapshot::current(db, self.version)?;
+        self.version.checked_add(1).ok_or(Error::Conflict)?;
+        let channel = board
+            .plan
+            .channels
+            .iter_mut()
+            .find(|c| c.id == self.channel_id)
+            .ok_or(Error::Conflict)?;
+        channel.port = next.port.into();
+        channel.method = serde_json::json!(next.method)
+            .as_str()
+            .ok_or(Error::Invalid)?
+            .to_owned();
+        require(board.plan.validate().0.is_empty())?;
+        board.body()?;
+        Ok(board)
+    }
+
+    pub(in crate::vps) fn apply(&self, tx: &Transaction<'_>, next: &Identity) -> Result<()> {
+        self.updated(tx, next)?.write_in(tx)
+    }
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
@@ -109,12 +210,18 @@ impl StepGuard {
         token: &str,
         (server, ssh, pin): (Ipv4Addr, u16, &str),
         ports: &[u16],
+        vless: &[u16],
         source: Option<Ipv4Addr>,
     ) -> Result<()> {
         let (_, expected) = self.resolve(ctl, token, false)?;
         require(
             target(&expected, server, ssh, pin)
                 && ports == [expected.port]
+                && (if expected.method == Method::VlessTls {
+                    vless == ports
+                } else {
+                    vless.is_empty()
+                })
                 && source == expected.role.source(),
         )
     }

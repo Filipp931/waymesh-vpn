@@ -7,9 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use waymesh_access::{Error, Result};
-use waymesh_link::Method;
 
-use super::{Identity, Kind, RELAY_DIGEST, Role, Settings, store};
+use super::{Identity, Kind, Method, RELAY_DIGEST, Role, Settings, store};
 
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -32,7 +31,32 @@ pub(super) struct Draft {
     relay_changed: bool,
 }
 
+pub(super) struct TrialPorts {
+    pub ports: Vec<u16>,
+    pub device: bool,
+    pub vless_only: bool,
+}
+
 impl Draft {
+    pub(super) fn trial_ports(&self, server: Ipv4Addr, ssh: u16, pin: &str) -> Result<TrialPorts> {
+        self.check_payload()?;
+        let setup = self.setup.ok_or(Error::Conflict)?;
+        if self.server != server
+            || self.ssh_port != ssh
+            || self.fingerprint != pin
+            || setup.role != Kind::Direct
+            || setup.source.is_some()
+            || setup.exit_id.is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(TrialPorts {
+            ports: self.channels.iter().map(|c| c.port).collect(),
+            device: setup.device,
+            vless_only: self.channels.iter().all(|c| c.method == Method::VlessTls),
+        })
+    }
+
     pub(super) fn claims(&self, server: Ipv4Addr, port: u16) -> bool {
         self.server == server && self.channels.iter().any(|c| c.port == port)
     }
@@ -115,6 +139,7 @@ pub(super) fn save_setup(
 ) -> Result<Uuid> {
     let draft = Draft::new(identities, Some(setup))?;
     let tx = db.transaction()?;
+    super::change::ensure_clean(&tx)?;
     if let Some(id) = replace {
         take_setup(&tx, id)?.check_payload()?;
     }
@@ -290,6 +315,7 @@ impl Draft {
 
     pub fn start(mut self, db: &mut Connection) -> Result<Uuid> {
         let tx = db.transaction()?;
+        super::change::ensure_clean(&tx)?;
         if let Some(settings) = self.setup {
             if !settings.batch {
                 return Ok(self.id);

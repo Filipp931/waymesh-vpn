@@ -42,6 +42,8 @@ test('Pro requires owner authentication, edits multiple VPS, pairs, pools and pr
  assert.deepEqual(hosts.map(h=>h.zone),['NO','LV','AT']);
  assert.ok(hosts.every(h=>!h.fingerprint));
  await click('pro-channel','');
+ assert.equal(await find('[name=auto]').isChecked(),true);
+ await find('[name=auto]').uncheck();
  await find('[name=name]').fill('Север');
  await submit();await idle(p);
  const a=(await state(p)).plan.channels[0];
@@ -52,6 +54,7 @@ test('Pro requires owner authentication, edits multiple VPS, pairs, pools and pr
  assert.equal(entry.role,'entry');assert.equal(exit.role,'exit');assert.equal(entry.exit_id,exit.id);
  assert.notEqual(entry.host_id,exit.host_id);
  await click('pro-channel','');
+ await find('[name=auto]').uncheck();
  await find('[name=port]').fill(String(a.port));
  await submit();await find('#problem:not(:empty)').waitFor();
  await find('[name=host_id]').selectOption(hosts[2].id);

@@ -219,7 +219,7 @@ async fn restart_after_plan_and_each_reservation_preserves_order_keys_and_comple
             let ports = snapshot["drafts"][0]["channels"].as_array().unwrap();
             assert_eq!(ports.len(), 3);
             for (i, p) in ports.iter().enumerate() {
-                assert_eq!(*p, json!({"port":18000+i,"method":Method::ALL[i]}));
+                assert_eq!(*p, json!({"port":18000+i,"method":Method::SS[i]}));
             }
             assert_eq!(installations.len(), cut);
             if let Some(last) = installations.last() {
@@ -279,8 +279,11 @@ async fn resume_stage() {
         Some(draft),
         async |_, _, plan| {
             index += 1;
-            assert_eq!(plan.endpoint.port, 18000 + index - 1);
-            assert_eq!(plan.endpoint.method, Method::ALL[usize::from(index - 1)]);
+            assert_eq!(plan.endpoint.address().port(), 18000 + index - 1);
+            assert_eq!(
+                Method::Shadowsocks(plan.endpoint.ss().method),
+                Method::SS[usize::from(index - 1)]
+            );
             assert_eq!(plan.verify_only, index + 1 < cut);
             if index == cut {
                 std::process::exit(INTERRUPTED);
@@ -370,7 +373,7 @@ fn stale_plans_cannot_change_inputs_or_resurrect_a_removed_channel() {
         .reserve(&mut ctl.db, token, fresh_request[1].clone())
         .unwrap();
     assert_ne!(removed, fresh);
-    assert!(old.endpoint.key.expose_secret() != replacement.endpoint.key.expose_secret());
+    assert!(old.endpoint.ss().key.expose_secret() != replacement.endpoint.ss().key.expose_secret());
 
     ctl.db
         .execute("UPDATE vps_plans SET relay_digest=zeroblob(32)", [])

@@ -18,9 +18,9 @@ fn board() -> Snapshot {
     serde_json::from_value(json!({"version":0,"plan":{
         "schema":1,"hosts":[host("first",1),host("second",2)],
         "channels":[
-            {"id":"a","name":"Entry","host_id":"first","port":24101,"method":Method::ALL[0],"role":"entry","exit_id":"b"},
-            {"id":"b","name":"Exit","host_id":"second","port":24102,"method":Method::ALL[1],"role":"exit"},
-            {"id":"d","name":"Direct","host_id":"first","port":24103,"method":Method::ALL[2],"role":"direct"}
+            {"id":"a","name":"Entry","host_id":"first","port":24101,"method":Method::SS[0],"role":"entry","exit_id":"b"},
+            {"id":"b","name":"Exit","host_id":"second","port":24102,"method":Method::SS[1],"role":"exit"},
+            {"id":"d","name":"Direct","host_id":"first","port":24103,"method":Method::SS[2],"role":"direct"}
         ],
         "groups":[{"id":"main","name":"Main","mode":"priority","channels":["a","d"]}],
         "rules":[{"id":"primary","kind":"default","group_id":"main"},{"id":"site","kind":"domain","group_id":"main","value":"demo.example"}]
@@ -140,6 +140,8 @@ fn review_identifies_invalid_fields_cycles_roles_and_unsupported_live_rules() {
         ("/channels/2/port", json!(24101), "port"),
         ("/channels/2/port", json!(65536), "port"),
         ("/channels/0/method", json!("unknown"), "method"),
+        ("/channels/0/method", json!("vless-tls"), "method"),
+        ("/channels/1/method", json!("vless-tls"), "method"),
         ("/channels/0/id", json!("b"), "id"),
         ("/groups/0/mode", json!("sticky"), "mode"),
         ("/groups/0/channels", json!(["b"]), "member"),
@@ -175,6 +177,64 @@ fn review_identifies_invalid_fields_cycles_roles_and_unsupported_live_rules() {
         ..p.channels[1].clone()
     });
     assert!(p.validate().0.iter().any(|issue| issue.code == "cycle"));
+}
+
+#[test]
+fn vless_review_binds_the_tcp_inventory_wizard_and_connection_to_the_saved_method() {
+    let (_dir, mut ctl, secret) = fixture();
+    let token = secret.expose_secret();
+    let mut desired = board();
+    desired.plan.channels.drain(..2);
+    desired.plan.channels[0].method = "vless-tls".into();
+    desired.plan.groups[0].channels = vec!["d".into()];
+    desired.write(&mut ctl.db).unwrap();
+    let id = next(&ctl, token);
+    let host = (id.server, id.ssh_port, id.fingerprint.as_str());
+    let step = guard("d", "create");
+    let ports = &[id.port];
+    assert_eq!(id.method, Method::VlessTls);
+    assert!(
+        step.check_preflight(&mut ctl, token, host, ports, &[], None)
+            .is_err()
+    );
+    step.check_preflight(&mut ctl, token, host, ports, ports, None)
+        .unwrap();
+    let ids = std::slice::from_ref(&id);
+    step.check_setup(&mut ctl, token, ids).unwrap();
+    let settings = Settings {
+        device: false,
+        batch: false,
+        role: Kind::Direct,
+        source: None,
+        exit_id: None,
+    };
+    let setup = plans::save_setup(&mut ctl.db, ids, settings, None).unwrap();
+    let resume = guard("d", "resume");
+    let wrong = Identity {
+        method: Method::default(),
+        ..id.clone()
+    };
+    assert!(
+        resume
+            .check_install(&mut ctl, token, &[wrong], Some(setup), None)
+            .is_err()
+    );
+    resume
+        .check_install(&mut ctl, token, ids, Some(setup), None)
+        .unwrap();
+    let (uuid, prepared) = ctl
+        .vault
+        .reserve_planned(&mut ctl.db, token, id, Some(setup))
+        .unwrap();
+    assert!(matches!(
+        prepared.endpoint,
+        waymesh_engine::ChannelEndpoint::Vless(_)
+    ));
+    store::finish(&mut ctl.db, uuid, Deployment::installed()).unwrap();
+    let reviewed = report(&ctl, token);
+    assert!(reviewed.valid);
+    assert_eq!(reviewed.steps[0].action, Action::Keep);
+    assert_eq!(reviewed.connection.unwrap().ids, [uuid]);
 }
 
 #[test]
@@ -240,6 +300,7 @@ fn chain_resumes_on_exact_bindings_then_connects_in_group_order() {
             token,
             (first.server.parse().unwrap(), 22, &first.fingerprint),
             &[24101],
+            &[],
             None,
         )
         .unwrap();
@@ -254,10 +315,10 @@ fn chain_resumes_on_exact_bindings_then_connects_in_group_order() {
     assert!(g.check_install(&mut ctl, token, ids, None, None).is_err());
     let host = (exit.server, exit.ssh_port, exit.fingerprint.as_str());
     assert!(
-        g.check_preflight(&mut ctl, token, host, &[exit.port], None)
+        g.check_preflight(&mut ctl, token, host, &[exit.port], &[], None)
             .is_err()
     );
-    g.check_preflight(&mut ctl, token, host, &[exit.port], exit.role.source())
+    g.check_preflight(&mut ctl, token, host, &[exit.port], &[], exit.role.source())
         .unwrap();
     let settings = Settings {
         device: false,
@@ -452,7 +513,7 @@ fn interrupted_entry_keeps_the_exit_and_only_retries_the_reviewed_reservation() 
     assert!(!accepts(&fresh, &retry, d));
     for bad in [
         Identity {
-            method: Method::ALL[1],
+            method: Method::SS[1],
             ..retry.clone()
         },
         Identity {
@@ -489,7 +550,7 @@ fn interrupted_entry_keeps_the_exit_and_only_retries_the_reviewed_reservation() 
             .vault
             .endpoint(token, &store::get(&ctl.db, id).unwrap())
             .unwrap();
-        assert!(!public.contains(endpoint.key.expose_secret()));
+        assert!(!public.contains(endpoint.ss().key.expose_secret()));
     }
     assert!(!public.contains(token));
 }
@@ -508,7 +569,7 @@ fn changed_or_foreign_descriptors_never_become_ready() {
             "/hosts/0/fingerprint",
             json!(first.plan.hosts[1].fingerprint),
         ),
-        ("/channels/0/method", json!(Method::ALL[1])),
+        ("/channels/0/method", json!(Method::SS[1])),
         ("/channels/0/port", json!(24321)),
         ("/channels/1/port", json!(24322)),
         ("/channels/2/port", json!(24101)),
@@ -583,7 +644,7 @@ async fn stale_or_forged_step_is_refused_under_the_original_vps_lease() {
     let request = |port: u16| -> SavePlan {
         serde_json::from_value(json!({
         "server":host.server,"ssh_port":22,"fingerprint":host.fingerprint,
-        "channels":[{"port":port,"method":Method::ALL[1]}],
+        "channels":[{"port":port,"method":Method::SS[1]}],
         "setup":{"device":false,"role":"exit","batch":false,"source":input.plan.hosts[0].server},
         "pro":{"version":1,"channel_id":"b","action":"create"}
     })).unwrap()

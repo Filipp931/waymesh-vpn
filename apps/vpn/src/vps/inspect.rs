@@ -14,6 +14,8 @@ pub(super) struct Check {
     password: Option<String>,
     private_key: Option<String>,
     ports: Vec<u16>,
+    #[serde(default)]
+    vless_ports: Vec<u16>,
     source: Option<Ipv4Addr>,
 }
 
@@ -47,14 +49,26 @@ pub(super) async fn check(
     owner: Bearer,
     Json(input): Json<Check>,
 ) -> Reply {
-    let (guard, (target, ports, saved)) = app
+    let server = input.server;
+    let (guard, (target, ports, vless, saved, drafts, protected)) = app
         .exclusive(owner, move |ctl, token| {
+            change::ensure_clean(&ctl.db)?;
+            let vless = input.vless_ports;
+            if !(1..=16).contains(&input.ports.len())
+                || vless.len() > input.ports.len()
+                || vless.iter().enumerate().any(|(i, p)| {
+                    input.source.is_some() || !input.ports.contains(p) || vless[..i].contains(p)
+                })
+            {
+                return Err(Error::Invalid.into());
+            }
             if let Some(pro) = input.pro {
                 pro.check_preflight(
                     ctl,
                     token,
                     (input.server, input.ssh_port, &input.fingerprint),
                     &input.ports,
+                    &vless,
                     input.source,
                 )?;
             }
@@ -78,6 +92,13 @@ pub(super) async fn check(
                 input.ssh_port,
                 &target.fingerprint,
             )?;
+            if input.ports.iter().any(|p| {
+                saved
+                    .get(p)
+                    .is_some_and(|s| (s.identity.method == Method::VlessTls) != vless.contains(p))
+            }) {
+                return Err(Error::Conflict.into());
+            }
             let ports = input
                 .ports
                 .into_iter()
@@ -96,7 +117,9 @@ pub(super) async fn check(
                     }
                 })
                 .collect::<Vec<_>>();
-            Ok((target, ports, saved))
+            let drafts = plans::list(&ctl.db)?;
+            let protected = pro::protected_trial_ports(&ctl.db, server)?;
+            Ok((target, ports, vless, saved, drafts, protected))
         })
         .await?;
     app.vps.worker.idle().await?;
@@ -108,10 +131,20 @@ pub(super) async fn check(
     }
     detached(async move {
         let _guard = guard;
-        let mut report = waymesh_provision::preflight(&target, &ports, RELAY.len())
-            .await
-            .map_err(problem)?;
+        let mut report =
+            waymesh_provision::preflight_with_vless(&target, &ports, RELAY.len(), &vless)
+                .await
+                .map_err(problem)?;
         protect(&mut report, &saved);
+        // A remotely idle port can belong to a different local wizard,
+        // an unfinished batch, a dedicated hop or another SSH socket.
+        report.suggested.retain(|p| {
+            !protected.contains(&p.port)
+                && !saved.values().any(|s| s.identity.ssh_port == p.port)
+                && !drafts
+                    .iter()
+                    .any(|d| d.claims(server, p.port) || d.uses_ssh(server, p.port))
+        });
         Ok(Json(json!(report)))
     })
     .await
@@ -124,6 +157,7 @@ pub(super) async fn dependencies(
 ) -> Reply {
     let (guard, target) = app
         .exclusive(owner, move |ctl, token| {
+            change::ensure_clean(&ctl.db)?;
             if let Some(pro) = input.pro {
                 pro.check_packages(
                     ctl,

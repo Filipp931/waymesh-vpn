@@ -6,7 +6,7 @@ const {fixture,savedSetup,activateSetup}=require('./browser-fixture.cjs');
 
 const server='32.10.0.1',exitServer='32.10.0.2',port=24465;
 const fingerprint='SHA256:'+'A'.repeat(43),method='2022-blake3-aes-256-gcm';
-const base={server,port,ssh_port:22,fingerprint,method,device:false,role:'direct',status:'ready'};
+const base={server,port,ssh_port:22,fingerprint,method,device:false,role:'direct',status:'ready',change_pending:null};
 const saved=overrides=>({...base,id:crypto.randomUUID(),...overrides});
 const socket=(port,state='free',firewall='unknown')=>({port,state,firewall});
 const scan=(ports,fields={})=>({
@@ -19,7 +19,7 @@ const preview=async(p,name)=>{
 };
 async function open(t,ru,overrides,post){
  const state={relay_available:true,worker_available:true,busy:false,active_id:null,
-  connection:'disconnected',installations:[],drafts:[],error:null,...overrides};
+  connection:'disconnected',installations:[],trial_pending:[],drafts:[],error:null,...overrides};
  const calls=[],secret=crypto.randomUUID();
  const page=await fixture(t,async p=>{
   await p.route(/\/api\/vps(?:\/.*)?$/,async route=>{
@@ -128,6 +128,7 @@ for(const ru of [false,true]){
    return {ok:true};
   });
   await find('[name=server]').fill(server);
+  await click('vpn-mode','manual');
   await submit();await inspect();
   await until('iproute2, util-linux');
   assert.match(await find('#vpn-inspection').textContent(),/ss, flock/);
@@ -157,8 +158,8 @@ for(const ru of [false,true]){
  });
 
  test(language+' · dedicated B, single A, saved retry, restricted actions and ordered removal',async t=>{
-  const exit=saved({server:exitServer,role:'exit',source:server,status:'waiting'});
-  const entry=saved({role:'entry',exit_id:exit.id,device:!ru});
+  const exit=saved({server:exitServer,role:'exit',source:server,status:'waiting',generation:1});
+  const entry=saved({role:'entry',exit_id:exit.id,device:!ru,generation:3});
   const direct=saved({server:'32.10.0.3'});
   let retry=false;
   const {p,find,click,inspect,verify,submit,until,text,fits,calls,errors,state}=await open(t,ru,{},(name,input,state)=>{
@@ -196,10 +197,14 @@ for(const ru of [false,true]){
    assert.equal(name,'remove');
    if(ru){
     assert.equal(input.id,exit.id);
+    assert.equal(input.expected_generation,exit.generation);
     assert.equal(input.emergency_entry_id,entry.id);
+    assert.equal(input.emergency_entry_generation,entry.generation);
     entry.status='blocked';
    }else{
     assert.equal(input.id,entry.id);
+    assert.equal(input.expected_generation,entry.generation);
+    assert.equal(input.emergency_entry_generation,undefined);
     assert.ok(!input.emergency_entry_id);
     exit.status='retired';
    }
@@ -344,6 +349,7 @@ test('a concurrent installation invalidates checked ports before submission',asy
   return scan(input.ports);
  });
  await find('[name=server]').fill(server);
+ await click('vpn-mode','manual');
  await submit();await inspect();
  await until('Install & connect');
  state.installations=[saved({device:true})];

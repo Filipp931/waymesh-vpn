@@ -242,11 +242,13 @@ impl Plan {
                     "Use a unique port between 1024 and 65535, separate from SSH.",
                 );
             }
-            if c.method().is_none() {
+            if c.method()
+                .is_none_or(|method| method == Method::VlessTls && c.role != "direct")
+            {
                 errors.add(
                     format!("{path}.method"),
                     "method",
-                    "Select a supported Shadowsocks 2022 method.",
+                    "Choose Shadowsocks 2022 or, for a direct desktop channel, VLESS TLS.",
                 );
             }
             if c.role == "entry" {

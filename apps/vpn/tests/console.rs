@@ -439,6 +439,17 @@ fn rejects_weak_setup_and_untrusted_origins() {
         local.call(&format!("/api/georu/{action}"), Some(json!({})), 401);
     }
     local.call("/api/vps/batch", Some(json!({})), 401);
+    for action in [
+        "trial-options",
+        "trial",
+        "trial-cleanup",
+        "change",
+        "reconcile",
+    ] {
+        let path = format!("/api/vps/{action}");
+        local.call(&path, Some(json!({})), 401);
+        guest.call(&path, Some(json!({})), 404);
+    }
     local.call("/api/vps/forget-plan", Some(json!({})), 401);
     for action in ["preflight", "dependencies", "save-plan"] {
         local.call(&format!("/api/vps/{action}"), Some(json!({})), 401);
@@ -526,6 +537,8 @@ fn enrollment_is_group_scoped_and_proofs_are_one_use() {
         "preflight",
         "dependencies",
         "install",
+        "change",
+        "reconcile",
         "batch",
         "forget-plan",
         "connect",
@@ -576,6 +589,18 @@ fn enrollment_is_group_scoped_and_proofs_are_one_use() {
     assert!(!malformed.body.contains(&password));
     assert_eq!(vps["installations"], json!([]));
     assert_eq!(vps["drafts"], json!([]));
+    assert_eq!(vps["trial_pending"], json!([]));
+    for action in [
+        "trial-options",
+        "trial",
+        "trial-cleanup",
+        "change",
+        "reconcile",
+    ] {
+        let path = format!("/api/vps/{action}");
+        let rejected = local.call(&path, Some(json!({"server": password})), 400);
+        assert!(!rejected.to_string().contains(&password));
+    }
     let plan = json!({
         "server":"192.0.2.17", "ssh_port":22, "fingerprint":format!("SHA256:{}", "A".repeat(43)),
         "channels":[{"port":18000,"method":"2022-blake3-aes-256-gcm"}],

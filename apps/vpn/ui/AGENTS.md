@@ -1,6 +1,8 @@
 # Embedded console
 
-- Keep runtime assets local. The server embeds index.html with invite.js, outage.js, geo.js, vps.js, pro.js and pro-deploy.js at their flow markers before adding a CSP nonce.
+- Keep runtime assets local. The server embeds index.html with invite.js, outage.js, geo.js, channel-lab.js, vps.js, pro.js and pro-deploy.js at their flow markers before adding a CSP nonce.
+- Reuse channel-lab.js for both direct-channel tables and the pinned edit, recovery and cleanup dialogs. Track measurements only in memory. Invalidate changed rows, require both cleanup flags before each next test and stop on loss of status, cancellation or page exit. Show pending work even after a restart. Follow [trial recovery](../TRIALS.md) and [channel editing](../CHANNEL-EDIT.md).
+- Keep VLESS TLS on direct desktop channels. Include vless_ports in all corresponding inventories, label XUDP and keep an owner-supplied UUIDv4 write-only. Clear all secret fields before detaching dialogs. Never persist an SSH login or UUID.
 - Pro requires the same owner login as VPN. Save only public draft fields with the version read from the owner API. Never silently replace edits from another tab. A saved board or a local review does not prove access or start a deployment. Require a fresh valid review for the saved version, separate explicit Connect, and clear credentials when leaving the dialog. Domain previews and extra services never trigger actions.
 - Keep GeoRU previews separate from the live tunnel. Only the owner loopback API receives numeric IPs in POST bodies. Mock registry updates and automatic mode changes in browser tests.
 - The outage demo uses its own synthetic policy. Model receipt, activation and eligibility separately. Never send demo actions to Access, policy storage, VPS or worker APIs.

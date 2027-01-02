@@ -6,12 +6,12 @@ const {fixture}=require('./browser-fixture.cjs');
 
 const methods=['2022-blake3-aes-256-gcm','2022-blake3-aes-128-gcm','2022-blake3-chacha20-poly1305'];
 const channel=i=>({
- id:crypto.randomUUID(),device:false,status:'ready',ssh_port:22,
+ id:crypto.randomUUID(),device:false,status:'ready',ssh_port:22,change_pending:null,
  server:i<2?'198.51.100.10':'203.0.113.20',port:24465+i,method:methods[i%3],
  probe_ms:44+i,probed_at:1798808400
 });
 const idle={connection:'disconnected',active_id:null,pool:null,busy:false,error:null};
-const stateFor=installations=>({...idle,worker_available:true,relay_available:true,installations});
+const stateFor=installations=>({...idle,worker_available:true,relay_available:true,installations,trial_pending:[]});
 const starting=(ids,mode)=>({
  active_id:ids[0],connection:'connecting',busy:true,
  pool:{mode,channels:ids.map(id=>({id,healthy:null})),active_id:null,latency_ms:null,checked_at:null,switches:0,history:[]}

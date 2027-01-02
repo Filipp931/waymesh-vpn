@@ -6,6 +6,20 @@ use tokio::sync::oneshot;
 
 mod chain;
 mod resume;
+mod vless;
+
+pub(super) trait TestEndpoint {
+    fn ss(&self) -> &waymesh_link::Endpoint;
+}
+
+impl TestEndpoint for Endpoint {
+    fn ss(&self) -> &waymesh_link::Endpoint {
+        let Self::Shadowsocks(endpoint) = self else {
+            panic!("expected Shadowsocks")
+        };
+        endpoint
+    }
+}
 
 impl Vault {
     fn prepare(
@@ -13,9 +27,9 @@ impl Vault {
         db: &mut rusqlite::Connection,
         token: &str,
         identity: Identity,
-    ) -> waymesh_access::Result<(Uuid, Endpoint)> {
+    ) -> waymesh_access::Result<(Uuid, waymesh_link::Endpoint)> {
         self.reserve(db, token, identity)
-            .map(|(id, plan)| (id, plan.endpoint))
+            .map(|(id, plan)| (id, plan.endpoint.ss().clone()))
     }
 }
 
@@ -50,7 +64,7 @@ fn channels(n: u16) -> Batch {
     batch.channels = (0..n)
         .map(|i| Channel {
             port: 18000 + i,
-            method: Method::ALL[usize::from(i) % Method::ALL.len()],
+            method: Method::SS[usize::from(i) % Method::SS.len()],
         })
         .collect();
     batch
@@ -139,7 +153,10 @@ fn validate_whole_desktop_batch_before_network_or_storage() {
         "fingerprint":request().fingerprint,"password":request().password,"device":false
     }))
     .unwrap();
-    assert_eq!(legacy.method, Method::Aes256Gcm);
+    assert_eq!(
+        legacy.method,
+        Method::Shadowsocks(waymesh_link::Method::Aes256Gcm)
+    );
 }
 
 #[test]
@@ -214,7 +231,7 @@ async fn only_rollback_new_services_after_failed_probe() {
             .is_none()
         );
         assert_eq!(count, 0);
-        let reason = verify(status, Err(waymesh_link::Error::Udp), || async {
+        let reason = verify(status, Err(waymesh_link::Error::Udp.into()), || async {
             count += 1;
             Ok(())
         })
@@ -226,7 +243,7 @@ async fn only_rollback_new_services_after_failed_probe() {
     }
     let reason = verify(
         InstallStatus::Created,
-        Err(waymesh_link::Error::Tcp),
+        Err(waymesh_link::Error::Tcp.into()),
         || async { Err(waymesh_provision::Error::Cleanup) },
     )
     .await;
@@ -240,7 +257,7 @@ async fn deployment_retries_one_complete_check_before_rollback() {
     use waymesh_link::Error::{Config, Random, Tcp, Timeout, Udp};
 
     for transient in [Tcp, Udp, Timeout] {
-        let mut attempts = [Err(transient), Ok(())].into_iter().enumerate();
+        let mut attempts = [Err(transient.into()), Ok(())].into_iter().enumerate();
         let mut waited = None;
         let outcome = verify_installation(
             InstallStatus::Created,
@@ -274,7 +291,7 @@ async fn deployment_retries_one_complete_check_before_rollback() {
         let outcome = verify_installation(
             status,
             false,
-            || ready((Err(attempts.next().unwrap()), None)),
+            || ready((Err(attempts.next().unwrap().into()), None)),
             |_| ready(()),
             || async {
                 removed = true;
@@ -290,7 +307,7 @@ async fn deployment_retries_one_complete_check_before_rollback() {
         let outcome = verify_installation(
             InstallStatus::Unchanged,
             false,
-            || ready((Err(error.take().unwrap()), None)),
+            || ready((Err(error.take().unwrap().into()), None)),
             |_| async { panic!("non-network error retried") },
             || async { panic!("existing service removed") },
         )
@@ -309,7 +326,7 @@ async fn losing_the_request_does_not_cancel_rollback() {
         release.await.unwrap();
         verify(
             InstallStatus::Created,
-            Err(waymesh_link::Error::Timeout),
+            Err(waymesh_link::Error::Timeout.into()),
             || async move {
                 removed.send(()).unwrap();
                 Ok(())
@@ -369,10 +386,10 @@ async fn lost_install_reply_stops_the_batch_and_requires_a_pinned_retry() {
         target,
         Some(Instant::now() + Duration::from_secs(300)),
         None,
-        async |_, _, plan| match plan.endpoint.port {
+        async |_, _, plan| match plan.endpoint.address().port() {
             18000 => Deployment::installed(),
             18001 => {
-                key = Some(plan.endpoint.key.clone());
+                key = Some(plan.endpoint.ss().key.clone());
                 Deployment::refused(waymesh_provision::Error::Remote)
             }
             _ => panic!("batch continued after an ambiguous reply"),
@@ -433,6 +450,8 @@ async fn removal_survives_lost_replies_and_interruption_without_authorizing_expo
     let app = App::new(ctl, None);
     let wrong = Remove {
         id,
+        expected_generation: None,
+        emergency_entry_generation: None,
         emergency_entry_id: None,
         fingerprint: format!("SHA256:{}", STANDARD_NO_PAD.encode([43; 32])),
         password: request().password,
@@ -531,7 +550,7 @@ async fn removal_survives_lost_replies_and_interruption_without_authorizing_expo
         .vault
         .endpoint(secret.expose_secret(), &pending)
         .unwrap();
-    assert!(saved.key.expose_secret() == endpoint.key.expose_secret());
+    assert!(saved.ss().key.expose_secret() == endpoint.key.expose_secret());
     let app = App::new(ctl, None);
     assert!(remove_relay(&app, id, None, async { Ok(()) }).await.is_ok());
     assert!(
@@ -564,7 +583,7 @@ async fn partial_success_retries_and_login_failure_are_scoped_to_each_port() {
         deadline,
         None,
         async |_, id, plan| {
-            let endpoint = &plan.endpoint;
+            let endpoint = plan.endpoint.ss();
             // Every remote action must have a durable pending identity first.
             let saved = app
                 .complete(move |ctl| store::get(&ctl.db, id))
@@ -572,12 +591,12 @@ async fn partial_success_retries_and_login_failure_are_scoped_to_each_port() {
                 .ok()
                 .unwrap();
             assert_eq!(saved.status, "pending");
-            assert_eq!(saved.identity.method, endpoint.method);
+            assert_eq!(saved.identity.method, Method::Shadowsocks(endpoint.method));
             assert_eq!(saved.identity.port, endpoint.port);
             calls.push(endpoint.port);
             keys.push(endpoint.key.clone());
             let probe = if endpoint.port == 18001 {
-                Err(waymesh_link::Error::Udp)
+                Err(waymesh_link::Error::Udp.into())
             } else {
                 Ok(())
             };
@@ -600,14 +619,14 @@ async fn partial_success_retries_and_login_failure_are_scoped_to_each_port() {
     assert!(!result.to_string().contains(&credential));
     for (index, key) in keys.iter().enumerate() {
         assert!(!result.to_string().contains(key.expose_secret()));
-        assert_eq!(rows[index]["method"], json!(Method::ALL[index]));
+        assert_eq!(rows[index]["method"], json!(Method::SS[index]));
         for earlier in &keys[..index] {
             assert!(key.expose_secret() != earlier.expose_secret());
         }
     }
     let (mut retry, target) = channels(3).split(true).ok().unwrap();
     let conflict = retry.last_mut().unwrap();
-    conflict.method = Method::Aes256Gcm;
+    conflict.method = Method::Shadowsocks(waymesh_link::Method::Aes256Gcm);
     retry[0].port = 19000;
     let token = secret.clone();
     assert!(
@@ -635,7 +654,7 @@ async fn partial_success_retries_and_login_failure_are_scoped_to_each_port() {
         None,
         async |_, _, plan| {
             attempts += 1;
-            assert!(plan.endpoint.key.expose_secret() == keys[1].expose_secret());
+            assert!(plan.endpoint.ss().key.expose_secret() == keys[1].expose_secret());
             Deployment::refused(waymesh_provision::Error::Login)
         },
     )
@@ -658,7 +677,7 @@ async fn partial_success_retries_and_login_failure_are_scoped_to_each_port() {
     assert_eq!(after["installations"].as_array().unwrap().len(), 3);
     let mut single = request();
     single.port += 1;
-    single.method = Method::Aes128Gcm;
+    single.method = Method::Shadowsocks(waymesh_link::Method::Aes128Gcm);
     let (plan, target) = Batch::from(single).split(false).ok().unwrap();
     let reply = run_channels(
         &app,
@@ -668,7 +687,7 @@ async fn partial_success_retries_and_login_failure_are_scoped_to_each_port() {
         None,
         None,
         async |_, _, plan| {
-            assert!(plan.endpoint.key.expose_secret() == keys[1].expose_secret());
+            assert!(plan.endpoint.ss().key.expose_secret() == keys[1].expose_secret());
             verify(InstallStatus::Unchanged, Ok(()), || async {
                 panic!("unexpected rollback")
             })
@@ -758,7 +777,7 @@ async fn only_ready_device_profiles_export_and_v1_wire_format_is_unchanged() {
     let mut ctl = Control::open(path).unwrap();
     let secret = login(&mut ctl, &password);
     let mut profiles = vec![];
-    for (index, method) in Method::ALL.into_iter().enumerate() {
+    for (index, method) in Method::SS.into_iter().enumerate() {
         let mut input = request();
         input.port += index as u16;
         input.device = true;
@@ -782,7 +801,7 @@ async fn only_ready_device_profiles_export_and_v1_wire_format_is_unchanged() {
             .0;
         assert!(profile["key"] == endpoint.key.expose_secret());
         assert_eq!(profile["port"], endpoint.port);
-        if endpoint.method == Method::Aes256Gcm {
+        if endpoint.method == waymesh_link::Method::Aes256Gcm {
             assert_eq!(profile["format"], "waymesh-client/v1");
             assert!(profile.get("method").is_none());
             assert_eq!(profile.as_object().unwrap().len(), 4);
@@ -852,9 +871,9 @@ fn owner_and_device_keys_are_independent_durable_and_bound_to_their_roles() {
     assert!(ready(&control, token, id, true).is_err());
 
     let mut forged = store::get(&control.db, id).unwrap();
-    forged.identity.method = Method::ChaCha20Poly1305;
+    forged.identity.method = Method::Shadowsocks(waymesh_link::Method::ChaCha20Poly1305);
     assert!(control.vault.endpoint(token, &forged).is_err());
-    forged.identity.method = Method::Aes256Gcm;
+    forged.identity.method = Method::Shadowsocks(waymesh_link::Method::Aes256Gcm);
     forged.identity.device = true;
     assert!(control.vault.endpoint(token, &forged).is_err());
     let mut device = owner.clone();
@@ -873,7 +892,7 @@ fn owner_and_device_keys_are_independent_durable_and_bound_to_their_roles() {
             .is_err()
     );
     device.port += 1;
-    device.method = Method::ChaCha20Poly1305;
+    device.method = Method::Shadowsocks(waymesh_link::Method::ChaCha20Poly1305);
     let (device_id, device_endpoint) = control
         .vault
         .prepare(&mut control.db, token, device)
@@ -917,8 +936,11 @@ fn owner_and_device_keys_are_independent_durable_and_bound_to_their_roles() {
     let restored_key = ready(&control, secret.expose_secret(), device_id, true)
         .ok()
         .unwrap();
-    assert!(restored_key.key.expose_secret() == device_endpoint.key.expose_secret());
-    assert_eq!(restored_key.method, Method::ChaCha20Poly1305);
+    assert!(restored_key.ss().key.expose_secret() == device_endpoint.key.expose_secret());
+    assert_eq!(
+        restored_key.ss().method,
+        waymesh_link::Method::ChaCha20Poly1305
+    );
     store::begin_removal(&mut control.db, device_id, None).unwrap();
     store::finish_removal(&mut control.db, device_id, None).unwrap();
     assert!(store::get(&control.db, device_id).is_err());
@@ -959,7 +981,7 @@ async fn probes_cannot_confirm_deployment_or_clear_legacy_cleanup_warnings() {
         .unwrap();
     let failed = verify(
         InstallStatus::Created,
-        Err(waymesh_link::Error::Udp),
+        Err(waymesh_link::Error::Udp.into()),
         || async { Err(waymesh_provision::Error::Cleanup) },
     )
     .await;
@@ -1035,7 +1057,7 @@ async fn pool_resolves_only_ready_confirmed_desktop_installations_in_request_ord
     for offset in 0..=MAX_ENDPOINTS {
         let mut input = request();
         input.port += offset as u16;
-        input.method = Method::ALL[offset % 3];
+        input.method = Method::SS[offset % 3];
         input.device = offset == MAX_ENDPOINTS;
         let (identity, _) = input.split().ok().unwrap();
         let (id, endpoint) = ctl.vault.prepare(&mut ctl.db, token, identity).unwrap();
@@ -1061,8 +1083,9 @@ async fn pool_resolves_only_ready_confirmed_desktop_installations_in_request_ord
     ids.reverse();
     let resolved = resolve_pool(&ctl, token, &ids).ok().unwrap();
     for (index, endpoint) in resolved.iter().rev().enumerate() {
+        let endpoint = endpoint.ss();
         assert_eq!(endpoint.port, request().port + index as u16);
-        assert_eq!(endpoint.method, Method::ALL[index % 3]);
+        assert_eq!(Method::Shadowsocks(endpoint.method), Method::SS[index % 3]);
         assert!(endpoint.key.expose_secret() == keys[index].expose_secret());
     }
     let last = ids[MAX_ENDPOINTS - 1];
@@ -1171,7 +1194,7 @@ async fn active_tunnel_blocks_discovery_and_preserves_every_saved_probe_result()
     for offset in 0..3 {
         let mut input = request();
         input.port += offset;
-        input.method = Method::ALL[usize::from(offset)];
+        input.method = Method::SS[usize::from(offset)];
         input.device = offset != 0;
         if offset == 2 {
             input.server = Ipv4Addr::new(203, 0, 113, 15);
@@ -1263,6 +1286,8 @@ async fn active_tunnel_blocks_discovery_and_preserves_every_saved_probe_result()
         owner().await,
         Json(Remove {
             id: active,
+            expected_generation: Some(1),
+            emergency_entry_generation: None,
             emergency_entry_id: None,
             fingerprint: request().fingerprint,
             password: request().password,

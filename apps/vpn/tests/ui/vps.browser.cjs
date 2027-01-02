@@ -5,10 +5,10 @@ const {readFile}=require('node:fs/promises');
 const {fixture,savedSetup,activateSetup}=require('./browser-fixture.cjs');
 
 const fingerprint='SHA256:'+'A'.repeat(43),server='198.51.100.10';
-const saved={server,port:24465,ssh_port:22,fingerprint,device:false,status:'ready',id:crypto.randomUUID()};
+const saved={server,port:24465,ssh_port:22,fingerprint,device:false,status:'ready',id:crypto.randomUUID(),change_pending:null};
 const vpn=(overrides={})=>({
  relay_available:true,worker_available:true,busy:false,active_id:null,
- connection:'disconnected',installations:[],error:null,...overrides
+ connection:'disconnected',installations:[],trial_pending:[],error:null,...overrides
 });
 async function open(t,state,post){
  const calls=[];
@@ -68,6 +68,7 @@ test('fingerprint confirmation precedes credentials, then install and wait for a
   return {ok:true};
  });
  await until('Connect your VPS');
+ await click('vpn-mode','manual');
  await until('Private and shared (CGNAT) addresses are unsupported.');
  await find('[name=server]').fill(server);
  await submit();
@@ -175,6 +176,7 @@ test('separate device port, explicit downloads only, no desktop key export',asyn
  });
  await click('vpn-add');
  assert.equal(await find('[name=port]').inputValue(),'24466');
+ await click('vpn-mode','manual');
  await submit();
  await until(fingerprint);
  await submit();
@@ -528,19 +530,41 @@ test('lost batch reply preserves saved channels without reconnecting or leaking 
  assert.deepEqual(errors,[]);
 });
 
+test('a same-port rotation invalidates the open removal before submission',async t=>{
+ const record={...saved,generation:2};
+ const state=vpn({installations:[record]});
+ const {find,click,submit,until,calls,errors}=await open(t,state,name=>{
+  assert.equal(name,'discover');
+  return {fingerprint};
+ });
+ await click('vpn-remove');
+ await until(fingerprint);
+ await submit();
+ await find('#vps-secret').fill(crypto.randomUUID());
+ await find('input[type=checkbox]').check();
+ record.generation++;
+ await click('vpn-refresh');
+ await until('Server state changed. Review saved channels before retrying.');
+ assert.equal(await find('#vps-secret').count(),0);
+ assert.deepEqual(calls,['discover']);
+ assert.deepEqual(errors,[]);
+});
+
 test('an unconfirmed removal only offers a fresh pinned removal, never a reinstall',async t=>{
- const record={...saved,device:true};
+ const record={...saved,device:true,generation:7};
  const state=vpn({installations:[record]});
  const first=crypto.randomUUID(),fresh=crypto.randomUUID();
  const {p,find,click,submit,until,calls,errors}=await open(t,state,(name,input)=>{
   if(name==='discover')return {fingerprint};
   assert.equal(name,'remove');
   assert.ok(input.password===fresh&&input.id===record.id&&input.fingerprint===fingerprint);
+  assert.equal(input.expected_generation,record.generation);
   state.installations=[];
   return {ok:true};
  });
  await p.route(/\/api\/vps\/remove$/,route=>{
   assert.ok(route.request().postDataJSON().password===first);
+  assert.equal(route.request().postDataJSON().expected_generation,record.generation);
   Object.assign(record,{status:'failed',removal_pending:true,error:'Retry Remove.'});
   return route.fulfill({contentType:'application/json',body:'{"ok":'});
  },{times:1});

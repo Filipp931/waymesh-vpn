@@ -1,0 +1,451 @@
+// Synthetic SSH, VPS and worker only. Exercise the embedded UI under its real CSP.
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const {join}=require('node:path');
+const {fixture,savedSetup,activateSetup}=require('./browser-fixture.cjs');
+const server='32.10.0.1',port=24465,ssh_port=22,fingerprint='SHA256:'+'A'.repeat(43);
+const methods=['2022-blake3-aes-256-gcm','2022-blake3-aes-128-gcm','2022-blake3-chacha20-poly1305','vless-tls'];
+const record=fields=>({server,port,ssh_port,fingerprint,method:methods[0],id:crypto.randomUUID(),
+ role:'direct',status:'ready',generation:1,device:false,changeable:true,change_pending:null,...fields});
+const socket=port=>({port,state:'free',firewall:'unknown'});
+const scan=ports=>({os:'debian',x86_64:true,systemd:true,root:true,space:true,paths:true,busy:false,
+ apt:true,indexes:true,missing:[],packages:[],suggested:ports.includes(20000)?[]:[socket(20000)],ports:ports.map(socket)});
+const result=(input,overrides={})=>({cleanup_confirmed:true,results:[{id:crypto.randomUUID(),
+ ...input.channels[input.index],tcp_ms:45-input.index,udp_ms:48-input.index,median_ms:49-input.index,
+ cleanup_confirmed:true,...overrides}]});
+async function open(t,fields,respond){
+ const state={relay_available:true,worker_available:true,busy:false,active_id:null,trial_pending:[],
+  connection:'disconnected',installations:[],drafts:[],...fields};
+ const calls=[],secret=crypto.randomUUID(),uuid=crypto.randomUUID();
+ const page=await fixture(t,async p=>{
+  await p.route(/\/api\/vps(?:\/.*)?$/,async route=>{
+   const request=route.request(),url=new URL(request.url());
+   assert.ok(request.headers().authorization?.startsWith('Bearer '));
+   assert.ok(!url.search&&!request.url().includes(secret)&&!request.url().includes(uuid));
+   if(url.pathname==='/api/vps')return route.fulfill({json:state});
+   const name=url.pathname.split('/').at(-1),input=request.postDataJSON();
+   calls.push(name);
+   if(name==='discover'){
+    assert.deepEqual(input,{server,ssh_port});
+    return route.fulfill({json:{fingerprint}});
+   }
+   if(name==='save-plan')return route.fulfill({json:savedSetup(state,input)});
+   if(['install','batch'].includes(name))activateSetup(state,input);
+   if(name!=='connect'){
+    assert.equal(input.fingerprint,fingerprint);
+    assert.ok(input.password===secret&&!input.private_key||input.private_key===secret&&!input.password);
+   }
+   if(name==='preflight'){
+    const channels=state.drafts[0].channels;
+    assert.deepEqual(input.ports,channels.map(c=>c.port));
+    assert.deepEqual(input.vless_ports??[],channels.filter(c=>c.method===methods[3]).map(c=>c.port));
+    return route.fulfill({json:scan(input.ports)});
+   }
+   const data=await respond(name,input,state,uuid);
+   if(data==='timeout')return route.abort('timedout');
+   if(!data)return route.abort();
+   return route.fulfill({json:data,status:data.error?502:200});
+  });
+ });
+ const {find,p,submit,until}=page;
+ const inspect=async()=>{
+  await find('[name=server]').fill(server);
+  await submit();await until(fingerprint);
+  assert.equal(await find('#vps-secret').count(),0);
+  await submit();await find('#vps-secret').fill(secret);
+  await submit();await find('#vpn-inspection').waitFor();
+ };
+ const confirm=async()=>{
+  await until(fingerprint);
+  assert.equal(await find('[data-lab-secret]').count(),0);
+  await submit();
+  const field=find('[data-lab-secret][name=password]');
+  assert.equal(await field.inputValue(),'');
+  await field.fill(secret);
+ };
+ const privateState=async()=>{
+  const text=await p.content();
+  assert.ok(!text.includes(secret)&&!text.includes(uuid));
+  assert.ok(await p.evaluate(()=>!localStorage.length&&!sessionStorage.length&&
+   ![...document.querySelectorAll('[data-lab-secret]')].some(field=>!!field.value)));
+ };
+ const preview=async name=>{
+  const dir=process.env.WAYMESH_SHOT||process.env.WAYMESH_LAB_PREVIEW;
+  if(dir)await p.screenshot({fullPage:true,path:join(dir,name+'.png')});
+ };
+ return {...page,inspect,confirm,privateState,preview,secret,uuid,state,calls};
+}
+
+test('Auto ranks three SS ciphers and VLESS on the same port, then replaces and rechecks the approved plan',async t=>{
+ let original;
+ const {find,p,click,calls,inspect,submit,until,fits,errors,privateState,preview}=await open(t,{},(name,input,state)=>{
+  if(name==='trial'){
+   original??=state.drafts[0].id;
+   assert.equal(original,input.setup_id);
+   assert.deepEqual(input.channels,methods.map(method=>({port,method})));
+   return result(input,input.index===1?{udp_ms:null,median_ms:null}:{});
+  }
+  if(name==='install'){
+   assert.notEqual(input.setup_id,original);
+   assert.equal(input.method,methods[3]);
+   assert.equal(input.port,port);
+   state.installations=[record({method:methods[3]})];
+   return {id:state.installations[0].id};
+  }
+  assert.equal(name,'connect');
+  assert.equal(input.id,state.installations[0].id);
+  return {ok:true};
+ });
+ assert.equal(await find('[data-value=simple]').getAttribute('aria-pressed'),'true');
+ await inspect();
+ await until('Test channels');
+ await until('Ready for trials');
+ assert.deepEqual(calls,['discover','save-plan','preflight']);
+ await submit();
+ await until('Install & connect');
+ await until('Fastest verified option');
+ await preview('auto-selection');
+ await click('vpn-lab-details');
+ assert.equal(await find('[data-lab-row]').count(),4);
+ assert.equal(await find('[data-lab-row="3"] [data-lab=use]').inputValue(),'primary');
+ assert.match(await find('[data-lab-row="1"]').textContent(),/Incomplete/);
+ assert.match(await find('[data-lab-row="3"]').textContent(),/XUDP 45 ms/);
+ assert.deepEqual(calls.slice(3),Array(4).fill('trial'));
+ await privateState();
+ await click('language');await click('theme');await preview('channel-lab');
+ await p.setViewportSize({width:360,height:800});await fits();
+ await preview('channel-lab-mobile');
+ await click('language');await submit();
+ await until('TCP and XUDP verified');
+ assert.deepEqual(calls.slice(7),['save-plan','preflight','install','connect']);
+ assert.deepEqual(errors,[]);
+});
+
+test('Manual comparison invalidates changed measurements, ranks ties, excludes rows and saves ordered backups',async t=>{
+ let round=0;
+ const {find,click,calls,inspect,submit,until,errors}=await open(t,{},(name,input,state)=>{
+  if(name==='trial'){
+   if(!input.index)round++;
+   return result(input,{median_ms:60,tcp_ms:55,udp_ms:round===1?55:57-input.index});
+  }
+  assert.equal(name,'batch');
+  assert.deepEqual(input.channels,[{port:20000,method:methods[3]},{port,method:methods[0]}]);
+  state.installations=input.channels.map(record);
+  return {results:state.installations};
+ });
+ await click('vpn-mode','manual');await inspect();await click('vpn-open-lab');
+ assert.equal(await find('form[data-vps] .primary').count(),0);
+ await click('vpn-trial');
+ await until('Install & connect');
+ const row=i=>find('[data-lab-row="'+i+'"]');
+ assert.equal(await row(0).locator('[data-lab=use]').inputValue(),'primary');
+ await row(0).locator('[data-lab=port]').fill('20000');
+ assert.doesNotMatch(await row(0).textContent(),/55 ms/);
+ assert.ok(await row(0).locator('[data-lab=use]').inputValue()==='');
+ await row(0).locator('[data-lab=port]').fill(String(port));
+ await row(0).locator('[data-lab=use]').selectOption('primary');
+ assert.equal(await find('form .primary').count(),0);
+ await row(1).locator('[data-lab=test]').uncheck();
+ await row(2).locator('[data-lab=remove]').click();
+ await find('[data-lab=add]').click();
+ await row(3).locator('[data-lab=test]').uncheck();
+ await row(2).locator('[data-lab=port]').fill('20000');
+ await click('vpn-trial');
+ await until('Install & verify');
+ assert.equal(await row(2).locator('[data-lab=use]').inputValue(),'primary');
+ assert.equal(await row(0).locator('[data-lab=use]').inputValue(),'backup');
+ assert.ok(!await find('[name=connectFirst]').isChecked());
+ await submit();await until('Verified 2 / 2');
+ assert.equal(await find('[data-member]').count(),2);
+ assert.equal(await find('[data-value=priority]').getAttribute('aria-pressed'),'true');
+ assert.deepEqual(calls.slice(3),[...Array(6).fill('trial'),'save-plan','preflight','batch']);
+ assert.deepEqual(errors,[]);
+});
+
+test('An uncertain trial stops the sequence and recovery survives a reload without a plan or payload',async t=>{
+ const id=crypto.randomUUID();
+ const {p,find,click,calls,inspect,submit,confirm,privateState,errors,preview,password,state,fits,until}=await open(t,{},(name,input,state)=>{
+  if(name==='trial'){
+   assert.equal(input.index,0);
+   state.trial_pending=[{id,server,ssh_port,fingerprint,port}];
+   return result(input,{cleanup_confirmed:false,id});
+  }
+  assert.equal(name,'trial-cleanup');
+  assert.equal(input.id,id);
+  assert.deepEqual(Object.keys(input).sort(),['fingerprint','id','password','server','ssh_port']);
+  state.trial_pending=[];
+  return {ok:true,cleanup_confirmed:true};
+ });
+ await inspect();await submit();
+ const retry=find('[data-action=vpn-cleanup]');
+ await retry.waitFor();
+ assert.equal(await find('form[data-vps]').count(),0);
+ assert.ok(await find('[data-action=vpn-resume]').isDisabled());
+ assert.deepEqual(calls,['discover','save-plan','preflight','trial']);
+ state.relay_available=false;state.drafts=[];
+ await p.reload();
+ await find('[name=password]').fill(password);await submit();await retry.waitFor({timeout:15000});
+ await click('language');await preview('cleanup');
+ await p.setViewportSize({width:360,height:800});await fits();
+ await retry.click();await confirm();await submit();
+ await until('Очистка подтверждена.');
+ await retry.waitFor({state:'detached'});
+ assert.deepEqual(calls.slice(4),['discover','trial-cleanup']);
+ await privateState();
+ assert.deepEqual(errors,[]);
+});
+
+test('Channel edit rotates write-only VLESS identity on its original port and reconciles a lost reply once',async t=>{
+ const installed=record({method:methods[3]}),change_id=crypto.randomUUID();
+ const {p,find,click,calls,submit,until,confirm,privateState,preview,errors,uuid,secret,fits}=await open(t,{installations:[installed]},(name,input,state,uuid)=>{
+  assert.equal(input.id,installed.id);assert.equal(input.expected_generation,1);
+  if(name==='change'){
+   assert.equal(input.vless_uuid,uuid);assert.equal(input.rotate_key,true);
+   assert.equal(input.new_port,port);assert.equal(input.method,methods[3]);
+   installed.change_pending={change_id,new_port:port,rotate_key:true,method:methods[3]};
+   installed.status='pending';
+   return null;
+  }
+  assert.equal(name,'reconcile');assert.equal(input.change_id,change_id);
+  assert.deepEqual(Object.keys(input).sort(),['change_id','expected_generation','fingerprint','id','password']);
+  Object.assign(installed,{generation:2,status:'ready',change_pending:null});
+  return {id:installed.id,generation:2,outcome:'committed',verified:true,profiles_invalidated:false};
+ });
+ await click('language');await click('vpn-change');await confirm();
+ await find('[name=rotate_key]').check();
+ await find('[name=password]').fill('');
+ await preview('change-channel');
+ await find('[name=vless_uuid]').fill(uuid);
+ await p.keyboard.press('Escape');
+ await privateState();
+ assert.deepEqual(calls,['discover']);
+ await click('language');await click('vpn-change');await confirm();
+ await find('[name=rotate_key]').check();
+ assert.equal(await find('[name=vless_uuid]').inputValue(),'');
+ await find('[name=vless_uuid]').fill('invalid');await submit();
+ await until('Enter a new random UUIDv4 with hyphens.');
+ await privateState();
+ await find('[name=vless_uuid]').fill(uuid);
+ await find('[name=password]').fill(secret);
+ await submit();
+ await until('Recover channel');
+ await privateState();
+ assert.ok(await find('[data-action=vpn-remove]').isDisabled());
+ assert.ok(await find('[data-action=vpn-probe]').isDisabled());
+ await p.setViewportSize({width:360,height:800});
+ await fits();await click('vpn-change');await confirm();
+ assert.equal(await find('[name=vless_uuid]').count(),0);
+ await fits();await submit();
+ await until('Changes saved. Channel verified.');
+ await privateState();
+ assert.deepEqual(calls,['discover','discover','change','discover','reconcile']);
+ assert.deepEqual(errors,[]);
+});
+
+test('A device compares SS only and requires explicit profile replacement and rotation when switching ciphers',async t=>{
+ const installed=record({device:true});
+ const {p,find,click,calls,inspect,submit,until,confirm,privateState,secret,errors}=await open(t,{},(name,input,state)=>{
+  if(name==='trial'){
+   assert.deepEqual(input.channels,methods.slice(0,3).map(method=>({port,method})));
+   return result(input,{median_ms:50+input.index});
+  }
+  if(name==='install'){
+   assert.equal(input.device,true);
+   state.installations=[installed];
+   return {id:installed.id};
+  }
+  assert.equal(name,'change');
+  assert.equal(input.method,methods[2]);assert.equal(input.new_port,24466);
+  assert.ok(input.acknowledge_profiles&&input.rotate_key);
+  assert.ok(!input.vless_uuid);
+  Object.assign(installed,{port:24466,method:methods[2],generation:2});
+  return {id:installed.id,generation:2,outcome:'committed',verified:true,profiles_invalidated:true};
+ });
+ await click('vpn-role','device');
+ await inspect();await submit();await until('Install & verify');
+ assert.equal(await find('[data-lab=protocol]').count(),0);
+ await submit();await click('vpn-change');await confirm();
+ assert.equal(await find('[name=protocol]').count(),0);
+ await find('[name=new_port]').fill('24466');
+ await find('[name=method]').selectOption(methods[2]);
+ assert.ok(await find('[name=rotate_key]').isDisabled());
+ assert.ok(await find('[name=rotate_key]').isChecked());
+ await submit();
+ assert.equal(calls.at(-1),'discover');
+ await find('[name=acknowledge_profiles]').check();
+ await find('[name=auth]').selectOption('private_key');
+ assert.equal(await find('[name=password]').inputValue(),'');
+ await find('[name=private_key]').fill(secret);
+ await submit();
+ await until('Changes saved. Channel verified. Replace all device profiles.');
+ await privateState();
+ assert.equal(calls.at(-1),'change');
+ assert.equal(await p.locator('[data-action=vpn-profile]').count(),1);
+ assert.deepEqual(errors,[]);
+});
+
+test('Stop waits for the current trial and never sends the next index or reuses the SSH secret',async t=>{
+ const running=Promise.withResolvers(),release=Promise.withResolvers();
+ const {find,click,calls,inspect,submit,until,privateState,errors}=await open(t,{},async(name,input)=>{
+  assert.equal(name,'trial');running.resolve();
+  await release.promise;
+  return result(input);
+ });
+ await inspect();
+ try{
+  await submit();await running.promise;
+  await click('vpn-stop');
+  assert.equal(await find('[data-action=vpn-trial]').count(),0);
+ }finally{release.resolve()}
+ await until('Check SSH fingerprint');
+ await privateState();
+ assert.deepEqual(calls,['discover','save-plan','preflight','trial']);
+ assert.deepEqual(errors,[]);
+});
+
+test('Leaving VPN stops dispatch immediately even when loading the Pro tab stalls',async t=>{
+ const started=Promise.withResolvers(),reply=Promise.withResolvers(),loading=Promise.withResolvers(),loaded=Promise.withResolvers();
+ const {p,find,click,calls,inspect,submit,privateState,errors}=await open(t,{},async(name,input)=>{
+  assert.equal(name,'trial');started.resolve();
+  await reply.promise;
+  return result(input);
+ });
+ await p.route('**/api/pro',async route=>{
+  loading.resolve();await loaded.promise;await route.continue();
+ });
+ try{
+  await inspect();await submit();await started.promise;
+  await click('pro');await loading.promise;
+  reply.resolve();
+  await find('.vpn .work').waitFor({state:'detached'});
+ }finally{reply.resolve();loaded.resolve()}
+ await find('.pro').waitFor();await click('vpn');
+ await find('[data-action=vpn-resume]').waitFor();
+ assert.deepEqual(calls,['discover','save-plan','preflight','trial']);
+ await privateState();assert.deepEqual(errors,[]);
+});
+
+test('Cleanup blocks only the affected VPS, including probes, profiles and pools. Missing status cannot reopen it',async t=>{
+ const waiting={id:crypto.randomUUID(),server,ssh_port,port:23000,fingerprint};
+ const pending=[waiting],another=record({server:'32.10.0.2'});
+ const {p,state,click,calls,find,until,errors}=await open(t,{trial_pending:pending,
+  installations:[record({}),record({port:24500,device:true}),another]},()=>assert.fail('Unexpected mutation'));
+ for(const action of ['connect','probe','profile','change','remove','another']){
+  const buttons=find('[data-relay] [data-action="vpn-'+action+'"]:enabled');
+  assert.deepEqual(await buttons.evaluateAll(nodes=>nodes.map(n=>n.dataset.value)),action==='profile'?[]:[another.id]);
+ }
+ assert.equal(await find('[data-action=vpn-all]').textContent(),'Check all (1)');
+ assert.equal(await find('#vpn-pool-add').count(),0);
+ delete state.trial_pending;
+ await click('vpn-refresh');await until('Status unavailable');
+ assert.equal(await find('[data-action=vpn-cleanup]').isDisabled(),true);
+ assert.equal(await find('[data-action=vpn-connect]:enabled').count(),0);
+ state.trial_pending=pending;
+ await click('vpn-refresh');await until('VPN disconnected');
+ await p.locator('[data-action=vpn-cleanup]:enabled').waitFor();
+ assert.deepEqual(calls,[]);assert.deepEqual(errors,[]);
+});
+
+test('Manual desktop can install VLESS without trials. Device setup never inherits VLESS',async t=>{
+ const {find,click,calls,inspect,submit,until,errors}=await open(t,{},(name,input,state)=>{
+  if(name==='install'){
+   assert.equal(input.method,methods[3]);assert.equal(input.device,false);
+   state.installations=[record({method:methods[3]})];
+   return {id:state.installations[0].id};
+  }
+  assert.equal(name,'connect');
+  return {ok:true};
+ });
+ await click('vpn-mode','manual');
+ await find('[name=protocol]').selectOption(methods[3]);
+ await click('vpn-role','device');
+ assert.equal(await find('[name=protocol]').count(),0);
+ assert.equal(await find('[name=deviceCipher] option').count(),3);
+ await click('vpn-role','pc');
+ assert.equal(await find('[name=protocol]').inputValue(),methods[3]);
+ await inspect();await until('TCP free');await until('Preliminary trials');
+ await submit();await until('TCP and XUDP verified');
+ assert.deepEqual(calls,['discover','save-plan','preflight','install','connect']);
+ assert.deepEqual(errors,[]);
+});
+
+test('Absent listener and failed exchanges never become a verified selection or an automatic install',async t=>{
+ const {find,click,inspect,submit,until,calls,privateState,errors}=await open(t,{},(name,input)=>{
+  assert.equal(name,'trial');
+  return result(input,{tcp_ms:null,udp_ms:null,median_ms:null});
+ });
+ await inspect();await submit();
+ await until('No channel passed both checks. Edit the candidates and try again.');
+ assert.equal(await find('[data-lab-row] .lab-result .error').count(),4);
+ assert.equal(await find('[data-lab-row][data-use=primary]').count(),0);
+ await find('[data-lab-row="0"] [data-lab=use]').selectOption('primary');
+ assert.equal(await find('form[data-vps] .primary').count(),0);
+ await click('vpn-cancel');await privateState();
+ assert.deepEqual(calls,['discover','save-plan','preflight',...Array(4).fill('trial')]);
+ assert.deepEqual(errors,[]);
+});
+
+test('Escaping an outstanding edit keeps controls locked through its lost response and fresh status',async t=>{
+ const started=Promise.withResolvers(),reply=Promise.withResolvers();
+ const item=record({}),change_id=crypto.randomUUID();
+ const {p,find,click,calls,submit,confirm,privateState,until,errors}=await open(t,{installations:[item]},async(name,input)=>{
+  assert.equal(name,'change');assert.equal(input.rotate_key,false);
+  assert.equal(input.new_port,26000);started.resolve();
+  await reply.promise;
+  item.change_pending={change_id,new_port:26000,method:item.method,rotate_key:false};
+  item.status='pending';
+  return null;
+ });
+ await click('vpn-change');await confirm();
+ await find('[name=protocol]').selectOption(methods[3]);
+ await find('[name=vless_uuid]').fill(crypto.randomUUID());
+ await find('[name=protocol]').selectOption(methods[0]);
+ assert.equal(await find('[name=rotate_key]').isChecked(),false);
+ assert.equal(await find('[name=vless_uuid]').inputValue(),'');
+ await find('[name=new_port]').fill('26000');
+ try{
+  await submit();await started.promise;
+  await p.keyboard.press('Escape');
+  await find('#modal').waitFor({state:'hidden'});
+  assert.equal(await find('[data-action=vpn-connect]').isDisabled(),true);
+  assert.equal(await find('[data-action=vpn-change]').isDisabled(),true);
+ }finally{reply.resolve()}
+ await until('Recover channel');
+ assert.equal(await find('[data-action=vpn-remove]').isDisabled(),true);
+ assert.deepEqual(calls,['discover','change']);await privateState();assert.deepEqual(errors,[]);
+});
+
+test('Trial timeout, an injected SSH error, an occupied port and an incomplete cleanup require fresh owner action',async t=>{
+ let attempt=0;
+ const {click,find,state,calls,inspect,submit,confirm,privateState,until,errors}=await open(t,{},(name,input,state)=>{
+  if(name==='trial'){
+   state.trial_pending=[{id:crypto.randomUUID(),server,ssh_port,port,fingerprint}];
+   return 'timeout';
+  }
+  assert.equal(name,'trial-cleanup');
+  assert.equal(input.id,state.trial_pending[0].id);
+  if(++attempt===1)return {error:'Injected remote failure '+input.password};
+  if(attempt===2)return {ok:true,cleanup_confirmed:false};
+  if(attempt<=4)return {error:'Cleanup unconfirmed. A listener still occupies the trial port. '+input.password};
+  state.trial_pending=[];
+  return {ok:true,cleanup_confirmed:true};
+ });
+ await inspect();await submit();
+ for(let i=0;i<5;i++){
+  await find('[data-action=vpn-cleanup]:enabled').waitFor();
+  assert.equal(await find('[data-action=vpn-resume]').isDisabled(),true);
+  await privateState();
+  await click('vpn-cleanup');await confirm();await submit();
+  if(i===2||i===3){
+   await until(i===2?'Cleanup unconfirmed. Another service may be listening on the port. Check the VPS before retrying.':
+    'Очистка не подтверждена. Порт может занимать другая служба. Проверьте VPS перед повтором.');
+   await privateState();
+   await click('language');
+  }
+ }
+ await until('Cleanup confirmed.');
+ assert.equal(await find('[data-action=vpn-resume]').isEnabled(),true);
+ assert.equal(state.trial_pending.length,0);
+ assert.deepEqual(calls,['discover','save-plan','preflight','trial',...Array(5).fill(['discover','trial-cleanup']).flat()]);
+ await privateState();assert.deepEqual(errors,[]);
+});

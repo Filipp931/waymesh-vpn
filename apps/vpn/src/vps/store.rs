@@ -2,6 +2,7 @@
 //! A login unlocks relay operations for that session until logout or restart.
 use std::{collections::HashMap, net::Ipv4Addr};
 
+use super::{Endpoint, Method, Relay};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
@@ -14,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use waymesh_access::{Error, Result, Session};
-use waymesh_link::{Endpoint, Method};
 use zeroize::Zeroizing;
 
 type Key = Zeroizing<[u8; 32]>;
@@ -82,7 +82,7 @@ pub(super) struct Identity {
 }
 
 fn legacy_method() -> Method {
-    Method::Aes256Gcm
+    Method::Shadowsocks(waymesh_link::Method::Aes256Gcm)
 }
 
 fn is_legacy(method: &Method) -> bool {
@@ -97,6 +97,7 @@ pub(super) struct Measurement {
 
 pub(super) struct Record {
     pub identity: Identity,
+    pub generation: u32,
     pub status: String,
     pub error: Option<String>,
     pub confirmed: bool,
@@ -107,10 +108,17 @@ pub(super) struct Record {
     removal_pending: bool,
     pub probe_ms: Option<u32>,
     pub probed_at: Option<i64>,
-    sealed: Vec<u8>,
+    pub(super) sealed: Vec<u8>,
 }
 
 impl Record {
+    pub fn changeable(&self) -> bool {
+        self.installed
+            && self.confirmed
+            && self.relay_matches == Some(true)
+            && !matches!(self.identity.role, Role::Exit { .. })
+    }
+
     fn matches(&self, entry: &Identity, saved: bool) -> bool {
         self.confirmed
             && self.status == "ready"
@@ -145,6 +153,10 @@ impl Record {
             }
         }
         data["method"] = serde_json::json!(self.identity.method);
+        data["generation"] = self.generation.into();
+        data["changeable"] = self.changeable().into();
+        data["change_pending"] = serde_json::Value::Null;
+        data["pro_managed"] = false.into();
         data["status"] = serde_json::json!(self.status);
         data["error"] = serde_json::json!(self.error);
         data["installed"] = serde_json::json!(self.installed);
@@ -185,6 +197,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
     };
     Ok(Record {
         identity,
+        generation: row.get(12)?,
         status,
         error,
         confirmed,
@@ -229,13 +242,19 @@ pub(crate) fn saved_relay(db: &Connection, ip: Ipv4Addr) -> Result<bool> {
 
 pub(super) fn list(db: &Connection) -> Result<Vec<serde_json::Value>> {
     let mut statement =
-        db.prepare("SELECT descriptor,status,error,sealed,id,server,port,probe_ms,probed_at,deployment_error,installed,relay_digest FROM vps ORDER BY rowid")?;
+        db.prepare("SELECT descriptor,status,error,sealed,id,server,port,probe_ms,probed_at,deployment_error,installed,relay_digest,generation FROM vps ORDER BY rowid")?;
     let rows = statement
         .query_map([], row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let by_id: HashMap<_, _> = rows.iter().map(|r| (r.identity.id, r)).collect();
+    let pending = super::change::pending(db)?;
+    let managed = super::pro::managed(db)?;
     Ok(rows.iter().map(|r| {
         let mut data = r.public();
+        data["pro_managed"] = managed.contains(&(r.identity.server, r.identity.port)).into();
+        if pending.is_some() {
+            data["changeable"] = false.into();
+        }
         match r.identity.role {
             Role::Exit { entry_id, .. } if r.status == "ready" && r.confirmed => {
                 data["status"] = match entry_id {
@@ -246,11 +265,19 @@ pub(super) fn list(db: &Connection) -> Result<Vec<serde_json::Value>> {
             }
             Role::Entry { exit_id } if !by_id.get(&exit_id).is_some_and(|exit| exit.matches(&r.identity, true)) => {
                 data["status"] = "blocked".into();
+                data["changeable"] = false.into();
                 if r.error.is_none() {
                     data["error"] = "Exit unavailable. Entry removal unconfirmed. Remove the entry separately.".into();
                 }
             }
             _ => (),
+        }
+        if let Some((id, change)) = &pending && *id == r.identity.id {
+            data["status"] = "pending".into();
+            data["change_pending"] = change.clone();
+            data["probe_ms"] = serde_json::Value::Null;
+            data["probed_at"] = serde_json::Value::Null;
+            data["error"] = "Change pending. Reconcile this installation before continuing.".into();
         }
         data
     }).collect())
@@ -262,7 +289,7 @@ pub(super) fn get(db: &Connection, id: Uuid) -> Result<Record> {
 
 fn lookup(db: &Connection, id: Uuid) -> Result<Option<Record>> {
     Ok(db.query_row(
-        "SELECT descriptor,status,error,sealed,id,server,port,probe_ms,probed_at,deployment_error,installed,relay_digest FROM vps WHERE id=?1",
+        "SELECT descriptor,status,error,sealed,id,server,port,probe_ms,probed_at,deployment_error,installed,relay_digest,generation FROM vps WHERE id=?1",
         [id.to_string()],
         row,
     )
@@ -359,6 +386,7 @@ pub(super) fn removal_peer(
 // the process or the final SQLite commit must leave the key sealed and unusable.
 pub(super) fn begin_removal(db: &mut Connection, id: Uuid, emergency: Option<Uuid>) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    super::change::ensure_clean(&tx)?;
     let record = get(&tx, id)?;
     removal_peer(&tx, &record.identity, emergency)?;
     super::plans::revoke(&tx, &record.identity)?;
@@ -399,10 +427,23 @@ impl Vault {
             status TEXT NOT NULL CHECK(status IN ('pending','ready','failed')),
             error TEXT, probe_ms INTEGER, probed_at INTEGER, deployment_error TEXT, UNIQUE(server,port)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS vps_trials(
+            id TEXT PRIMARY KEY, server TEXT NOT NULL UNIQUE,
+            ssh_port INTEGER NOT NULL, fingerprint TEXT NOT NULL, port INTEGER NOT NULL,
+            tcp_only INTEGER CHECK(tcp_only IN (0,1))
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS vps_change(
+            id INTEGER PRIMARY KEY CHECK(id=1), intent BLOB NOT NULL, candidate BLOB NOT NULL
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS vps_plans(
             id TEXT PRIMARY KEY, plan BLOB NOT NULL, relay_digest BLOB NOT NULL
         ) STRICT;",
         )?;
+        if !tx.column_exists(None, "vps_trials", "tcp_only")? {
+            tx.execute_batch(
+                "ALTER TABLE vps_trials ADD COLUMN tcp_only INTEGER CHECK(tcp_only IN (0,1))",
+            )?;
+        }
         for column in ["probe_ms", "probed_at"] {
             if !tx.column_exists(None, "vps", column)? {
                 tx.execute_batch(&format!("ALTER TABLE vps ADD COLUMN {column} INTEGER"))?;
@@ -433,6 +474,9 @@ impl Vault {
         }
         if !tx.column_exists(None, "vps", "relay_digest")? {
             tx.execute_batch("ALTER TABLE vps ADD COLUMN relay_digest BLOB")?;
+        }
+        if !tx.column_exists(None, "vps", "generation")? {
+            tx.execute_batch("ALTER TABLE vps ADD COLUMN generation INTEGER NOT NULL DEFAULT 1 CHECK(generation>0)")?;
         }
         tx.commit()?;
         Ok(Self {
@@ -474,22 +518,35 @@ impl Vault {
         Ok(XChaCha20Poly1305::new((&**key).into()))
     }
 
-    pub(super) fn endpoint(&self, token: &str, record: &Record) -> Result<Endpoint> {
-        let (nonce, ciphertext) = record.sealed.split_at_checked(24).ok_or(Error::Storage)?;
-        let identity = &record.identity;
+    pub(super) fn endpoint(&self, token: &str, record: &Record) -> Result<Relay> {
+        self.open_endpoint(
+            token,
+            &record.identity,
+            &associated(&record.identity)?,
+            &record.sealed,
+        )
+    }
+
+    pub(super) fn open_endpoint(
+        &self,
+        token: &str,
+        identity: &Identity,
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> Result<Relay> {
+        let (nonce, ciphertext) = sealed.split_at_checked(24).ok_or(Error::Storage)?;
         let key = self
             .cipher(token)?
             .decrypt(
                 XNonce::from_slice(nonce),
                 Payload {
                     msg: ciphertext,
-                    aad: &associated(identity)?,
+                    aad,
                 },
             )
             .map_err(|_| Error::Crypto)?;
         let key = String::from_utf8(key).map_err(|_| Error::Crypto)?;
-        Endpoint::with_method(identity.server, identity.port, key.into(), identity.method)
-            .map_err(|_| Error::Crypto)
+        Relay::decode(identity, key.into())
     }
 
     // A verified pin on a saved SSH socket applies even when adding a port.
@@ -502,9 +559,10 @@ impl Vault {
         ssh_port: u16,
         fingerprint: &str,
     ) -> Result<Saved> {
+        super::trial::ensure_clean(db, server)?;
         super::plans::check_pin(db, server, ssh_port, fingerprint)?;
         let mut statement = db.prepare(
-            "SELECT descriptor,status,error,sealed,id,server,port,probe_ms,probed_at,deployment_error,installed,relay_digest
+            "SELECT descriptor,status,error,sealed,id,server,port,probe_ms,probed_at,deployment_error,installed,relay_digest,generation
              FROM vps WHERE server=?1"
         )?;
         let mut saved = HashMap::new();
@@ -530,6 +588,8 @@ impl Vault {
     // Only the entry key ever leaves the vault for a paired client. Even an
     // old "ready" entry cannot authorize operations during emergency removal.
     pub(super) fn client(&self, db: &Connection, token: &str, record: &Record) -> Result<Endpoint> {
+        super::trial::ensure_clean(db, record.identity.server)?;
+        super::change::ensure_clean(db)?;
         if record.removal_pending {
             return Err(Error::Conflict);
         }
@@ -537,16 +597,16 @@ impl Vault {
             return Err(Error::Denied);
         }
         self.upstream(db, token, &record.identity, true)?;
-        self.endpoint(token, record)
+        self.endpoint(token, record).map(Relay::client)
     }
 
-    fn upstream(
+    pub(super) fn upstream(
         &self,
         db: &Connection,
         token: &str,
         identity: &Identity,
         saved: bool,
-    ) -> Result<Option<(Identity, Endpoint)>> {
+    ) -> Result<Option<(Identity, Relay)>> {
         let Role::Entry { exit_id } = identity.role else {
             return Ok(None);
         };
@@ -554,6 +614,9 @@ impl Vault {
         if !exit.matches(identity, saved) {
             return Err(Error::Conflict);
         }
+        // A probe, connection or edit on A also uses B. Do not let A
+        // bypass an unresolved temporary service on the exit host.
+        super::trial::ensure_clean(db, exit.identity.server)?;
         let endpoint = self.endpoint(token, &exit)?;
         Ok(Some((exit.identity, endpoint)))
     }
@@ -563,10 +626,13 @@ impl Vault {
         db: &Connection,
         token: &str,
         identity: &mut Identity,
-    ) -> Result<Option<(Endpoint, bool)>> {
+    ) -> Result<Option<(Relay, bool)>> {
+        if !identity.method.supports(identity.role, identity.device) {
+            return Err(Error::Invalid);
+        }
         let existing = db
             .query_row(
-                "SELECT descriptor,status,error,sealed,id,server,port,probe_ms,probed_at,deployment_error,installed,relay_digest FROM vps
+                "SELECT descriptor,status,error,sealed,id,server,port,probe_ms,probed_at,deployment_error,installed,relay_digest,generation FROM vps
                  WHERE server=?1 AND port=?2",
                 params![identity.server.to_string(), identity.port],
                 row,
@@ -614,29 +680,39 @@ impl Vault {
         })
     }
 
-    fn seal(
+    pub(super) fn seal(
         &self,
         token: &str,
         identity: &Identity,
-        endpoint: &Endpoint,
+        endpoint: &Relay,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         let descriptor = associated(identity)?;
+        let sealed = self.seal_endpoint(token, &descriptor, endpoint)?;
+        Ok((descriptor, sealed))
+    }
+
+    pub(super) fn seal_endpoint(
+        &self,
+        token: &str,
+        aad: &[u8],
+        endpoint: &Relay,
+    ) -> Result<Vec<u8>> {
         let mut nonce = [0u8; 24];
         OsRng
             .try_fill_bytes(&mut nonce)
             .map_err(|_| Error::Crypto)?;
+        let secret = endpoint.encode()?;
         let encrypted = self
             .cipher(token)?
             .encrypt(
                 XNonce::from_slice(&nonce),
                 Payload {
-                    msg: endpoint.key.expose_secret().as_bytes(),
-                    aad: &descriptor,
+                    msg: secret.expose_secret().as_bytes(),
+                    aad,
                 },
             )
             .map_err(|_| Error::Crypto)?;
-        let sealed = [nonce.as_slice(), &encrypted].concat();
-        Ok((descriptor, sealed))
+        Ok([nonce.as_slice(), &encrypted].concat())
     }
 
     // A pending entry and B's permanent reservation are a single commit.
@@ -659,6 +735,8 @@ impl Vault {
         single_setup: Option<Uuid>,
     ) -> Result<(Uuid, Prepared)> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        super::trial::ensure_clean(&tx, identity.server)?;
+        super::change::ensure_clean(&tx)?;
         if let Some(id) = single_setup {
             super::plans::consume_single(&tx, id, &identity)?;
         }
@@ -666,22 +744,25 @@ impl Vault {
         let saved = existing.is_some();
         let (endpoint, verify_only) = match existing {
             Some(saved) => saved,
-            None => (
-                Endpoint::generate_with_method(identity.server, identity.port, identity.method)
-                    .map_err(|_| Error::Crypto)?,
-                false,
-            ),
+            None => (Relay::generate(&identity, None)?, false),
         };
         let config = match identity.role {
-            Role::Direct => endpoint.config_json(),
-            Role::Exit { source, entry_id: None } if !identity.device => endpoint.exit_config_json(source),
+            Role::Direct => endpoint.config(identity.role, None)?,
+            Role::Exit { entry_id: None, .. } if !identity.device => {
+                endpoint.config(identity.role, None)?
+            }
             Role::Exit { .. } => return Err(Error::Invalid),
             Role::Entry { .. } => {
-                let (mut exit, upstream) = self.upstream(&tx, token, &identity, saved)?.ok_or(Error::Conflict)?;
+                let (mut exit, upstream) = self
+                    .upstream(&tx, token, &identity, saved)?
+                    .ok_or(Error::Conflict)?;
                 if !saved {
                     // Reseal B with both IDs in its AAD. Removing A later
                     // never clears this binding or permits a different A.
-                    exit.role = Role::Exit { source: identity.server, entry_id: Some(identity.id) };
+                    exit.role = Role::Exit {
+                        source: identity.server,
+                        entry_id: Some(identity.id),
+                    };
                     let (descriptor, sealed) = self.seal(token, &exit, &upstream)?;
                     if tx.execute(
                         "UPDATE vps SET descriptor=?2,sealed=?3 WHERE id=?1 AND status='ready' AND deployment_error IS NULL",
@@ -690,9 +771,9 @@ impl Vault {
                         return Err(Error::Conflict);
                     }
                 }
-                endpoint.entry_config_json(&upstream)
+                endpoint.config(identity.role, Some(&upstream))?
             }
-        }.map_err(|_| Error::Invalid)?;
+        };
         let rows = if saved {
             tx.execute(
                 "UPDATE vps SET status='pending',error=NULL,probe_ms=NULL,probed_at=NULL WHERE id=?1",
@@ -720,7 +801,7 @@ impl Vault {
         Ok((
             identity.id,
             Prepared {
-                endpoint,
+                endpoint: endpoint.client(),
                 config,
                 exit: identity.role.source().is_some(),
                 verify_only,

@@ -139,6 +139,7 @@ async fn index() -> Response {
         .replace("/* Device flow */", include_str!("../ui/invite.js"))
         .replace("/* Outage simulation */", include_str!("../ui/outage.js"))
         .replace("/* GeoRU preview */", include_str!("../ui/geo.js"))
+        .replace("/* Channel lab */", include_str!("../ui/channel-lab.js"))
         .replace("/* VPS flow */", include_str!("../ui/vps.js"))
         .replace("/* Pro board */", include_str!("../ui/pro.js"))
         .replace("/* Pro actions */", include_str!("../ui/pro-deploy.js"))
