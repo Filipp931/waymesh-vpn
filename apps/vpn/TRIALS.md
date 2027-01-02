@@ -14,9 +14,19 @@ Read `GET /api/vps` first. The desktop Auto selection uses the four
 Hysteria 2 and WireGuard. Each attempt uploads a fresh copy of the
 embedded relay. Multiply the number of selected rows by `relay_bytes` for
 the expected payload, excluding SSH overhead and any later installation.
-Show the selection and cost before starting. Comparing all thirteen
-desktop methods requires an explicit selection. A separate device can
-compare only the three Shadowsocks 2022 ciphers.
+The wizard and Pro show the selection and estimated upload before starting.
+With a 40 MiB relay, Auto sends up to 160 MiB and thirteen trials send
+up to 520 MiB. A build with zero `relay_bytes` cannot start trials.
+A separate device can compare only the three Shadowsocks 2022 ciphers.
+
+In the wizard open **Customize tests** after checking the server. In
+Pro clear **Auto** and open **Preliminary trials**. In either table,
+**All methods** selects one row per desktop method, including experimental
+Sail/1. This changes only the table. Check the ports and upload estimate,
+then click **Test all** to start all thirteen. The same explicit action
+is required if you build a thirteen-row selection manually. Uncheck rows
+to compare a smaller selection. **Auto** in the table restores the
+catalog defaults without starting a trial.
 
 In the wizard, save a direct setup and call `POST /api/vps/preflight` with
 its port list. Include the [managed engine channels](README.md#multiple-channels)

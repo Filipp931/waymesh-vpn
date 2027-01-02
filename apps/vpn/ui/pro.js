@@ -1,6 +1,7 @@
 // Public, versioned owner draft. Only the separate SSH adapter may act on it.
 const proBoard=(()=>{
- const methods=direct=>channelLab.methods.filter(m=>direct||m!=='vless-tls').map(m=>[m,channelLab.label(m)]);
+ const cascade=method=>channelLab.info(method)?.cascade;
+ const methods=direct=>channelLab.methods.filter(m=>direct||cascade(m)).map(m=>[m,channelLab.label(m)]);
  const modes=()=>({
   quality:t('Quality','Качество'),priority:t('Priority','Приоритет'),round_robin:t('Rotation','Ротация')
  });
@@ -143,6 +144,7 @@ const proBoard=(()=>{
   const isCurrent=()=>turn===ticket&&!!session&&page==='pro'&&!isGuest();
   const ctx={
    ...structuredClone({host:host(key),plan,review,version}),isCurrent,reviewOK,lab,
+   canTest:()=>idle()&&!blocked()&&inventory.relay_available,
    markUncertain(){
     if(isCurrent()){uncertain=true;inventory=null;render()}
    },
@@ -170,7 +172,7 @@ const proBoard=(()=>{
     const saved=await save();
     if(!isCurrent())return false;
     Object.assign(ctx,structuredClone({host:host(key),plan,review,version}));
-    return saved&&!!review;
+    return saved&&!!review&&(kind!=='lab'||ctx.canTest());
    },
    async finish(){
     if(!isCurrent())return;
@@ -211,7 +213,7 @@ const proBoard=(()=>{
    const c=channel(key),h=host(c?.host_id);
    if(!canRun()||s?.action!=='keep'||JSON.stringify(previous)!==JSON.stringify(review)||!record.changeable||
     !record.pro_managed||record.device||record.role==='exit'||record.role!==c?.role||record.port!==c.port||
-    record.method!==c.method||record.server!==h?.server||record.ssh_port!==h.ssh_port||record.fingerprint!==h.fingerprint||
+    record.method!==c.method||!channelLab.info(c.method)||record.server!==h?.server||record.ssh_port!==h.ssh_port||record.fingerprint!==h.fingerprint||
     (c.role==='entry'&&s.exit_id!==record.exit_id))
     throw Error(t('Review the saved channel again before editing.','Перед изменением снова сверьте сохранённый канал.'));
    pro={version,channel_id:key,action:'keep'};
@@ -288,7 +290,7 @@ const proBoard=(()=>{
  function lane(c,readonly=false){
   const exit=c.role==='entry'?channel(c.exit_id):null;
   if(c.role==='exit')return `<div class="p-lane p-loose"><span>${t('Unpaired exit','Выход без входа')}</span>${wire()}${node(c,readonly)}</div>`;
-  const direct=c.role==='direct'&&(readonly||c.method==='vless-tls'||stepFor(c)?.installation_id);
+  const direct=c.role==='direct'&&(readonly||!cascade(c.method)||stepFor(c)?.installation_id);
   const peer=exit?node(exit,readonly):readonly?t('Missing exit B','Нет выхода B'):
    btn('pro-link',t('Link exit B','Связать с B'),'link','p-link',c.id,disable(plan.hosts.length<2));
   return `<div class="p-lane${direct?' p-direct':''}">${end('device',t('This PC','Этот ПК'))}${wire()}${node(c,readonly)}${wire()}
@@ -302,7 +304,7 @@ const proBoard=(()=>{
   return `<section class="card"><div class="split boardtop">
     <h2>${t('Channel map','Схема каналов')}</h2><div class="row">
     ${plan.groups.length?`<select id="pro-group" class="group" aria-label="${t('Show pool','Показать пул')}">${options([['',t('All channels','Все каналы')]],selected)}${groupOptions(plan.groups,selected)}</select>`:''}
-    ${add('channel',t('Channel','Канал'),blank||plan.channels.length>=128)}</div></div>
+    ${add('channel',t('Channel','Канал'),blank||!inventory||plan.channels.length>=128)}</div></div>
     <div class="p-map">${items.map(c=>lane(c)).join('')||`<div class="p-empty">
      <div class="row">${icon('device',30)}${icon('arrow')}${icon('server',30)}${icon('arrow')}${icon('globe',30)}</div>
      <h3>${blank?t('Start by adding a VPS','Сначала добавьте VPS'):t('Create a channel','Создайте канал')}</h3>
@@ -342,7 +344,7 @@ const proBoard=(()=>{
    ssh_port:'Введите порт SSH от 1 до 65535.',server:'Укажите публичный IPv4 вне адресов туннеля, DNS и проверки.',
    duplicate_host:'Используйте уже добавленный VPS.',fingerprint:'Сверьте отпечаток SSH по независимому каналу.',
    host:'Выберите существующий VPS.',port:'Нужен уникальный порт от 1024 до 65535, отличный от SSH.',
-   method:'Выберите шифр Shadowsocks 2022. VLESS TLS доступен только для прямого канала.',exit:'Выберите выделенный выход B.',source:'Для входа и выхода нужны разные публичные IPv4.',
+   method:'Выберите метод, доступный для этой роли. Для каскада нужен Shadowsocks 2022.',exit:'Выберите выделенный выход B.',source:'Для входа и выхода нужны разные публичные IPv4.',
    role:'Только вход может ссылаться на выход.',pair:'Назначьте выходу ровно один вход.',cycle:'Удалите цикл между серверами.',
    mode:'Выберите режим переключения.',size:'В пуле должно быть от одного до шести каналов.',
    member:'Выберите разные прямые или входные каналы.',group:'Выберите существующий пул.',
@@ -517,7 +519,9 @@ const proBoard=(()=>{
  }
  function channelEditor(key,from){
   const c=channel(key);
-  if(from&&(from.method==='vless-tls'||stepFor(from)?.installation_id))return;
+  if(!inventory||c&&!channelLab.info(c.method))
+   throw Error(t('Refresh VPS status to load available methods.','Обновите статус VPS, чтобы загрузить доступные методы.'));
+  if(from&&(!cascade(from.method)||stepFor(from)?.installation_id))return;
   const servers=plan.hosts.filter(h=>h.id!==from?.host_id);
   const h=host(c?.host_id)||servers[0];
   const locked=stepFor(c)?.action==='keep';
@@ -528,7 +532,8 @@ const proBoard=(()=>{
     ${link.length?select('link',t('Exit B','Выход B'),[['',t('Create new','Создать новый')],...pick(link)],''):''}`:''}
    <div id="pro-channel-fields" class="stack">
     ${input('name',t('Channel name','Название канала'),c?.name,`placeholder="${t('Server name by default','По умолчанию — имя VPS')}"`)}
-    ${locked?`<div class="p-callout stack tight"><b>${name(h)} · ${esc(c.port)} · ${channelLab.label(c.method)}</b>
+    ${locked?`<div class="p-callout stack tight"><b>${name(h)} · ${esc(c.port)} · ${esc(channelLab.label(c.method))}</b>
+     <small>${channelLab.details(c.method)}</small>
      <small>${t('This service is installed. Saving the draft changes its label and order only.','Служба установлена. В плане можно изменить название и порядок.')}</small>
      ${editLive(c,true)}</div>${position(plan.channels,key)}`:`
      <div class="p-field-pair">${select('host_id','VPS',pick(servers),h?.id)}
@@ -536,7 +541,7 @@ const proBoard=(()=>{
      ${from?'':`<div id="pro-target"></div><div id="pro-auto">${check('auto',t('Auto · channel type','Авто · тип канала'),!c)}</div>`}
      <div class="p-field-pair">${num('port',t('Port','Порт'),c?.port??freePort(h),65535,1024)}
       ${select('method',t('Protocol / cipher','Протокол / шифр'),methods(!from),c?.method)}</div>
-     <small id="pro-transport"></small>
+     <div id="pro-transport" aria-live="polite"></div>
      <div id="pro-trial-actions" class="row">
       ${btn('pro-trial',t('Preliminary trials','Предварительные испытания'),'pulse','p-strong')}
       ${btn('pro-manual',t('Add backups manually','Добавить резервы вручную'),'plus')}
@@ -554,12 +559,11 @@ const proBoard=(()=>{
   fields.method.innerHTML=options(methods(direct),fields.method.value);
   fields.method.closest('label').hidden=auto;
   form.querySelector('.primary').textContent=auto?t('Choose automatically','Подобрать автоматически'):saveBtn();
+  form.querySelector('.primary').disabled=auto&&!inventory.relay_available;
   $('#pro-trial-actions').hidden=!direct||auto;
-  $('#pro-transport').textContent=auto?
-   t('Compare three Shadowsocks 2022 ciphers and VLESS TLS on temporary listeners. Review the results before saving.',
-    'Сравним три шифра Shadowsocks 2022 и VLESS TLS на временных каналах. Перед сохранением вы увидите результаты.'):
-   fields.method.value==='vless-tls'?t('TLS 1.3 · TCP + XUDP on one TCP port. Direct channels only.','TLS 1.3 · TCP + XUDP через один TCP-порт. Только прямой канал.'):
-   'Shadowsocks 2022 · TCP + UDP';
+  $('#pro-trial-actions [data-action=pro-trial]').disabled=!inventory.relay_available;
+  $('#pro-transport').innerHTML=auto?channelLab.preview(channelLab.seed(Number(fields.port.value))):
+   `<small>${channelLab.details(fields.method.value)}</small>`;
   fields.method.closest('label').firstChild.textContent=direct?t('Protocol / cipher','Протокол / шифр'):
    t('Shadowsocks 2022 cipher','Шифр Shadowsocks 2022');
  }
@@ -590,7 +594,10 @@ const proBoard=(()=>{
     throw Error(t('Unlink the entry first.','Сначала отвяжите вход.'));
    if(role==='exit'&&plan.channels.some(c=>c.exit_id===key&&c.host_id===h.id))
     throw Error(t('Use different servers for A and B.','Выберите разные VPS для A и B.'));
-   const item={id:key,name:v.get('name').trim()||h.name,host_id:h.id,port,method:v.get('method'),role};
+   const method=v.get('method');
+   if(!channelLab.info(method)||role!=='direct'&&!cascade(method))
+    throw Error(t('Choose a method for this role.','Выберите метод для этой роли.'));
+   const item={id:key,name:v.get('name').trim()||h.name,host_id:h.id,port,method,role};
    if(role==='entry'&&v.get('exit_id'))item.exit_id=v.get('exit_id');
    if(!editor.key&&plan.channels.length>=128)throw Error(t('Channel limit reached.','Достигнут лимит каналов.'));
    put(next.channels,item);
@@ -610,7 +617,7 @@ const proBoard=(()=>{
   const existing=plan.groups.find(g=>g.channels.includes(c?.id));
   const poolOptions=select('pool',t('Save channels to','Добавить каналы в'),
    [['',t('New priority pool','Новый пул по приоритету')],...plan.groups.map(g=>[g.id,named(g)+' · '+modes()[g.mode]])],existing?.id);
-  return open('lab',h.id,{mode,title,port,method:mode==='auto'?channelLab.methods[0]:v.get('method'),reserved,poolOptions,
+  return open('lab',h.id,{mode,title,port,method:v.get('method'),reserved,poolOptions,
    save(rows,pool){
     // Clone only after the pin checkpoint has been saved. The existing direct
     // channel retains its ID in every other group; only this pool gains backups.

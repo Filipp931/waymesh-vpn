@@ -51,6 +51,18 @@ async function fixture(t,configure){
  await find('nav').waitFor({timeout:15000});
  return {p,origin,password,browser,find,click,submit,until,share,fits,errors};
 }
+// Load the embedded owner's real catalog once. The payload size and all
+// operations on relays and workers remain synthetic, even on a packaged build.
+async function fulfillVps(route,state){
+ assert.equal(route.request().method(),'GET');
+ if(!Object.hasOwn(state,'methods')){
+  const response=await route.fetch();
+  assert.ok(response.ok());
+  state.methods=(await response.json()).methods;
+  assert.ok(Array.isArray(state.methods));
+ }
+ return route.fulfill({json:{relay_bytes:state.relay_available?40*1024**2:0,...state}});
+}
 // Model only the local checkpoint. SSH requests stay intercepted by each test.
 function savedSetup(state,input){
  const {replace_id,...plan}=input;
@@ -73,4 +85,4 @@ function activateSetup(state,input){
   state.drafts=state.drafts.filter(d=>d.id!==input.setup_id);
  }else assert.ok(input.resume_id);
 }
-module.exports={fixture,savedSetup,activateSetup};
+module.exports={fixture,fulfillVps,savedSetup,activateSetup};

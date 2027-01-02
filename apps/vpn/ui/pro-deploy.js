@@ -119,7 +119,7 @@ const proDeploy=(()=>{
   for(const s of steps){
    const c=by(plan.channels,s.channel_id),h=by(plan.hosts,s.host_id);
    require(h&&h.fingerprint&&c?.host_id===h.id&&c.role===s.role&&Object.hasOwn(role(),c.role)&&!seen.has(c.id));
-   require(channelLab.methods.includes(c.method)&&(c.method!=='vless-tls'||c.role==='direct'));
+   require(channelLab.info(c.method)&&(c.role==='direct'||channelLab.info(c.method).cascade));
    require(s.depends_on===(c.exit_id??null));
    if(c.role==='entry'){
     const b=seen.get(c.exit_id);
@@ -224,23 +224,22 @@ const proDeploy=(()=>{
   }
   login(f,'password');
  }
+ const trialAction=all=>all?t('Test all','Проверить все'):t('Test selected','Проверить выбранные');
  function login(f,method){
   f.method=method;
   const choice=(value,text)=>btn('pd-method',text,'','',value,'aria-pressed="'+(method===value)+'"');
-  const lab=f.ctx.lab,testing=lab&&(lab.mode==='auto'||f.lab);
+  const lab=f.ctx.lab,tests=f.lab?f.lab.tests():lab?.mode==='auto'?channelLab.seed(lab.port):null;
   panel(f,t('Root access','Доступ root'),'login',identity(f)+
    `<div class="vpn"><div class="switch">${choice('password',t('Password','Пароль'))}${choice('private_key',t('Private key','Приватный ключ'))}</div></div>
     ${method==='password'?`<label>${t('Root password','Пароль root')}<input type="password" name="password" required autocomplete="off" maxlength="4096"></label>`:
      `<label>${t('Unencrypted private key for root','Приватный ключ root без пароля')}<textarea name="private_key" required rows="4" autocomplete="off" spellcheck="false" maxlength="65536"></textarea></label>`}
-    ${lab?`<p>${testing?f.lab?t('Test the checked rows in order.','Испытаем отмеченные варианты по очереди.'):
-      t('Try three Shadowsocks ciphers and VLESS TLS on free ports, starting with','Проверим три шифра Shadowsocks и VLESS TLS на свободных портах, начиная с')+' '+lab.port+'.':
-      t('Inspect free ports before choosing which channels to test.','Проверим свободные порты перед выбором вариантов для испытаний.')}
-      ${trialNote()}</p>`:''}
+    ${lab?`<p>${tests?trialNote():t('Inspect free ports before choosing which channels to test.','Проверим свободные порты перед выбором вариантов для испытаний.')}</p>`:''}
     <small>${lab?t('The login is cleared after the comparison or on exit.','Данные для входа удаляются после сравнения или при выходе.'):
      t('Read-only check. Login details stay in memory for this step and are cleared on exit.',
      'Проверка без изменений. Данные для входа остаются в памяти на время этого шага и очищаются при выходе.')}</small>`,
-    lab?testing?t('Run trials','Запустить испытания'):t('Check ports','Проверить порты'):
-     f.kind==='deploy'?t('Check server','Проверить сервер'):t('Check access','Проверить доступ'));
+    lab?tests?trialAction(f.all):t('Check ports','Проверить порты'):
+     f.kind==='deploy'?t('Check server','Проверить сервер'):t('Check access','Проверить доступ'),
+    tests?channelLab.preview(tests)+btn('close',t('Cancel','Отмена'),'','ghost'):'');
  }
  function takeSecret(v,key){
   const value=v.get(key);
@@ -278,6 +277,10 @@ const proDeploy=(()=>{
  const trialTarget=f=>({...target(host(f)),pro:{version:f.ctx.version,host_id:host(f).id}});
  function validateLab(f){
   if(!current(f)||f.form!=='pd-lab')return;
+  const test=modal.querySelector('[data-action=pd-trial]'),all=f.lab.all();
+  test.disabled=!f.ctx.canTest();
+  test.dataset.value=all?'all':'';
+  test.lastChild.textContent=trialAction(all);
   const submit=modal.querySelector('button.primary'),hint=$('#pd-selection');
   if(!submit)return;
   try{
@@ -291,7 +294,7 @@ const proDeploy=(()=>{
  }
  function table(f,interrupted=false){
   const {lab}=f.ctx,choose=lab.mode==='trial'&&!f.tested,save=!interrupted&&!choose;
-  const test=btn('pd-trial',t('Run trials','Запустить испытания'),'pulse',choose?'p-strong':'');
+  const test=btn('pd-trial',trialAction(f.lab.all()),'pulse',choose?'p-strong':'');
   const heading=interrupted?t('Trials interrupted','Испытания прерваны'):f.tested?t('Trial results','Результаты испытаний'):t('Direct channels','Прямые каналы');
   panel(f,heading,interrupted?'finish':'lab',`
    <b>${displayName(lab.title)} · ${esc(host(f).server)}</b>
@@ -304,7 +307,7 @@ const proDeploy=(()=>{
     <b id="pd-selection" aria-live="polite"></b><small>${t('A new pool uses priority. Existing pools keep their mode and other members.',
      'Новый пул работает по приоритету. В существующем сохранятся режим и остальные каналы.')}</small></div></div>`:''}`,
    interrupted?t('Back to plan','Вернуться к плану'):save?f.tested?t('Save to draft','Сохранить в план'):
-    t('Save without trials','Сохранить без испытаний'):'',interrupted?'':test);
+    t('Save without trials','Сохранить без испытаний'):'',interrupted?'':f.lab.preview()+test);
   if(interrupted){
    modal.querySelector('[data-lab-table]').inert=true;
    return;
@@ -314,7 +317,7 @@ const proDeploy=(()=>{
   validateLab(f);
  }
  function makeTable(f,channels,suggested=[]){
-  f.lab=channelLab.create({channels,suggested,onEdit:()=>validateLab(f)});
+  f.lab=channelLab.create({channels,suggested,maxSelected:6,onEdit:()=>validateLab(f)});
  }
  function manual(f){
   const {port,method,reserved}=f.ctx.lab;
@@ -328,17 +331,18 @@ const proDeploy=(()=>{
   await review(f);
   const {port,method,mode,reserved}=f.ctx.lab;
   if(!f.lab){
-   const r=await request(f,'vps/trial-options',{...trialTarget(f),port,method},true);
-   vpnPage.validateReport(r,[{port}],5);
+   const variants=mode==='auto'?channelLab.auto:[method,...channelLab.auto.filter(m=>m!==method)];
+   const start={port,method:variants[0]};
+   require(channelLab.info(start.method));
+   const r=await request(f,'vps/trial-options',{...trialTarget(f),...start},true);
+   vpnPage.validateReport(r,[start],5);
    require(['debian','ubuntu'].includes(r.os)&&r.x86_64&&r.root&&r.systemd&&r.paths&&r.space&&!r.busy&&!r.missing.length,
     t('The server is not ready for trials. Check systemd, free space and required utilities.',
      'Сервер не готов к испытаниям. Проверьте systemd, свободное место и необходимые утилиты.'));
    const ports=[...r.ports,...r.suggested].filter(p=>p.state==='free'&&p.firewall!=='restricted'&&!reserved.includes(p.port));
    require(ports.length,t('No free ports found. Change the starting port or check the firewall.',
     'Нет свободных портов. Измените начальный порт или проверьте файрвол.'));
-   // Auto requests the stricter TCP + UDP inventory. A manually selected
-   // VLESS starting port may instead be free for TCP only.
-   const variants=[method,...channelLab.methods.filter(m=>m!==method)];
+   // Each trial rechecks its own listener. Reuse a port only in sequence.
    makeTable(f,variants.map((method,i)=>({port:ports[i%ports.length].port,method})),ports);
    if(mode==='trial')return table(f);
   }
@@ -349,6 +353,7 @@ const proDeploy=(()=>{
   let complete=false;
   try{
    await f.lab.run({
+    all:f.all===true,
     current:()=>current(f),
     progress:(i,n)=>wait(f,t('Testing and cleaning up','Проверка и очистка')+' · '+(i+1)+' / '+n),
     send:(channels,index)=>{
@@ -366,8 +371,10 @@ const proDeploy=(()=>{
   const clean=await f.ctx.refreshStatus();
   if(current(f))table(f,!complete||!clean);
  }
- function runChecked(f){
+ function runChecked(f,all){
   const tests=f.lab.tests();
+  require(all===f.lab.all());
+  f.all=all;
   if(tests.some(r=>f.ctx.lab.reserved.includes(r.port)))
    throw Error(t('Port reserved by SSH or another channel.','Порт занят SSH или другим каналом.'));
   f.pool=modal.querySelector('[name=pool]')?.value;
@@ -397,9 +404,9 @@ const proDeploy=(()=>{
  async function inspect(f,afterPackages=false){
   wait(f,t('Checking the server without changes…','Проверяем сервер без изменений…'));
   await review(f);
-  const s=step(f),{port}=f.channel;
-  const vless=f.channel.method==='vless-tls';
-  const r=await request(f,'vps/preflight',{...target(host(f)),pro:guard(f),ports:[port],...(vless?{vless_ports:[port]}:{}),
+  const s=step(f),{port,method}=f.channel;
+  const engine=!channelLab.isSS(method);
+  const r=await request(f,'vps/preflight',{...target(host(f)),pro:guard(f),ports:[port],...(engine?{engine_channels:[{port,method}]}:{}),
    ...(s.role==='exit'?{source:s.source}:{})},true);
   vpnPage.validateReport(r,[f.channel]);
   const p=r.ports[0],install=s.action==='resume';
@@ -425,9 +432,7 @@ const proDeploy=(()=>{
   const suitable=install?p.state==='free'||s.installation_id&&['owned','incomplete'].includes(p.state):p.state==='owned';
   require(suitable&&p.firewall!=='restricted',
    vpnPage.portStates()[p.state]+' · UFW '+vpnPage.firewalls()[p.firewall]+'. '+
-   (vless?t('Inspect the service and inbound TCP rule on this port.','Проверьте службу и входящее правило TCP на этом порту.'):
-   t('Inspect the service and TCP and UDP rules on this port. No service was replaced.',
-    'Проверьте службу и правила TCP и UDP на этом порту. Службы не заменялись.')));
+   t('Inspect the service and inbound rules for ','Проверьте службу и входящие правила для ')+channelLab.socket(method)+'.');
   if(!install){
    clearLogin(f);
    if(s.role==='exit'){
@@ -441,14 +446,14 @@ const proDeploy=(()=>{
    identity(f)+`<div class="vpn"><div class="facts">
     <span class="row">${icon('check',16)}${r.os==='debian'?'Debian':'Ubuntu'} · x86-64</span>
     <span class="row">${icon('check',16)}root · systemd</span>
-    <span class="row">${icon('check',16)}${vless&&p.state==='free'?t('TCP free','TCP свободен'):vpnPage.portStates()[p.state]}</span>
+    <span class="row">${icon('check',16)}${p.state==='free'?channelLab.free(method):vpnPage.portStates()[p.state]}</span>
     <span class="row">UFW · ${vpnPage.firewalls()[p.firewall]}</span></div></div>
     <p>${exit?t('Waymesh will test this exit through entry A. Allow TCP and UDP from',
      'Waymesh проверит этот выход через вход A. Разрешите TCP и UDP с адреса')+' <b>'+esc(s.source)+'</b>.':
-     vless?t('One TCP listener carries TCP and XUDP over TLS. Check the inbound TCP rule.','Один TCP-порт передаёт TCP и XUDP через TLS. Проверьте входящее правило TCP.'):
      install?t('Install this service and test TCP and UDP. If the check fails, Waymesh attempts to remove the newly created service.',
      'Установим службу и проверим TCP и UDP. При сбое проверки Waymesh попытается удалить созданную службу.'):
      t('Test TCP and UDP without reinstalling the service.','Проверим TCP и UDP без переустановки службы.')}</p>
+    ${engine?`<small>${channelLab.details(method)}</small>`:''}
     <small>${t('Local checks only. Check inbound rules at the provider. Windows stays disconnected.',
      'Проверка локальная. Сверьте входящие правила у провайдера. Windows останется без VPN.')}</small>`,
    install?exit?t('Install exit B','Установить выход B'):t('Install and verify','Установить и проверить'):
@@ -542,7 +547,7 @@ const proDeploy=(()=>{
  function action(a,value){
   const f=flow;
   if(!current(f))return;
-  if(a==='pd-trial'&&f.form==='pd-lab')return runChecked(f);
+  if(a==='pd-trial'&&f.form==='pd-lab')return runChecked(f,value==='all');
   if(a==='pd-finish'&&f.form==='pd-complete')return f.ctx.finish();
   if(a==='pd-method'&&f.form==='pd-login'&&['password','private_key'].includes(value)&&value!==f.method){
    modal.querySelector('[name="'+f.method+'"]').value='';

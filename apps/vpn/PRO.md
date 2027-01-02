@@ -32,10 +32,12 @@ exclusive exit on another server. The board references channel IDs. The
 installer receives only the corresponding verified installation UUIDs.
 Exit source addresses come from the entry host.
 
-Use the three [Shadowsocks 2022 methods](README.md#multiple-channels) for
-any role. Direct desktop channels also accept all managed engine methods
-in `GET /api/vps`. Include the exact reviewed `{port, method}` in
-`engine_channels` on `/api/vps/preflight` for these channels. For
+The editor lists the methods from `GET /api/vps` for direct desktop
+channels and marks experimental options. Entries and exits use only
+methods marked `cascade`, currently the three
+[Shadowsocks 2022 ciphers](README.md#multiple-channels).
+For a managed engine method, include the exact reviewed `{port, method}` in
+`engine_channels` on `/api/vps/preflight`. For
 Shadowsocks omit this list. Each group can mix desktop methods. The
 board stores only the method and other public settings. The vault owns
 the private credentials.
@@ -77,18 +79,22 @@ Select **Channel** and choose a VPS. New direct channels default to **Auto**.
 You can start with one saved host and no channels, groups or rules.
 **Choose automatically** reads the SSH fingerprint. Compare it with the
 provider console before confirming. The console saves the pin if necessary.
-After a fresh root login, **Run trials** checks local port availability and
-compares the four [Auto methods](TRIALS.md) on temporary listeners.
-It can use suggested free ports and reuse a port between trials. No permanent
-service is installed during this comparison.
+The editor and the root login dialog show the [Auto methods](TRIALS.md)
+marked `auto` in the owner catalog and the expected upload to the VPS.
+Each trial sends one copy of the relay (`relay_bytes`), excluding SSH
+overhead and any later installation. **Test selected** checks local port
+availability and compares the methods on temporary listeners. Waymesh
+can use suggested free ports and reuse a port between trials.
 
 Turn off **Auto** for manual control. Set a port and method for one channel
 or use **Add backups manually** to prepare a pool without measurements.
-**Preliminary trials** lets you inspect the ports first, edit the candidate
-list, and run just the checked rows. An explicit selection can include
-all thirteen methods. Review the upload size before continuing. Each
-trial repeats the inventory for its own method and outer socket. The available
-ports shown in the editor cannot establish reachability from the client.
+**Preliminary trials** checks ports for the chosen method. The table
+starts with that method followed by the other Auto choices. Edit the
+ports and check the rows to compare. **All methods** fills the table
+without running any trials. Review the selection and upload size, then
+choose **Test all** to start all thirteen trials. Each trial repeats the
+inventory for its own method and outer socket. The available ports shown
+in the editor cannot establish reachability from the client.
 
 The [trial table](TRIALS.md) shows TCP and UDP application measurements.
 The best complete result is selected as primary, with successful backups

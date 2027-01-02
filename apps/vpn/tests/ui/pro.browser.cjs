@@ -43,7 +43,14 @@ test('Pro requires owner authentication, edits multiple VPS, pairs, pools and pr
  assert.ok(hosts.every(h=>!h.fingerprint));
  await click('pro-channel','');
  assert.equal(await find('[name=auto]').isChecked(),true);
+ const relay=await p.evaluate(async()=>{const {relay_available}=await api('vps');return relay_available});
+ if(!relay){
+  assert.match(await find('.lab-preview').textContent(),/нет реле/);
+  assert.equal(await find('#modal .primary').isDisabled(),true);
+ }
  await find('[name=auto]').uncheck();
+ assert.equal(await find('[data-action=pro-trial]').isDisabled(),!relay);
+ assert.equal(await find('[data-action=pro-manual]').isEnabled(),true);
  await find('[name=name]').fill('Север');
  await submit();await idle(p);
  const a=(await state(p)).plan.channels[0];

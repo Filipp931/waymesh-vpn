@@ -2,7 +2,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {join}=require('node:path');
-const {fixture,savedSetup,activateSetup}=require('./browser-fixture.cjs');
+const {fixture,fulfillVps,savedSetup,activateSetup}=require('./browser-fixture.cjs');
 
 const server='32.10.0.1',exitServer='32.10.0.2',port=24465;
 const fingerprint='SHA256:'+'A'.repeat(43),method='2022-blake3-aes-256-gcm';
@@ -28,7 +28,7 @@ async function open(t,ru,overrides,post){
    assert.ok(!url.search&&!request.url().includes(secret));
    if(url.pathname==='/api/vps'){
     assert.equal(request.method(),'GET');
-    return route.fulfill({json:state});
+    return fulfillVps(route,state);
    }
    assert.equal(request.method(),'POST');
    const name=url.pathname.split('/').at(-1),input=request.postDataJSON();

@@ -2,7 +2,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {join}=require('node:path');
-const {fixture}=require('./browser-fixture.cjs');
+const {fixture,fulfillVps}=require('./browser-fixture.cjs');
 const shot=async(p,file)=>{
  if(process.env.WAYMESH_SHOT)await p.screenshot({path:join(process.env.WAYMESH_SHOT,'pro-'+file+'.png')});
 };
@@ -36,7 +36,7 @@ async function setup(t,plan,intercept){
   await p.route(/\/api\/(vps|pro)(?:\/.*)?$/,async route=>{
    const req=route.request(),op=new URL(req.url()).pathname.slice(5);
    if(op==='pro')return route.continue();
-   if(op==='vps')return route.fulfill(response(worker));
+   if(op==='vps')return fulfillVps(route,worker);
    const body=req.postDataJSON();
    if(op!=='pro/review')calls.push(op);
    try{
@@ -235,7 +235,7 @@ function journal(channels,saved){
   }
   assert.ok(!private_key&&password===(c===exit?secretB:secretA));
   if(op==='vps/preflight'){
-   assert.deepEqual(data,{...base,ports:[port],...(method==='vless-tls'?{vless_ports:[port]}:{}),...(c===exit?route:{})});
+   assert.deepEqual(data,{...base,ports:[port],...(!ss.includes(method)?{engine_channels:[{port,method}]}:{}),...(c===exit?route:{})});
    if(settings.fail===op)return unavailable;
    if(c===exit&&s.action==='keep')settings.index++;
    const state=settings.missing?'unknown':settings.conflict?'conflict':s.action==='resume'?'free':'owned';
@@ -393,6 +393,9 @@ const startup=async ui=>{
  await ui.click('pro-channel','');
  assert.equal(await ui.find('[name=auto]').isChecked(),true);
  assert.equal(await ui.find('[name=method]').isVisible(),false);
+ const preview=await ui.find('#pro-transport .lab-preview').textContent();
+ for(const method of ui.worker.methods)assert.equal(preview.includes(method.label),method.auto);
+ assert.match(preview,/160 (MiB|МиБ)/);
  await ui.submit();await ui.login();
 };
 function comparison(override={}){
@@ -418,7 +421,7 @@ function comparison(override={}){
   assert.equal(op,'vps/trial');
   assert.deepEqual(guard,{...target,pro});
   requests.push({channels,index});
-  const score=[75,null,43,32][index],result={...channels[index],id:crypto.randomUUID(),cleanup_confirmed:true,
+  const score=index<4?[75,null,43,32][index]:100+index,result={...channels[index],id:crypto.randomUUID(),cleanup_confirmed:true,
    tcp_ms:score==null?42:score-3,udp_ms:score,median_ms:score};
   if(override.trial)return override.trial(worker,result,index);
   return response({cleanup_confirmed:true,results:[result]});
@@ -434,7 +437,7 @@ test('Auto trials on a new host pin before login, save a real priority pool and 
  await click('theme');await click('language');
  await startup(ui);await form('lab');
  assert.deepEqual(calls,['vps/discover','vps/trial-options',...Array(4).fill('vps/trial')]);
- const channels=[...ss,tls].map((method,i)=>({port:[24465,20000,20001,20002][i],method}));
+ const channels=[ss[0],tls,'hysteria2','wireguard'].map((method,i)=>({port:[24465,20000,20001,20002][i],method}));
  assert.deepEqual(mock.requests,channels.map((_,index)=>({channels,index})));
  const before=await state(p);
  assert.equal(before.version,2);
@@ -484,6 +487,100 @@ test('Auto trials on a new host pin before login, save a real priority pool and 
  assert.equal(deployment.settings.index,2);
  await check();
 });
+test('Pro uses the owner catalog for direct channels, cascades and explicit full trials',async t=>{
+ const mock=comparison({version:1,port:direct.port,method:'tuic'});
+ const ui=await setup(t,board(),mock.handle);
+ const {p,find,click,login,form,check,fits,worker,calls}=ui;
+ const ids=worker.methods.map(c=>c.method);
+ assert.equal(ids.length,13);
+ await click('language');await idle(p);
+ await click('pro-channel',direct.id);
+ const choices=()=>find('[name=method] option').evaluateAll(options=>options.map(o=>o.value));
+ assert.deepEqual(await choices(),ids);
+ assert.match(await find('[name=method] [value=sail]').textContent(),/экспериментальный/);
+ for(const role of ['entry','exit']){
+  await find('[name=role]').selectOption(role);
+  assert.deepEqual(await choices(),ss);
+ }
+ await find('[name=role]').selectOption('direct');
+ await find('[name=method]').selectOption('tuic');
+ assert.match(await find('#pro-transport').textContent(),/UDP.*QUIC.*UUIDv4/);
+ await click('pro-trial');await login();await form('lab');
+ const test=find('[data-action=pd-trial]');
+ assert.equal(await find('[data-lab-row]').count(),5);
+ assert.match(await test.textContent(),/Проверить выбранные/);
+ await find('[data-lab=all]').click();
+ assert.equal(await find('[data-lab-row]').count(),13);
+ const preview=find('.lab-preview');
+ const visibleCost=async()=>{
+  assert.ok(await p.evaluate(()=>{
+   const modal=document.querySelector('#modal'),bounds=modal.getBoundingClientRect();
+   return ['.lab-preview','[data-action=pd-trial]'].every(selector=>{
+    const node=modal.querySelector(selector),r=node.getBoundingClientRect();
+    return r.width>0&&r.height>0&&r.top>=Math.max(0,bounds.top)&&r.bottom<=Math.min(innerHeight,bounds.bottom)&&
+     r.left>=Math.max(0,bounds.left)&&r.right<=Math.min(innerWidth,bounds.right)&&
+     [r.top+5,r.top+r.height/2,r.bottom-5].every(y=>node.contains(document.elementFromPoint(r.left+r.width/2,y)));
+   });
+  }),'Trial button and upload estimate must both be fully visible inside the dialog');
+ };
+ assert.match(await preview.textContent(),/Отправка на VPS · 520 МиБ/);
+ assert.match(await preview.textContent(),/Sail\/1.*экспериментальный/);
+ assert.equal(await test.textContent(),'Проверить все');
+ await fits();await visibleCost();await shot(p,'catalog');
+ await row(ui,12,'test').uncheck();
+ assert.match(await preview.textContent(),/480 МиБ/);
+ assert.equal(await test.textContent(),'Проверить выбранные');
+ await row(ui,12,'test').check();
+ assert.equal(await test.textContent(),'Проверить все');
+ assert.deepEqual(calls,['vps/discover','vps/trial-options']);
+ await p.setViewportSize({width:340,height:760});
+ await form('lab');await fits();
+ await find('#modal').evaluate(node=>node.scrollTop=0);
+ await visibleCost();await shot(p,'catalog-mobile');
+ await test.click();await find('#pd-selection').waitFor();
+ const channels=mock.requests[0].channels;
+ assert.deepEqual(channels.map(c=>c.method),ids);
+ assert.ok(new Set(channels.map(c=>c.port)).size<ids.length);
+ assert.deepEqual(mock.requests,channels.map((_,index)=>({channels,index})));
+ assert.ok(await find('[data-lab=use]').evaluateAll(list=>list.filter(o=>o.value).length<=6));
+ assert.equal((await state(p)).version,1);
+ await check();
+});
+test('Pro reads the Auto flags and upload size again before login, and rejects broken status',async t=>{
+ const mock=comparison({version:1,method:'tuic'});
+ const ui=await setup(t,board(),mock.handle);
+ const {p,click,find,submit,form,check,worker}=ui;
+ await click('pro-channel','');
+ worker.methods=worker.methods.map(c=>({...c,auto:['tuic','http'].includes(c.method)}));
+ worker.relay_bytes=12345;
+ await submit();await form('pin');await submit();await form('login');
+ const preview=await find('.lab-preview').textContent();
+ assert.match(preview,/Upload to VPS · 24690 bytes/);
+ assert.match(preview,/TUIC · HTTP CONNECT/);
+ assert.doesNotMatch(preview,/WireGuard/);
+ assert.equal(mock.requests.length,0);
+ await find('#modal [name=password]').fill(secretA);await submit();await form('lab');
+ assert.deepEqual(mock.requests.map(r=>r.index),[0,1]);
+ assert.deepEqual(mock.requests[0].channels,[{port:24465,method:'tuic'},{port:20000,method:'http'}]);
+ await p.keyboard.press('Escape');
+ worker.relay_bytes=-1;
+ await click('pro-review');await idle(p);
+ assert.equal(await find('[data-action=pro-deploy]').isDisabled(),true);
+ await click('pro-board');
+ assert.equal(await find('[data-action=pro-channel][data-value=""]').isDisabled(),true);
+ await check();
+});
+test('A missing catalog after the SSH pin checkpoint stops Auto before root login',async t=>{
+ const mock=comparison();
+ const {p,click,find,submit,form,check,worker,calls}=await setup(t,emptyPlan(),mock.handle);
+ await click('pro-channel','');await submit();await form('pin');
+ worker.methods=null;
+ await submit();await form('finish');
+ assert.equal(await find('#modal [name=password]').count(),0);
+ assert.deepEqual(calls,['vps/discover']);
+ assert.equal((await state(p)).plan.hosts[0].fingerprint,a.fingerprint);
+ await check();
+});
 test('Manual mixed channels and trial subsets preserve existing entry, exit, primary ID, other groups and domain rules',async t=>{
  const plan=board([entry,exit,direct]);
  plan.groups.push({id:'extra',name:'Custom',mode:'quality',channels:[direct.id]});
@@ -500,7 +597,7 @@ test('Manual mixed channels and trial subsets preserve existing entry, exit, pri
  await row(ui,3,'test').uncheck();
  await click('pd-trial');await p.locator('#pd-selection').waitFor();
  assert.deepEqual(mock.requests.map(r=>r.index),[0,1]);
- assert.deepEqual(mock.requests[0].channels,[{port:direct.port,method:tls},{port:25001,method:ss[1]}]);
+ assert.deepEqual(mock.requests[0].channels,[{port:direct.port,method:tls},{port:25001,method:'hysteria2'}]);
  await submit();
  let saved=(await state(p)).plan;
  assert.deepEqual(saved.groups,plan.groups);assert.deepEqual(saved.rules,plan.rules);

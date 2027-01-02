@@ -2,7 +2,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {readFile}=require('node:fs/promises');
-const {fixture,savedSetup,activateSetup}=require('./browser-fixture.cjs');
+const {fixture,fulfillVps,savedSetup,activateSetup}=require('./browser-fixture.cjs');
 
 const fingerprint='SHA256:'+'A'.repeat(43),server='198.51.100.10';
 const saved={server,port:24465,ssh_port:22,fingerprint,device:false,status:'ready',id:crypto.randomUUID(),change_pending:null};
@@ -19,7 +19,7 @@ async function open(t,state,post){
    assert.ok(!url.search);
    if(url.pathname==='/api/vps'){
     assert.equal(request.method(),'GET');
-    return route.fulfill({json:state});
+    return fulfillVps(route,state);
    }
    assert.equal(request.method(),'POST');
    const name=url.pathname.split('/').at(-1);
@@ -224,6 +224,7 @@ test('no relay payload opens the route simulator and disables deployment',async 
  await click('vpn');
  await until('This build cannot install relays. Open the packaged release to add a VPS.');
  assert.equal(await find('[name=server]').count(),0);
+ assert.equal(await find('[data-action=vpn-trial],.lab-preview').count(),0);
  assert.deepEqual(calls,[]);
 });
 

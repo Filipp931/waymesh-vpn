@@ -9,10 +9,13 @@ const vpnPage=(()=>{
  let members=[],mode='quality',eventNotice='';
  const poolLimit=6;
  const pageSize=8;
- const methods=channelLab.methods.slice(0,3);
- const method=r=>r.method??methods[0];
- const cipher=r=>channelLab.label(method(r));
- const vless=r=>method(r)==='vless-tls';
+ const {defaultCipher}=channelLab;
+ const method=r=>r.method??defaultCipher;
+ const cipher=r=>esc(channelLab.label(method(r)));
+ const engine=r=>!channelLab.isSS(method(r));
+ const xudp=r=>channelLab.info(method(r))?.datagrams==='XUDP';
+ const listener=r=>channelLab.socket(method(r));
+ const knownPlan=plan=>plan.channels.every(c=>channelLab.info(c.method));
  const pendingChange=()=>snapshot?.installations.find(r=>r.change_pending);
  const pendingTrials=()=>snapshot?.trial_pending??[];
  const blocked=server=>pendingTrials().some(r=>r.server===server);
@@ -74,7 +77,7 @@ const vpnPage=(()=>{
   exit:t('Preparing exit B and checking local listeners…','Готовим выход B и проверяем локальные порты…'),
   batch:t('Installing and checking each channel…','Устанавливаем и проверяем каждый канал…'),
   all:t('Checking all channels…','Проверяем все каналы…'),
-  install:flow?.channels?.some(vless)?t('Installing the relay and verifying TCP and XUDP…','Устанавливаем сервер и проверяем TCP и XUDP…'):
+  install:flow?.channels?.some(xudp)?t('Installing the relay and verifying TCP and XUDP…','Устанавливаем сервер и проверяем TCP и XUDP…'):
    t('Installing the relay and verifying TCP and UDP…','Устанавливаем сервер и проверяем TCP и UDP…'),
   remove:t('Removing the selected relay…','Удаляем выбранную службу…'),
   probe:t('Verifying both transports…','Проверяем оба транспорта…'),
@@ -221,7 +224,8 @@ const vpnPage=(()=>{
    const live=installation(record.id);
    return !!live&&snapshot.relay_available&&live.generation===record.generation&&live.fingerprint===record.fingerprint&&
     (record.change_pending?live.change_pending?.change_id===record.change_pending.change_id:
-     live.changeable&&!live.pro_managed&&!isExit(live)&&!pendingChange()&&!blocked(live.server)&&!exitBlocked(live));
+     live.method===record.method&&channelLab.info(live.method)&&live.changeable&&!live.pro_managed&&
+     !isExit(live)&&!pendingChange()&&!blocked(live.server)&&!exitBlocked(live));
   };
   if(!current())return;
   const started=()=>{operation='channel';paint();schedule()};
@@ -369,7 +373,7 @@ const vpnPage=(()=>{
    isExit(r)&&r.status==='paired'?`<b>${t('Paired with A','Связан с A')}</b><small>${t('Check via A. Remove A first.','Проверяйте через A. Сначала удалите A.')}</small>`:
    isExit(r)&&r.status==='retired'?`<b>${t('A removed. Remove this exit.','A удалён. Удалите этот выход.')}</b>`:
    r.change_pending?`<b class="error">${t('Change unconfirmed','Изменение не подтверждено')}</b>`:
-   r.status==='ready'?`<span class="badge">${icon('check',14)}${vless(r)?t('TCP and XUDP verified','TCP и XUDP проверены'):t('TCP and UDP verified','TCP и UDP проверены')}</span>`:
+   r.status==='ready'?`<span class="badge">${icon('check',14)}${xudp(r)?t('TCP and XUDP verified','TCP и XUDP проверены'):t('TCP and UDP verified','TCP и UDP проверены')}</span>`:
    r.status==='failed'?`<b class="error">${t('Check failed','Ошибка проверки')}</b>`:
    `<span class="muted">${t('Pending verification','Ожидает проверки')}</span>`;
   const duration=r.probe_ms==null?'':`${esc(r.probe_ms)} ${t('ms','мс')} · `;
@@ -393,17 +397,17 @@ const vpnPage=(()=>{
    <div class="stack tight"><h3>${endpoint(r)}</h3><small>${purpose(r)} · SSH ${esc(r.ssh_port)}</small>
     ${routeNote(r)}
     ${snapshot.relay_available?action('another',t('Add to this VPS','Добавить на этот VPS'),'plus','more',active):''}</div>
-   <div class="stack tight"><b>${channelLab.protocol(method(r))}</b><span>${vless(r)?'TLS 1.3':cipher(r)}</span><small>${channelLab.transport(method(r))}</small></div>
+   <div class="stack tight"><b>${esc(channelLab.protocol(method(r)))}</b><span>${engine(r)?channelLab.details(method(r)):cipher(r)}</span><small>${channelLab.transport(method(r))}</small></div>
    <div class="stack tight">${member?poolState(member):outage?
     `<b class="error">${status().outage}</b>`:
     (current?`<b class="accent">${status()[snapshot.connection]}</b>`:'')+verification(r)}</div>
    <div class="row actions">
     ${ready&&canConnect(r)&&!active?action('connect',t('Connect','Подключить'),'shield','primary'):''}
-    ${ready&&r.device&&methods.includes(method(r))?action('profile',t('Get profile','Получить профиль'),'down','primary'):''}
+    ${ready&&r.device&&channelLab.ss.includes(method(r))?action('profile',t('Get profile','Получить профиль'),'down','primary'):''}
     ${availableExit(r)&&snapshot.relay_available?action('entry',t('Set up entry A','Настроить вход A'),'arrow','primary',active):''}
     ${retryable(r)&&!r.change_pending&&snapshot.relay_available?action('retry',t('Continue installation','Продолжить установку'),'refresh','',active):''}
     ${r.changeable&&!r.change_pending&&!isExit(r)&&!exitBlocked(r)?r.pro_managed?`<small>${t('Edit in Pro','Изменение в «Профи»')}</small>`:
-     action('change',t('Edit','Изменить'),'edit','',active||!snapshot.relay_available||blocked(r.server)):''}
+     action('change',t('Edit','Изменить'),'edit','',active||!snapshot.relay_available||!channelLab.info(r.method)||blocked(r.server)):''}
     ${usable(r)?action('probe',t('Check','Проверить'),'pulse','',active):''}
     ${paired(r)?action('emergency',t('Emergency shutdown of B','Экстренно отключить B'),'','danger',active):
      action('remove',t('Remove','Удалить'),'','danger',active)}
@@ -445,7 +449,7 @@ const vpnPage=(()=>{
   const term=query.trim().toLowerCase();
   const matches=snapshot.installations.filter(r=>
    (filter==='all'||filter===r.status||filter===r.role||(!isExit(r)&&filter===(r.device?'device':'pc')))&&
-   [r.server+':'+r.port,method(r),cipher(r)].join(' ').toLowerCase().includes(term));
+   [r.server+':'+r.port,method(r),channelLab.label(method(r))].join(' ').toLowerCase().includes(term));
   const size=pageSize;
   offset=Math.min(offset,Math.max(0,Math.floor((matches.length-1)/size)*size));
   const selected=matches.slice(offset,offset+size);
@@ -472,8 +476,8 @@ const vpnPage=(()=>{
     t('Verify SSH again to recheck all ports. Forgetting the plan keeps installed services and keys.',
     'Снова сверьте SSH, чтобы проверить все порты. При удалении плана службы и ключи останутся.')}</small>
    <div class="row">
-    ${plan.relay_changed?'':btn('vpn-resume',t('Continue installation','Продолжить установку'),'arrow','primary',plan.id,disabled(locked()||blocked(plan.server)))}
-    ${plan.setup&&!plan.relay_changed?btn('vpn-edit-plan',t('Edit settings','Изменить настройки'),'','ghost',plan.id,disabled(locked()||blocked(plan.server))):''}
+    ${plan.relay_changed?'':btn('vpn-resume',t('Continue installation','Продолжить установку'),'arrow','primary',plan.id,disabled(locked()||!knownPlan(plan)||blocked(plan.server)))}
+    ${plan.setup&&!plan.relay_changed?btn('vpn-edit-plan',t('Edit settings','Изменить настройки'),'','ghost',plan.id,disabled(locked()||!knownPlan(plan)||blocked(plan.server))):''}
     ${btn('vpn-forget',t('Forget plan','Удалить план'),'','ghost',plan.id,disabled(locked()))}
    </div></section>`).join('');
  }
@@ -503,7 +507,7 @@ const vpnPage=(()=>{
  function newFlow(device,first=snapshot.installations[0],advanced=false){
   const server=first?.server||'',ssh_port=first?.ssh_port||22;
   const port=nextPort(server,ssh_port);
-  return {server,ssh_port,port,device,step:1,advanced,auto:!advanced,role:'direct',source:'',exit_id:'',channels:[{port,method:methods[0]}]};
+  return {server,ssh_port,port,device,step:1,advanced,auto:!advanced,role:'direct',source:'',exit_id:'',channels:[{port,method:defaultCipher}]};
  }
  function choice(action,value,label,selected){
   return btn('vpn-'+action,label,'','',value,`aria-pressed="${selected}" ${disabled(locked())}`);
@@ -514,22 +518,22 @@ const vpnPage=(()=>{
   const last=Number(channels.at(-1)?.port);
   const start=Number.isInteger(last)&&last>=1024&&last<=65535?last+1:24465;
   const port=nextPort(server,ssh_port,channels,start);
-  channels.push({port,method:methods[channels.length%methods.length]});
+  channels.push({port,method:channelLab.ss[channels.length%channelLab.ss.length]});
  }
  const cipherOptions=channelLab.cipherOptions;
  function plan(){
   const {channels,ssh_port}=flow;
   return `<section class="stack item plan">
-   <h3>Shadowsocks 2022 · VLESS TLS</h3>
+   <h3>${t('Direct channels','Прямые каналы')}</h3>
    <p>${t('Choose up to 16 ports. Each channel has its own service and key.','Выберите до 16 портов. У каждого канала своя служба и ключ.')}</p>
    ${num('ssh_port','SSH',ssh_port,65535)}
    <div class="switch">${[1,3,6,12].map(n=>choice('preset',n,n===3?t('All 3 ciphers','Все 3 шифра'):String(n),
-    n===channels.length&&channels.every((c,i)=>c.method===methods[i%methods.length]))).join('')}</div>
+    n===channels.length&&channels.every((c,i)=>c.method===channelLab.ss[i%channelLab.ss.length]))).join('')}</div>
    ${channels.map((c,i)=>`<div class="plan-line" data-plan="${i}">
     ${num('port',t('Port','Порт')+` ${i+1}`,c.port,65535,1024)}
     <div class="stack tight">
      <label>${t('Protocol','Протокол')} ${i+1}<select name="protocol">${channelLab.protocols(c.method)}</select></label>
-     ${vless(c)?'<small>TLS 1.3 · TCP + XUDP</small>':
+     ${engine(c)?`<small>${channelLab.details(c.method)}</small>`:
       `<label>${t('Cipher','Шифр')} ${i+1}<select name="cipher">${cipherOptions(c.method)}</select></label>`}
     </div>
     ${ib('vpn-drop',t('Remove row','Убрать строку')+` ${i+1}`,'close',i,channels.length===1)}
@@ -542,11 +546,11 @@ const vpnPage=(()=>{
   if(!device&&advanced&&flow.role==='direct')return plan();
   const desktop=!device&&flow.role==='direct';
   const channel=flow.channels[0];
-  const tls=desktop&&!flow.auto&&vless(channel);
-  const inputs=`<div class="cols">${num('ssh_port','SSH',ssh_port,65535)}${num('port',tls?'VPN · TCP':'VPN · TCP + UDP',port,65535,1024)}</div>`;
+  const socket=desktop&&!flow.auto?listener(channel):'TCP + UDP';
+  const inputs=`<div class="cols">${num('ssh_port','SSH',ssh_port,65535)}${num('port','VPN · '+socket,port,65535,1024)}</div>`;
   if(!flow.auto&&desktop)return `<section class="stack item plan">${inputs}
    <label>${t('Protocol','Протокол')}<select name="protocol">${channelLab.protocols(channel.method)}</select></label>
-   ${tls?'<small>TLS 1.3 · TCP + XUDP</small>':
+   ${engine(channel)?`<small>${channelLab.details(channel.method)}</small>`:
     `<label>${t('Cipher','Шифр')}<select name="cipher">${cipherOptions(channel.method)}</select></label>`}
   </section>`;
   if(!flow.auto)return `<section class="stack item plan">
@@ -578,10 +582,13 @@ const vpnPage=(()=>{
  }
  function preview(){
   const {channels,remove}=flow;
+  if(flow.auto)return `<div class="stack tight item">
+   <b>${t('Trial port','Порт для проб')} · ${esc(flow.port)}</b>
+   <small>${t('Choose what to install after comparing channels.','После сравнения выберите канал для установки.')}</small>
+  </div>`;
   return `<div class="stack tight item">
    <b>${remove?t('Services to remove','Служб к удалению'):t('Services to install','Служб к установке')} · ${channels.length}</b>
-   <small>${channels.some(vless)?channels.every(vless)?'VLESS TLS · TCP + XUDP':'Shadowsocks 2022 · VLESS TLS':'Shadowsocks 2022 · TCP + UDP'}</small>
-   ${channels.map(r=>`<div class="split"><b>${esc(r.port)}</b><span>${cipher(r)}</span></div>`).join('')}
+   ${channels.map(r=>`<div class="split"><b>${esc(r.port)} · ${listener(r)}</b><span>${cipher(r)}</span></div>`).join('')}
    ${routeNote(flow)}
   </div>`;
  }
@@ -642,8 +649,9 @@ const vpnPage=(()=>{
     r.ports.some(p=>p.state==='unknown')?t('Could not inspect sockets. Resolve the cause and check again.','Не удалось проверить сокеты. Устраните причину и повторите проверку.'):
     t('Choose a free port without stopping existing services.','Выберите свободный порт, не останавливая работающие службы.'));
   }
-  if(r.ports.some((p,i)=>p.firewall==='restricted'&&!vless(flow.channels[i])))
-   tips.push(t('Review inbound TCP and UDP rules on the VPS.','Проверьте правила входящих TCP и UDP на VPS.'));
+  const sockets=[...new Set(flow.channels.map(listener))];
+  if(r.ports.some(p=>p.firewall==='restricted'))
+   tips.push(t('Review inbound rules on the VPS.','Проверьте входящие правила на VPS.'));
   return `<section class="stack inspection" id="vpn-inspection">
    <div class="split"><h3 class="row ${good?'accent':'error'}" role="status">${icon(good?'check':'pulse')}${good?
     flow.auto?t('Ready for trials','Можно начать испытания'):t('Ready to install','Можно устанавливать'):t('Action needed','Нужны исправления')}</h3>
@@ -651,22 +659,22 @@ const vpnPage=(()=>{
    <div class="facts">${facts.map(([label,pass])=>`<span class="row ${pass?'':'error'}">
     ${icon(pass?'check':'close',15)}${label}</span>`).join('')}</div>
    <div class="sockets">
-    <small>${t('Port','Порт')}</small><small>${flow.channels.every(vless)?'TCP':flow.channels.some(vless)?t('Sockets','Сокеты'):'TCP + UDP'}</small><small>${t('Firewall','Файрвол')} · UFW</small>
-    ${r.ports.map((p,i)=>`<b>${esc(p.port)}</b><span class="${portOK(p)?'accent':'error'}">${p.state==='free'&&vless(flow.channels[i])?t('TCP free','TCP свободен'):portStates()[p.state]}</span>
+    <small>${t('Port','Порт')}</small><small>${sockets.length===1?sockets[0]:t('Sockets','Сокеты')}</small><small>${t('Firewall','Файрвол')} · UFW</small>
+    ${r.ports.map((p,i)=>`<b>${esc(p.port)}</b><span class="${portOK(p)?'accent':'error'}">${p.state==='free'?channelLab.free(method(flow.channels[i])):portStates()[p.state]}</span>
       <span class="${p.firewall==='restricted'?'error':p.firewall==='allowed'?'accent':'muted'}">${firewalls()[p.firewall]}</span>`).join('')}
    </div>
    ${tips.map(text=>`<p>${text}</p>`).join('')}
    ${swap.length?`<div class="stack tight item">
     ${swap.map(({from,to})=>`<div class="split"><b>${from} → ${to.port}</b><small>UFW · ${firewalls()[to.firewall]}</small></div>`).join('')}
     ${btn('vpn-suggest',t('Use free ports and recheck','Выбрать свободные порты и проверить'),'refresh','','',disabled(locked()))}</div>`:''}
-   <small>${flow.channels.every(vless)?t('Check inbound TCP on the VPS and at the provider. XUDP uses the same TLS connection.',
-    'Проверьте входящий TCP на VPS и у провайдера. XUDP передаётся через TLS.'):t('Local checks only. Verify TCP and UDP rules on the VPS and at the provider. Waymesh leaves firewalls unchanged.',
+   <small>${sockets.length===1&&sockets[0]!=='TCP + UDP'?t('Check inbound '+sockets[0]+' on the VPS and at the provider.',
+    'Проверьте входящий '+sockets[0]+' на VPS и у провайдера.'):t('Local checks only. Verify TCP and UDP rules on the VPS and at the provider. Waymesh leaves firewalls unchanged.',
     'Проверка локальная. Сверьте правила TCP и UDP на VPS и у провайдера. Waymesh не меняет файрвол.')}</small>
    ${canRepair(r)?packageOffer(r):''}
   </section>`;
  }
  function comparable(){
-  return flow.setup_id&&flow.role==='direct'&&!flow.id&&!flow.draft&&flow.channels.length<=4;
+  return flow.setup_id&&flow.role==='direct'&&!flow.id&&!flow.draft&&flow.channels.length<=channelLab.methods.length;
  }
  function trialNote(){
   return `<small>${t('Each test starts one temporary service on this VPS and removes it before the next test. Installation is separate.',
@@ -675,12 +683,21 @@ const vpnPage=(()=>{
  function startLab(compact=false){
   const {device,channels,server,ssh_port,report,setup_id}=flow;
   const suggested=report.suggested.filter(p=>p.firewall!=='restricted'&&p.port!==ssh_port&&!reserved(server,p.port,setup_id));
-  const choices=channels.length===1?[channels[0],...channelLab.seed(channels[0].port,!device)
-   .filter(c=>c.method!==method(channels[0]))]:channels;
+  const defaults=channelLab.seed(channels[0].port,!device);
+  const choices=flow.auto?defaults:channels.length===1?[channels[0],...defaults.filter(c=>c.method!==method(channels[0]))]:channels;
   flow.measured=false;
   flow.compact=compact;
-  flow.lab=channelLab.create({channels:choices,desktop:!device,uniqueMethod:true,limit:device?3:4,suggested,
-   onEdit:()=>{const footer=$('#lab-next');if(footer)footer.innerHTML=trialFooter()}});
+  flow.lab=channelLab.create({channels:choices,desktop:!device,uniqueMethod:true,suggested,
+   onEdit:()=>{
+    $('#lab-next').innerHTML=trialFooter();
+    $('[data-action="vpn-trial"]').outerHTML=trialButton();
+   }});
+ }
+ function trialButton(){
+  const all=flow.lab.all();
+  return btn('vpn-trial',all?t('Test all','Проверить все'):
+   flow.measured?t('Test again','Повторить пробы'):t('Test selected','Проверить выбранные'),
+   'pulse','',all?'all':'',disabled(locked()));
  }
  function trialFooter(compact=false){
   let chosen,reason='';
@@ -709,8 +726,9 @@ const vpnPage=(()=>{
    <span class="badge">${icon('server',15)} ${esc(flow.server)}</span></div>
    ${flow.lab.html()}
    ${trialNote()}
+   ${flow.lab.preview()}
    <div class="row">
-    ${btn('vpn-trial',flow.measured?t('Test again','Повторить пробы'):t('Test selected','Проверить выбранные'),'pulse','','',disabled(locked()))}
+    ${trialButton()}
     ${btn('vpn-close-lab',t('Back to server check','К проверке сервера'),'','ghost')}
    </div>
    <div id="lab-next" class="stack tight">${trialFooter()}</div>`;
@@ -736,8 +754,7 @@ const vpnPage=(()=>{
      t('Public VPS IPv4 address','Публичный IPv4-адрес VPS'),server,'placeholder="203.0.113.10" maxlength="15" inputmode="decimal" spellcheck="false"')}
     <small>${t('Private and shared (CGNAT) addresses are unsupported.','Приватные адреса и адреса за CGNAT не поддерживаются.')}</small>
     <div class="switch">${choice('mode','simple',t('Auto','Авто'),flow.auto)}${choice('mode','manual',t('Manual','Вручную'),!flow.auto&&!advanced)}${choice('mode','advanced',t('Advanced settings','Расширенные настройки'),advanced)}</div>
-    ${flow.auto?`<small>${device?t('Compare three Shadowsocks 2022 ciphers before installation.','Сравните три шифра Shadowsocks 2022 до установки.'):
-     t('Compare Shadowsocks 2022 (three ciphers) and VLESS TLS before installation.','Сравните Shadowsocks 2022 (три шифра) и VLESS TLS до установки.')}</small>`:''}
+    ${flow.auto?channelLab.preview(channelLab.seed(flow.port,!device)):''}
     ${advanced?chainOptions():''}
     ${ports()}`;
    submit=t('Check SSH fingerprint','Получить отпечаток SSH');
@@ -777,7 +794,7 @@ const vpnPage=(()=>{
     submit=isExit(flow)?t('Install exit B','Установить выход B'):canConnect(flow)&&!batch?t('Install & connect','Установить и подключить'):t('Install & verify','Установить и проверить');
     if(comparable()){
      if(flow.auto){
-      content=inventory(report)+`<h3>${device?'Shadowsocks 2022 × 3':'Shadowsocks 2022 × 3 · VLESS TLS'}</h3>${trialNote()}`;
+      content=inventory(report)+channelLab.preview(channelLab.seed(flow.port,!device))+trialNote();
       submit=t('Test channels','Проверить каналы');
      }
       content+=btn('vpn-open-lab',flow.auto?t('Customize tests','Настроить пробы'):t('Preliminary trials','Предварительные испытания'),'pulse','','',disabled(locked()));
@@ -852,11 +869,11 @@ const vpnPage=(()=>{
   if(!visible())return;
   try{
    const {format,server,port,key}=raw;
-   const selected=method(r),v1=selected===methods[0];
-   if(!methods.includes(selected)||server!==r.server||port!==r.port||
+   const selected=method(r),v1=selected===defaultCipher;
+   if(!channelLab.ss.includes(selected)||server!==r.server||port!==r.port||
       format!==(v1?'waymesh-client/v1':'waymesh-client/v2')||
       Object.keys(raw).length!==(v1?4:5)||(!v1&&raw.method!==selected))throw Error();
-   const bytes=selected===methods[1]?16:32;
+   const bytes=selected==='2022-blake3-aes-128-gcm'?16:32;
    if(typeof key!=='string'||key.length>44)throw Error();
    const decoded=atob(key);
    if(decoded.length!==bytes||btoa(decoded)!==key||decoded==='\0'.repeat(bytes))throw Error();
@@ -949,7 +966,7 @@ const vpnPage=(()=>{
   const server=flow.server.trim(),ssh_port=+flow.ssh_port,source=flow.source.trim();
   const batch=!flow.device&&flow.advanced&&flow.role==='direct';
   const desktop=!flow.device&&flow.role==='direct';
-  const single=flow.auto?methods[0]:desktop?flow.channels[0].method:flow.deviceCipher??methods[0];
+  const single=flow.auto?(desktop?channelLab.auto[0]:defaultCipher):desktop?flow.channels[0].method:flow.deviceCipher??defaultCipher;
   const channels=batch?flow.channels.map(c=>({port:+c.port,method:c.method})):[{port:+flow.port,method:single}];
   const exit=installation(flow.exit_id);
   if(flow.replace_id&&!snapshot.drafts?.some(d=>d.id===flow.replace_id&&d.setup&&!d.relay_changed))
@@ -961,7 +978,7 @@ const vpnPage=(()=>{
   else if(flow.role==='entry'&&(!availableExit(exit,flow.replace_id)||exit.source!==server))
    failure=t('Use the public IPv4 allowed on the selected exit.','Укажите внешний IPv4, разрешённый на выбранном выходе.');
   else if(blocked(server))failure=t('Retry cleanup before using this VPS.','Повторите очистку перед использованием этого VPS.');
-  else if(channels.length<1||channels.length>16||channels.some(c=>!(desktop?channelLab.methods:methods).includes(c.method)||!Number.isInteger(c.port)||c.port<1024||c.port>65535))
+  else if(channels.length<1||channels.length>16||channels.some(c=>!(desktop?channelLab.methods:channelLab.ss).includes(c.method)||!Number.isInteger(c.port)||c.port<1024||c.port>65535))
    failure=t('Choose 1–16 channels on ports 1024–65535.','Выберите от 1 до 16 каналов на портах 1024–65535.');
   else if(new Set(channels.map(c=>c.port)).size!==channels.length||
    channels.some(c=>c.port===ssh_port||reserved(server,c.port,flow.replace_id)))
@@ -980,7 +997,7 @@ const vpnPage=(()=>{
   login=null;
   const {server,ssh_port,device,advanced,channels,role,source,exit_id}=flow;
   flow={server,ssh_port,device,advanced,channels,role,source,exit_id,step:1,auto:!advanced&&!!flow.auto,expanded:true,replace_id:flow.setup_id||flow.replace_id,
-   port:channels[0].port,deviceCipher:methods.includes(channels[0].method)?channels[0].method:methods[0]};
+   port:channels[0].port,deviceCipher:channelLab.ss.includes(channels[0].method)?channels[0].method:defaultCipher};
  }
  async function savePlan(current){
   const {server,ssh_port,fingerprint,channels,role,device,batch,source,exit_id}=current;
@@ -1022,9 +1039,9 @@ const vpnPage=(()=>{
  }
  async function inspect(current){
   const {server,ssh_port,fingerprint,channels,source}=current;
-  const vless_ports=channels.filter(vless).map(c=>c.port);
+  const engine_channels=channels.filter(engine).map(c=>({port:c.port,method:method(c)}));
   const report=await withLogin('preflight',{server,ssh_port,fingerprint,ports:channels.map(c=>c.port),
-   ...(vless_ports.length?{vless_ports}:{}),...(isExit(current)?{source}:{})});
+   ...(engine_channels.length?{engine_channels}:{}),...(isExit(current)?{source}:{})});
   validateReport(report,channels);
   return report;
  }
@@ -1079,7 +1096,7 @@ const vpnPage=(()=>{
   current.channels=channels;
   current.port=channels[0].port;
   current.batch=channels.length>1;
-  current.advanced=current.batch||channels[0].method!==methods[0];
+  current.advanced=current.batch||channels[0].method!==defaultCipher;
   current.report=null;
   operation='plan';paint();
   if(!await savePlan(current))return false;
@@ -1097,15 +1114,15 @@ const vpnPage=(()=>{
   if(channels.some(c=>c.port===flow.ssh_port||reserved(flow.server,c.port,flow.setup_id)))
    throw Error(t('Choose free ports different from SSH.','Выберите свободные порты, отличные от SSH.'));
  }
- function compare(){
+ function compare(all=false){
   const f=flow;
-  if(!f.lab||!authorised(f)||!comparable()||!readyToInstall(f.report))return;
+  if(!f.lab||f.lab.all()!==all||!authorised(f)||!comparable()||!readyToInstall(f.report))return;
   const declared=new Map();
   let channels;
   try{
    channels=f.lab.tests();
    allowedPorts(channels);
-   for(const c of channels)if(!declared.has(c.port)||!vless(c))declared.set(c.port,c);
+   for(const c of channels)if(!declared.has(c.port)||!engine(c))declared.set(c.port,c);
   }catch(error){failure=error.message;paint();return}
   const external=channels.some(c=>!f.channels.some(d=>d.port===c.port)&&
    !f.report.suggested.some(p=>p.port===c.port&&p.firewall!=='restricted'));
@@ -1121,7 +1138,7 @@ const vpnPage=(()=>{
   run('trial',async()=>{
    try{
     if(external&&!await replaceSelection(f,[...declared.values()],current))return;
-    await f.lab.run({current,progress:(index,total)=>{group.done=index+1;group.total=total;paint()},
+    await f.lab.run({all,current,progress:(index,total)=>{group.done=index+1;group.total=total;paint()},
      send:(channels,index)=>withLogin('trial',{server,ssh_port,fingerprint,setup_id:f.setup_id,channels,index})});
     f.measured=true;
    }catch{
@@ -1279,7 +1296,7 @@ const vpnPage=(()=>{
   switch(name){
    case 'vpn-open-lab':case 'vpn-trial':case 'vpn-close-lab':case 'vpn-lab-details':
     if(flow?.step!==4||!comparable()||!authorised(flow)||!readyToInstall(flow.report))return;
-    if(name==='vpn-trial')return compare();
+    if(name==='vpn-trial')return compare(id==='all');
     if(name==='vpn-lab-details'){flow.compact=false;break}
     if(name==='vpn-open-lab')startLab();else flow.lab=null;
     break;
@@ -1288,7 +1305,7 @@ const vpnPage=(()=>{
     break;
    case 'vpn-resume':case 'vpn-edit-plan':case 'vpn-forget':{
     const plan=snapshot.drafts?.find(d=>d.id===id);
-    if(!plan||snapshot.active_id||name!=='vpn-forget'&&(plan.relay_changed||blocked(plan.server)))return;
+    if(!plan||snapshot.active_id||name!=='vpn-forget'&&(plan.relay_changed||!knownPlan(plan)||blocked(plan.server)))return;
     if(name==='vpn-forget'){
      if(confirm(t('Forget this plan? Existing services and keys stay in place.',
       'Удалить план? Установленные службы и ключи останутся.')))run('forget',()=>api('vps/forget-plan',{id}));
@@ -1297,7 +1314,7 @@ const vpnPage=(()=>{
      outcome=null;
      if(setup){
       const saved={server,ssh_port,channels:structuredClone(channels),fingerprint,setup_id:id,
-       source:'',exit_id:'',port:channels[0].port,advanced:setup.batch||setup.role!=='direct'||method(channels[0])!==methods[0],...setup};
+       source:'',exit_id:'',port:channels[0].port,advanced:setup.batch||setup.role!=='direct'||method(channels[0])!==defaultCipher,...setup};
       if(name==='vpn-edit-plan'){
        flow=saved;editSettings();break;
       }
@@ -1382,7 +1399,7 @@ const vpnPage=(()=>{
     flow.auto=id==='simple';
     break;
    case 'vpn-preset':
-    flow.channels=[{port:flow.channels[0].port,method:methods[0]}];
+    flow.channels=[{port:flow.channels[0].port,method:defaultCipher}];
     while(flow.channels.length<Math.min(16,+id))addChannel();
     break;
    case 'vpn-append':if(flow.channels.length<16)addChannel();break;
@@ -1398,9 +1415,9 @@ const vpnPage=(()=>{
     flow.device=id==='device';
     break;
    case 'vpn-method':flow.key=id==='key';break;
-   case 'vpn-profile':if(usable(r)&&r.device&&r.status==='ready'&&methods.includes(method(r)))profile(r);return;
+   case 'vpn-profile':if(usable(r)&&r.device&&r.status==='ready'&&channelLab.ss.includes(method(r)))profile(r);return;
    case 'vpn-download':{
-    if(!usable(r)||!r.device||r.status!=='ready'||!methods.includes(method(r)))return;
+    if(!usable(r)||!r.device||r.status!=='ready'||!channelLab.ss.includes(method(r)))return;
     closeModal();run('export',()=>download(r));return;
    }
    case 'vpn-retry':case 'vpn-remove':case 'vpn-emergency':
@@ -1413,7 +1430,7 @@ const vpnPage=(()=>{
    case 'vpn-probe':
     if(usable(r)&&!snapshot.active_id)run('probe',async()=>{
      await api('vps/probe',{id});
-     if(visible())notify(vless(r)?t('TCP and XUDP authenticated.','Проверка TCP и XUDP пройдена.'):
+     if(visible())notify(xudp(r)?t('TCP and XUDP authenticated.','Проверка TCP и XUDP пройдена.'):
       t('TCP and UDP authenticated.','Проверка TCP и UDP пройдена.'));
     });
     return;

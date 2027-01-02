@@ -2,9 +2,10 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {join}=require('node:path');
-const {fixture,savedSetup,activateSetup}=require('./browser-fixture.cjs');
+const {fixture,fulfillVps,savedSetup,activateSetup}=require('./browser-fixture.cjs');
 const server='32.10.0.1',port=24465,ssh_port=22,fingerprint='SHA256:'+'A'.repeat(43);
 const methods=['2022-blake3-aes-256-gcm','2022-blake3-aes-128-gcm','2022-blake3-chacha20-poly1305','vless-tls'];
+const auto=[methods[0],methods[3],'hysteria2','wireguard'];
 const record=fields=>({server,port,ssh_port,fingerprint,method:methods[0],id:crypto.randomUUID(),
  role:'direct',status:'ready',generation:1,device:false,changeable:true,change_pending:null,...fields});
 const socket=port=>({port,state:'free',firewall:'unknown'});
@@ -22,7 +23,7 @@ async function open(t,fields,respond){
    const request=route.request(),url=new URL(request.url());
    assert.ok(request.headers().authorization?.startsWith('Bearer '));
    assert.ok(!url.search&&!request.url().includes(secret)&&!request.url().includes(uuid));
-   if(url.pathname==='/api/vps')return route.fulfill({json:state});
+   if(url.pathname==='/api/vps')return fulfillVps(route,state);
    const name=url.pathname.split('/').at(-1),input=request.postDataJSON();
    calls.push(name);
    if(name==='discover'){
@@ -38,7 +39,8 @@ async function open(t,fields,respond){
    if(name==='preflight'){
     const channels=state.drafts[0].channels;
     assert.deepEqual(input.ports,channels.map(c=>c.port));
-    assert.deepEqual(input.vless_ports??[],channels.filter(c=>c.method===methods[3]).map(c=>c.port));
+    assert.ok(!('vless_ports' in input));
+    assert.deepEqual(input.engine_channels??[],channels.filter(c=>!methods.slice(0,3).includes(c.method)));
     return route.fulfill({json:scan(input.ports)});
    }
    const data=await respond(name,input,state,uuid);
@@ -76,20 +78,20 @@ async function open(t,fields,respond){
  return {...page,inspect,confirm,privateState,preview,secret,uuid,state,calls};
 }
 
-test('Auto ranks three SS ciphers and VLESS on the same port, then replaces and rechecks the approved plan',async t=>{
+test('Auto previews and ranks catalog defaults on one port, then replaces and rechecks the approved plan',async t=>{
  let original;
  const {find,p,click,calls,inspect,submit,until,fits,errors,privateState,preview}=await open(t,{},(name,input,state)=>{
   if(name==='trial'){
    original??=state.drafts[0].id;
    assert.equal(original,input.setup_id);
-   assert.deepEqual(input.channels,methods.map(method=>({port,method})));
+   assert.deepEqual(input.channels,auto.map(method=>({port,method})));
    return result(input,input.index===1?{udp_ms:null,median_ms:null}:{});
   }
   if(name==='install'){
    assert.notEqual(input.setup_id,original);
-   assert.equal(input.method,methods[3]);
+   assert.equal(input.method,'wireguard');
    assert.equal(input.port,port);
-   state.installations=[record({method:methods[3]})];
+   state.installations=[record({method:input.method})];
    return {id:state.installations[0].id};
   }
   assert.equal(name,'connect');
@@ -100,6 +102,9 @@ test('Auto ranks three SS ciphers and VLESS on the same port, then replaces and 
  await inspect();
  await until('Test channels');
  await until('Ready for trials');
+ await until('Upload to VPS · 160 MiB');
+ assert.equal(await find('.lab-preview span').textContent(),'AES-256-GCM · VLESS TLS · Hysteria 2 · WireGuard');
+ await preview('catalog-auto');
  assert.deepEqual(calls,['discover','save-plan','preflight']);
  await submit();
  await until('Install & connect');
@@ -109,15 +114,83 @@ test('Auto ranks three SS ciphers and VLESS on the same port, then replaces and 
  assert.equal(await find('[data-lab-row]').count(),4);
  assert.equal(await find('[data-lab-row="3"] [data-lab=use]').inputValue(),'primary');
  assert.match(await find('[data-lab-row="1"]').textContent(),/Incomplete/);
- assert.match(await find('[data-lab-row="3"]').textContent(),/XUDP 45 ms/);
+ assert.match(await find('[data-lab-row="3"]').textContent(),/UDP 45 ms/);
  assert.deepEqual(calls.slice(3),Array(4).fill('trial'));
  await privateState();
  await click('language');await click('theme');await preview('channel-lab');
  await p.setViewportSize({width:360,height:800});await fits();
  await preview('channel-lab-mobile');
  await click('language');await submit();
- await until('TCP and XUDP verified');
+ await until('TCP and UDP verified');
  assert.deepEqual(calls.slice(7),['save-plan','preflight','install','connect']);
+ assert.deepEqual(errors,[]);
+});
+
+test('Only Test all starts all catalog rows, even after manual edits. Both locales preview upload cost',async t=>{
+ const indexes=[];
+ const {p,state,find,click,calls,inspect,until,preview,fits,errors}=await open(t,{},(name,input,state)=>{
+  assert.equal(name,'trial');
+  assert.equal(input.index,indexes.length);
+  assert.deepEqual(input.channels,state.methods.map(({method,auto})=>({port:auto?port:20000,method})));
+  indexes.push(input.index);
+  return result(input);
+ });
+ assert.equal(state.methods.length,13);
+ await inspect();await click('vpn-open-lab');
+ await find('[data-lab=all]').click();
+ await until('Upload to VPS · 520 MiB');
+ assert.match(await find('.lab-preview span').textContent(),/Sail\/1 \(experimental\)/);
+ assert.equal(await find('[data-lab-row]').count(),13);
+ assert.equal(await find('[data-lab=protocol]').first().locator('option').count(),11);
+ assert.equal(await find('[data-lab=cipher]').count(),3);
+ assert.equal(await find('[data-action=vpn-trial]').getAttribute('data-value'),'all');
+ await find('[data-lab=test]').last().uncheck();
+ await until('Test selected');await until('Upload to VPS · 480 MiB');
+ await find('[data-lab=test]').last().check();
+ await until('Test all');await until('Upload to VPS · 520 MiB');
+ await find('[data-lab=auto]').click();
+ await until('Upload to VPS · 160 MiB');
+ for(let i=4;i<13;i++)await find('[data-lab=add]').click();
+ await until('Test all');await until('Upload to VPS · 520 MiB');
+ await find('[data-lab=all]').click();
+ await click('language');
+ await until('Проверить все');await until('Отправка на VPS · 520 МиБ');
+ assert.match(await find('.lab-preview span').textContent(),/Sail\/1 \(экспериментальный\)/);
+ await fits();await preview('catalog-all');
+ await p.setViewportSize({width:360,height:800});await fits();
+ await find('[data-action=vpn-trial]').evaluate(button=>button.scrollIntoView({block:'center'}));
+ assert.ok(await find('[data-action=vpn-trial]').evaluate(button=>button.getBoundingClientRect().bottom<=innerHeight));
+ assert.ok(await find('.lab-preview').evaluate(card=>card.getBoundingClientRect().top>=0));
+ assert.deepEqual(calls,['discover','save-plan','preflight']);
+ await click('vpn-trial','all');
+ await until('Установить и проверить');
+ assert.equal(await find('[data-lab-row="12"] [data-lab=use]').inputValue(),'primary');
+ assert.equal(await find('[data-lab-row="11"] [data-lab=use]').inputValue(),'backup');
+ assert.deepEqual(indexes,Array.from({length:13},(_,i)=>i));
+ assert.deepEqual(errors,[]);
+});
+
+test('The owner catalog controls Auto membership, label escaping and upload estimates',async t=>{
+ const {state,find,p,click,calls,inspect,submit,until,errors}=await open(t,{},(name,input)=>{
+  assert.equal(name,'trial');
+  assert.deepEqual(input.channels,[{port,method:'tuic'},{port,method:'vmess'}]);
+  return result(input);
+ });
+ state.methods.reverse();
+ for(const c of state.methods)c.auto=['tuic','vmess'].includes(c.method);
+ state.methods.find(c=>c.method==='tuic').label='<img src=oops>';
+ state.relay_bytes=1234;
+ await click('vpn-refresh');
+ await until('Upload to VPS · 2468 bytes');
+ assert.equal(await find('.lab-preview span').textContent(),'<img src=oops> · VMess');
+ assert.equal(await p.locator('.lab-preview img').count(),0);
+ await click('vpn-mode','manual');await click('vpn-role','device');
+ assert.equal(await find('[name=deviceCipher]').inputValue(),methods[0]);
+ await click('vpn-role','pc');await find('[name=protocol]').selectOption('wireguard');
+ await click('vpn-mode','simple');
+ await inspect();await until('Upload to VPS · 2468 bytes');
+ await submit();await until('Install & connect');
+ assert.deepEqual(calls,['discover','save-plan','preflight','trial','trial']);
  assert.deepEqual(errors,[]);
 });
 
@@ -129,7 +202,7 @@ test('Manual comparison invalidates changed measurements, ranks ties, excludes r
    return result(input,{median_ms:60,tcp_ms:55,udp_ms:round===1?55:57-input.index});
   }
   assert.equal(name,'batch');
-  assert.deepEqual(input.channels,[{port:20000,method:methods[3]},{port,method:methods[0]}]);
+  assert.deepEqual(input.channels,[{port:20000,method:'wireguard'},{port,method:methods[0]}]);
   state.installations=input.channels.map(record);
   return {results:state.installations};
  });
@@ -262,7 +335,11 @@ test('A device compares SS only and requires explicit profile replacement and ro
   return {id:installed.id,generation:2,outcome:'committed',verified:true,profiles_invalidated:true};
  });
  await click('vpn-role','device');
- await inspect();await submit();await until('Install & verify');
+ await inspect();await until('Upload to VPS · 120 MiB');
+ await click('vpn-open-lab');
+ assert.equal(await find('[data-lab=all]').count(),0);
+ assert.equal(await find('[data-lab-row]').count(),3);
+ await click('vpn-close-lab');await submit();await until('Install & verify');
  assert.equal(await find('[data-lab=protocol]').count(),0);
  await submit();await click('vpn-change');await confirm();
  assert.equal(await find('[name=protocol]').count(),0);
@@ -344,6 +421,23 @@ test('Cleanup blocks only the affected VPS, including probes, profiles and pools
  await click('vpn-refresh');await until('VPN disconnected');
  await p.locator('[data-action=vpn-cleanup]:enabled').waitFor();
  assert.deepEqual(calls,[]);assert.deepEqual(errors,[]);
+});
+
+test('A missing method locks channel edits and draft reuse without hiding trial recovery',async t=>{
+ const other={server:'32.10.0.2',id:crypto.randomUUID(),ssh_port,port:23000,fingerprint};
+ const saved=record({method:'tuic'});
+ const plan={server,ssh_port,fingerprint,id:crypto.randomUUID(),channels:[{port:24000,method:'tuic'}],
+  setup:{batch:false,device:false,role:'direct'}};
+ const {state,find,click,calls,errors}=await open(t,{installations:[saved],drafts:[plan],trial_pending:[other]},()=>assert.fail());
+ assert.ok(await find('[data-action=vpn-change]').isEnabled());
+ state.methods=state.methods.filter(c=>c.method!=='tuic');
+ await click('vpn-refresh');
+ await find('[data-action=vpn-change]:disabled').waitFor();
+ assert.ok(await find('[data-action=vpn-edit-plan]').isDisabled());
+ assert.ok(await find('[data-action=vpn-resume]').isDisabled());
+ assert.ok(await find('[data-action=vpn-cleanup]').isEnabled());
+ assert.deepEqual(calls,[]);
+ assert.deepEqual(errors,[]);
 });
 
 test('Manual desktop can install VLESS without trials. Device setup never inherits VLESS',async t=>{

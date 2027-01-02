@@ -482,6 +482,15 @@ dialog [hidden]{display:none}
 .lab-result span b{color:var(--fg)}
 .lab-target,.lab-warning,.lab-pin{padding:12px 14px;border-radius:12px;overflow-wrap:anywhere}
 .lab-target{background:var(--tint);color:var(--accent)}
+.lab-preview{background:var(--tint);border-radius:11px;padding:12px 14px;overflow-wrap:anywhere}
+.lab-preview b{color:var(--accent)}
+.lab-preview span{line-height:1.45}
+dialog .foot:has(.lab-preview){padding:9px 0;gap:8px}
+dialog .foot .lab-preview{flex:1 0 100%;font-size:13px;padding:8px 10px;gap:3px}
+@media(max-height:500px){
+ dialog .foot:has(.lab-preview){position:static}
+}
+.lab-row .stack{min-width:0;overflow-wrap:anywhere}
 .lab-warning,.lab-recovery{background:var(--rose);color:var(--red)}
 .lab-recovery{border-color:color-mix(in srgb,var(--red) 40%,var(--border))}
 .lab-pin{background:var(--panel);user-select:all;word-break:break-all}
