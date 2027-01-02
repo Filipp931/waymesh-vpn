@@ -12,10 +12,22 @@ pub(super) fn alias(target: SocketAddr) -> SocketAddr {
 }
 
 impl Egress {
+    pub(super) fn fixture_targets(self) -> impl Iterator<Item = SocketAddr> {
+        let targets = match self {
+            Self::Fixture(first, second) => [Some(first), second],
+            _ => [None, None],
+        };
+        targets
+            .into_iter()
+            .flatten()
+            .filter(|target| target.ip().is_loopback())
+    }
+
     pub(super) fn fixture_socket(self, addr: SocketAddr) -> SocketAddr {
-        if let Self::Fixture(target) = self {
-            assert!(target.ip().is_loopback() && addr == alias(target));
-            target
+        if matches!(self, Self::Fixture(..)) {
+            self.fixture_targets()
+                .find(|&target| addr == alias(target))
+                .unwrap()
         } else {
             addr
         }
@@ -86,7 +98,7 @@ async fn forwarding(protocol: Protocol) {
     let tcp = TcpListener::bind(LOCAL).await.unwrap();
     let target = tcp.local_addr().unwrap();
     let udp = UdpSocket::bind(target).await.unwrap();
-    let (client, server) = launch(protocol, Egress::Fixture(target)).await;
+    let (client, server) = launch(protocol, Egress::Fixture(target, None)).await;
     let target = alias(target);
     const SIZES: [usize; 3] = [1200, 1372, 1472];
     let payload: Vec<u8> = (0..65_537).map(|i| (i % 251) as u8).collect();
@@ -129,6 +141,50 @@ async fn forwarding(protocol: Protocol) {
     })
     .await
     .unwrap_or_else(|_| panic!("timed out forwarding {protocol}"));
+    client.stop().await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn wireguard_tun_returns_late_udp_replies_from_both_requested_ports() {
+    use sail_netstack::{emit_udp_packet, parse_ip_packet, parse_udp_datagram};
+    use waymesh_link::desktop::TUN_IP;
+
+    let first = UdpSocket::bind(LOCAL).await.unwrap();
+    let second = UdpSocket::bind(LOCAL).await.unwrap();
+    let policy = Egress::Fixture(
+        first.local_addr().unwrap(),
+        Some(second.local_addr().unwrap()),
+    );
+    let (client, server) = launch(Protocol::Wireguard, policy).await;
+    let mut flow = client.attach_tun(1400, 8).await.unwrap();
+    let source = SocketAddr::from((TUN_IP, 31000));
+
+    timeout(LIMIT, async {
+        // Keep one TUN association and let both requests reach the application
+        // before answering the second one first.
+        let mut requests = Vec::new();
+        for (socket, marker) in [(&first, 1u8), (&second, 2)] {
+            let target = alias(socket.local_addr().unwrap());
+            let packet = emit_udp_packet(source, target, &[marker], 64, marker.into()).unwrap();
+            flow.uplink.send(packet).await.unwrap();
+            let mut buf = [0; 2];
+            let (n, relay) = socket.recv_from(&mut buf).await.unwrap();
+            assert_eq!(buf[..n], [marker]);
+            requests.push((socket, relay, target, marker));
+        }
+        assert_eq!(requests[0].1, requests[1].1);
+        for (socket, relay, target, marker) in requests.into_iter().rev() {
+            socket.send_to(&[marker], relay).await.unwrap();
+            let packet = flow.downlink.recv().await.unwrap();
+            let reply = parse_udp_datagram(parse_ip_packet(&packet, true).unwrap(), true).unwrap();
+            assert_eq!((reply.source, reply.destination), (target, source));
+            assert_eq!(reply.payload, [marker]);
+        }
+    })
+    .await
+    .unwrap();
+    client.detach_tun().await.unwrap();
     client.stop().await.unwrap();
     server.stop().await.unwrap();
 }
@@ -190,7 +246,7 @@ async fn later_udp_packets_cannot_change_policy_or_inject_a_reply() {
     let mut relay = UdpRelay {
         socket: Arc::new(UdpSocket::bind(LOCAL).await.unwrap()),
         targets: Arc::new(Mutex::new(HashSet::new())),
-        policy: Egress::Fixture(target),
+        policy: Egress::Fixture(target, None),
     };
     let addr = relay.socket.local_addr().unwrap();
     let target = alias(target);

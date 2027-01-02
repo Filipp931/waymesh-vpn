@@ -7,26 +7,59 @@ use sail_netstack::{
 use shadowsocks_service::shadowsocks::{
     ProxyListener, ProxySocket, config::ServerType, context::Context, relay::socks5::Address,
 };
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+use std::{
+    collections::HashSet,
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    sync::atomic::{AtomicU64, Ordering},
+};
 use tokio::{
     io::{DuplexStream, duplex},
+    net::TcpSocket,
     task::JoinSet,
 };
 use waymesh_engine::{Egress, Server, ServerConfig, Transport, generate_pair_for};
 use waymesh_link::{Endpoint, Method, PROBE_ADDR, PROBE_LEN, desktop::TUN_IP};
 
-async fn relay(protocol: Protocol) -> (ChannelEndpoint, Server, ServerConfig) {
-    let local = (Ipv4Addr::LOCALHOST, 0);
-    let addr = match protocol.transport() {
-        Transport::Tcp => TcpListener::bind(local).unwrap().local_addr().unwrap(),
-        Transport::Udp => UdpSocket::bind(local).unwrap().local_addr().unwrap(),
+// Reserve both transports until the pair is ready. Keep the unused socket
+// through restarts so other fixtures cannot claim this relay's port.
+struct PortGuard {
+    tcp: Option<TcpSocket>,
+    udp: Option<UdpSocket>,
+}
+
+async fn relay(protocol: Protocol) -> (ChannelEndpoint, Server, ServerConfig, PortGuard) {
+    let mut rejected = Vec::new();
+    let (addr, tcp, udp) = loop {
+        let tcp = TcpSocket::new_v4().unwrap();
+        tcp.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let addr = tcp.local_addr().unwrap();
+        match UdpSocket::bind(addr) {
+            Ok(udp) => break (addr, tcp, udp),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => rejected.push(tcp),
+            Err(err) => panic!("UDP reservation failed: {:?}", err.kind()),
+        }
+        assert!(rejected.len() < 128, "no matching UDP port");
     };
     let (client, config) = generate_pair_for(protocol, addr, addr).unwrap();
-    (
-        client.into(),
-        config.start(Egress::ProbesOnly).await.unwrap(),
-        config,
-    )
+    let mut guard = PortGuard {
+        tcp: Some(tcp),
+        udp: Some(udp),
+    };
+    match protocol.transport() {
+        Transport::Tcp => guard.tcp = None,
+        Transport::Udp => guard.udp = None,
+    }
+    let server = config
+        .start(Egress::ProbesOnly)
+        .await
+        .unwrap_or_else(|e| panic!("cannot start {protocol}: {e:?}"));
+    (client.into(), server, config, guard)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Echo {
+    Tcp(Method, u8),
+    Udp(Method, u8, u64),
 }
 
 // Use the original shadowsocks-rust server implementation on loopback.
@@ -34,7 +67,7 @@ async fn relay(protocol: Protocol) -> (ChannelEndpoint, Server, ServerConfig) {
 async fn ss(
     method: Method,
     tasks: &mut JoinSet<()>,
-    observed: mpsc::Sender<(Method, u8, u8)>,
+    observed: mpsc::Sender<Echo>,
 ) -> ChannelEndpoint {
     let mut endpoint = Endpoint::generate_with_method(Ipv4Addr::LOCALHOST, 1024, method).unwrap();
     let mut config = endpoint.server_config().unwrap();
@@ -61,19 +94,28 @@ async fn ss(
             );
             let mut data = [0; PROBE_LEN];
             stream.read_exact(&mut data).await.unwrap();
-            tcp_observed.try_send((method, 6, data[0])).unwrap();
+            tcp_observed.try_send(Echo::Tcp(method, data[0])).unwrap();
             stream.write_all(&data).await.unwrap();
         }
     });
     tasks.spawn(async move {
+        // shadowsocks 1.25 caches UDP ciphers by method, key pointer and
+        // session ID. A new fixture can reuse a previous key's allocation.
+        static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+        let mut session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         let mut buf = vec![0; 65536];
         loop {
             let (n, peer, target, _, control) = udp.recv_from_with_ctrl(&mut buf).await.unwrap();
             assert_eq!(n, PROBE_LEN);
             assert_eq!(target, Address::SocketAddress(PROBE_ADDR));
-            observed.try_send((method, 17, buf[0])).unwrap();
             let mut reply = control.unwrap();
-            reply.server_session_id = 1234567;
+            if session == reply.client_session_id {
+                session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+            }
+            reply.server_session_id = session;
+            observed
+                .try_send(Echo::Udp(method, buf[0], reply.server_session_id))
+                .unwrap();
             udp.send_to_with_ctrl(peer, &target, &reply, &buf[..n])
                 .await
                 .unwrap();
@@ -155,8 +197,8 @@ async fn active_wireguard_probes_keep_the_tun_live_then_fail_over_and_recover() 
 }
 
 async fn loss_and_recovery(primary: Protocol, backup: Protocol) {
-    let (first, a, primary_config) = relay(primary).await;
-    let (second, b, _) = relay(backup).await;
+    let (first, a, primary_config, _first_port) = relay(primary).await;
+    let (second, b, _, _second_port) = relay(backup).await;
     let endpoints = [first, second];
     let (switch, bridge) = bridge();
     let (mut device, mut peer) = duplex(65536);
@@ -224,13 +266,14 @@ async fn loss_and_recovery(primary: Protocol, backup: Protocol) {
 
 #[tokio::test]
 async fn mixed_switches_reuse_the_adapter_and_interoperate_with_all_three_ss_methods() {
+    let mut sessions = HashSet::new();
     for protocol in Protocol::ALL {
-        mixed_switches(protocol).await;
+        mixed_switches(protocol, &mut sessions).await;
     }
 }
 
-async fn mixed_switches(protocol: Protocol) {
-    let (first, server, _) = relay(protocol).await;
+async fn mixed_switches(protocol: Protocol, sessions: &mut HashSet<u64>) {
+    let (first, server, _, _port) = relay(protocol).await;
     let mut tasks = JoinSet::new();
     let (record, mut observed) = mpsc::channel(8);
     let mut channels = vec![first];
@@ -264,9 +307,13 @@ async fn mixed_switches(protocol: Protocol) {
     .unwrap()
     .unwrap();
     for (marker, method) in [2, 4, 6].into_iter().zip(Method::ALL) {
-        for transport in [17, 6] {
-            assert_eq!(observed.try_recv().unwrap(), (method, transport, marker));
-        }
+        let Echo::Udp(seen, data, session) = observed.try_recv().unwrap() else {
+            panic!("expected UDP before TCP");
+        };
+        assert_eq!((seen, data), (method, marker));
+        assert_ne!(session, 0);
+        assert!(sessions.insert(session), "reused SS server session");
+        assert_eq!(observed.try_recv().unwrap(), Echo::Tcp(method, marker));
     }
     assert!(observed.try_recv().is_err());
     server.stop().await.unwrap();

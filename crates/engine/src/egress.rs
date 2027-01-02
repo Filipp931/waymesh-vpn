@@ -32,7 +32,7 @@ pub enum Egress {
     /// In addition to probes, allow public off-host IPv4 addresses on Linux.
     Relay,
     #[cfg(test)]
-    Fixture(SocketAddr),
+    Fixture(SocketAddr, Option<SocketAddr>),
 }
 
 pub(crate) struct Gate {
@@ -74,8 +74,10 @@ impl Egress {
 
     fn allows(self, addr: SocketAddr) -> bool {
         #[cfg(test)]
-        if let Self::Fixture(target) = self {
-            return target.ip().is_loopback() && addr == tests::alias(target);
+        if matches!(self, Self::Fixture(..)) {
+            return self
+                .fixture_targets()
+                .any(|target| addr == tests::alias(target));
         }
         self == Self::Relay && allows_public(addr)
     }
@@ -242,7 +244,7 @@ impl DatagramRecv for UdpRelay {
             loop {
                 let (size, source) = self.socket.recv_from(buf).await?;
                 #[cfg(test)]
-                let source = if self.policy == Egress::Fixture(source) {
+                let source = if self.policy.fixture_targets().any(|target| target == source) {
                     tests::alias(source)
                 } else {
                     source
