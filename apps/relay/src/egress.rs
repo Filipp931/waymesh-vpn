@@ -50,6 +50,7 @@ pub struct Route {
     pub role: RelayRole,
     pub policy: Egress,
     pub client: SharedContext,
+    pub probe_only: bool,
 }
 
 impl Route {
@@ -58,6 +59,16 @@ impl Route {
             role,
             policy,
             client: Context::new_shared(ServerType::Local),
+            probe_only: false,
+        })
+    }
+
+    pub fn probes() -> Arc<Self> {
+        Arc::new(Self {
+            role: RelayRole::Direct,
+            policy: Egress::default(),
+            client: Context::new_shared(ServerType::Local),
+            probe_only: true,
         })
     }
 

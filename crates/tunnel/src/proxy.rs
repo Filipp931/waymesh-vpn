@@ -32,16 +32,20 @@ fn server(endpoint: &Endpoint) -> Result<ServerInstanceConfig, Error> {
     Ok(ServerInstanceConfig::with_server_config(config))
 }
 
-pub(crate) struct Proxy<'a> {
-    endpoints: &'a [Endpoint],
+pub(crate) struct Proxy {
+    endpoints: Vec<Endpoint>,
     balancer: PingBalancer,
+}
+
+pub(crate) trait Selector {
+    async fn select(&self, index: usize, restart: bool) -> Result<(), Error>;
 }
 
 /// UdpAssociationManager caches by source SocketAddr, even across a server
 /// replacement. Reserve the sources before any TUN traffic and never lend
 /// a probe socket to another candidate (or back to the OS during a session).
-pub(crate) struct Probes<'a, T> {
-    proxy: Proxy<'a>,
+pub(crate) struct Probes<T, P = Proxy> {
+    proxy: P,
     sources: Vec<Bank<T>>,
 }
 
@@ -72,8 +76,8 @@ impl Cursor {
     }
 }
 
-impl<'a> Proxy<'a> {
-    pub async fn new(endpoints: &'a [Endpoint], index: usize) -> Result<Self, Error> {
+impl Proxy {
+    pub async fn new(endpoints: &[Endpoint], index: usize) -> Result<Self, Error> {
         // The TUN may split a single request across several writes to the relay.
         let mut context = ServiceContext::new();
         let mut opts = context.connect_opts_ref().clone();
@@ -83,7 +87,7 @@ impl<'a> Proxy<'a> {
         builder.add_server(server(&endpoints[index])?);
         let balancer = builder.build().await.map_err(|_| Error::Relay)?;
         Ok(Self {
-            endpoints,
+            endpoints: endpoints.to_vec(),
             balancer,
         })
     }
@@ -94,30 +98,16 @@ impl<'a> Proxy<'a> {
 
     pub async fn bind_probes<T>(
         self,
-        mut bind: impl AsyncFnMut() -> io::Result<T>,
-    ) -> Result<Probes<'a, T>, Error> {
-        let mut sources = Vec::with_capacity(self.endpoints.len());
-        for _ in self.endpoints {
-            let mut sockets = Vec::with_capacity(SOURCES_PER_CHANNEL);
-            for _ in 0..SOURCES_PER_CHANNEL {
-                sockets.push(bind().await.map_err(|_| Error::Interface)?);
-            }
-            sources.push(Bank {
-                sockets,
-                cursor: Mutex::default(),
-            });
-        }
-        Ok(Probes {
-            proxy: self,
-            sources,
-        })
+        bind: impl AsyncFnMut() -> io::Result<T>,
+    ) -> Result<Probes<T>, Error> {
+        Probes::bind(self.endpoints.len(), self, bind).await
     }
 }
 
-impl<T> Probes<'_, T> {
-    async fn select(&self, index: usize) -> Result<(), Error> {
-        let endpoint = &self.proxy.endpoints[index];
-        let balancer = &self.proxy.balancer;
+impl Selector for Proxy {
+    async fn select(&self, index: usize, _: bool) -> Result<(), Error> {
+        let endpoint = &self.endpoints[index];
+        let balancer = &self.balancer;
         // The validated request is immutable and contains no duplicate pairs.
         let addr = ServerAddr::from(SocketAddr::from((endpoint.server, endpoint.port)));
         if balancer.best_tcp_server().server_config().addr() != &addr {
@@ -129,6 +119,27 @@ impl<T> Probes<'_, T> {
                 .map_err(|_| Error::Relay)?;
         }
         Ok(())
+    }
+}
+
+impl<T, P: Selector> Probes<T, P> {
+    pub async fn bind(
+        count: usize,
+        proxy: P,
+        mut bind: impl AsyncFnMut() -> io::Result<T>,
+    ) -> Result<Self, Error> {
+        let mut sources = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut sockets = Vec::with_capacity(SOURCES_PER_CHANNEL);
+            for _ in 0..SOURCES_PER_CHANNEL {
+                sockets.push(bind().await.map_err(|_| Error::Interface)?);
+            }
+            sources.push(Bank {
+                sockets,
+                cursor: Mutex::default(),
+            });
+        }
+        Ok(Self { proxy, sources })
     }
 
     /// Keep a successful tuple. After a known outage skip the old association.
@@ -151,7 +162,9 @@ impl<T> Probes<'_, T> {
         let Some((first, spare)) = cursor.choices(retry) else {
             return false;
         };
-        let Ok(Ok(())) = timeout_at(deadline, self.select(index)).await else {
+        let Ok(Ok(())) =
+            timeout_at(deadline, self.proxy.select(index, retry || cursor.failed)).await
+        else {
             return false;
         };
         let first_until = if spare.is_some() {

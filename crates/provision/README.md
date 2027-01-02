@@ -1,12 +1,16 @@
 # Waymesh SSH provisioning
 
 Install one relay per UUID on a Linux x86-64 VPS with Debian 12+
-or Ubuntu 24.04+, systemd, Bash, GNU core utilities, util-linux and iproute2.
+or Ubuntu 24.04+, systemd, Bash, GNU core utilities, util-linux, iproute2 and
+`libstdc++6`. Preflight checks for `libstdc++.so.6` in the standard x86-64
+library paths. If absent, repair the host manually. Removal remains available.
 The caller supplies a trusted Linux relay executable (up to 128 MiB), a private
-[relay configuration](../link/README.md) (up to 1024 bytes) and a free TCP/UDP
-port from 1024 through 65535 distinct from the SSH port. The client validates
-the method, key and port before login. Changing the method changes the file
-digest and requires a separate deployment. Provisioning leaves SSH, firewall,
+configuration and a port from 1024 through 65535 distinct from the SSH port.
+[Shadowsocks](../link/README.md) requires TCP and UDP and up to 1024 config
+bytes. [VLESS TLS](../engine/README.md) requires TCP only and up to 4096
+config bytes. XUDP shares the TLS listener. The client validates
+the method, key and port before login. Use `change::Change` to replace an
+installed direct or entry listener. Provisioning leaves SSH, firewall,
 routing and DNS settings alone. Only an explicit, separate dependency action
 can install packages.
 
@@ -19,7 +23,11 @@ can install packages.
    secrets stay in memory. The relay configuration travels over SSH stdin and
    persists on the VPS in a root-only file.
 3. Call `preflight` with the selected ports, saved UUIDs if any, the binary
-   length and the allowed entry source for a dedicated exit. Resolve failures
+   length and the allowed entry source for a dedicated exit. For VLESS use
+   `preflight_with_vless(target, ports, binary_size, vless_ports)`. Supply
+   a distinct subset of direct port numbers. All-VLESS checks suggest
+   TCP-only alternatives. Mixed checks suggest ports free on both protocols.
+   Resolve failures
    and repeat the check. A suggestion never changes a saved port.
 4. Save the installation UUID, endpoint and relay key securely before calling
    `install`. A fresh installation returns `Created`. An identical, healthy
@@ -32,12 +40,108 @@ can install packages.
    cannot prove provider firewall or network reachability. If the external
    probe fails, only roll back a deployment this operation created.
 
+For direct VLESS, generate a fresh pair on the desktop with
+`waymesh_engine::generate_pair(endpoint, listen)`. Use the VPS numeric IPv4
+and selected port for the client and the IPv4 wildcard and same port for
+the server. The installer takes the exact `ServerConfig::config_json()`.
+Keep both credentials encrypted on the desktop for retries. Only the server
+file travels to the VPS. Call `ClientConfig::probe` to check the pinned TLS
+identity, UUID and both independent challenges without external egress.
+The VLESS format has no entry or exit mode.
+
 For a two-hop channel, install the dedicated exit first. An exit restricts
 both listeners to traffic from the confirmed public entry IPv4 address. A
 simple UFW allow from that address or its /32 on both protocols is sufficient.
 Keep the exit pending after checking the local listeners. Install the entry
 separately, then probe through the entry to the exit. A failed probe can
 only roll back the newly created entry. Preserve the exit for another try.
+
+## Change an installed listener
+
+Save encrypted copies of the previous and replacement profiles with the same
+installation UUID and a fresh change UUID before calling `Change::run`. Supply
+the exact files produced by `config_json` or `entry_config_json` and the same
+executable as the original installation. An entry must keep its exit address,
+port, method and key. Changing an exit separately would strand its entry.
+Direct profiles can switch between SS2022 and VLESS, move ports or rotate
+credentials. Generate a fresh pair to replace the UUID, TLS certificate,
+server name, key and trust anchor together. A move back to SS2022 on the
+same port also checks UDP availability before restarting.
+
+The pinned session locks /opt, verifies the existing files, unit, required
+listeners, port reservations and host firewall, then stages a private
+backup. The same unit restarts once the new files are ready. Expect a brief
+interruption and reconnect clients, including when keeping the same port.
+No parallel relay is created. The callback has 15 seconds to confirm both
+authenticated transports with the replacement endpoint, through the exit
+for an entry. Return true only if both pass. A failed check, EOF or expired
+decision deadline triggers restoration and another verified restart.
+
+Persist the replacement on `Committed`. Keep the old profile on `Reverted`
+or `Unchanged(error)`. Check the old route externally after rollback. For an
+error, cancelled call or lost reply, retain both profiles and call
+`Change::reconcile` with the same IDs and bytes. Reconciliation sends only
+metadata. It completes a matching committed cleanup or restores the previous
+files and service after an interrupted trial. The journal reserves both ports
+and blocks ordinary installation and removal until resolved. A failed restart,
+unexpected file or damaged journal can require manual repair. Keep both
+profiles until recovery succeeds.
+
+## Temporary direct channel tests
+
+Use `preflight_trial` with the same arguments as `preflight_with_vless`
+for a list of direct, unowned candidates. It checks systemd-run, the
+mount policy of /opt and memory for one upload. After an owner-approved
+preflight, call `trial` for one selected free port
+and SS method or `trial_vless(target, id, port, binary)` for a fresh TLS pair
+and an independent VLESS UUID. Record a fresh UUIDv4, the pinned target
+identity, port and `TrialTransport` before starting. Keep only the
+information needed for a cleanup retry. Each
+attempt generates a new direct relay key and uses one authenticated SSH
+channel. The service receives the private JSON line through stdin. It
+never writes a relay configuration file or creates a persistent unit.
+
+The controller rechecks port reservations, sockets, firewall policy and
+the platform under the installation lock. The host needs a writable,
+executable /opt and a tmpfs under /run, which may be mounted noexec.
+The transient `waymesh-trial-<id>.service` uses a dynamic user and a
+120-second lifetime starting before upload. Inside the service's private
+mount namespace, systemd covers /opt with a fresh tmpfs limited to the
+binary size rounded up to a page. The service creates a mode 0700 directory
+there. The host's original /opt and mount flags stay untouched. Termination
+discards the private filesystem, including any partial upload, and systemd
+removes the empty runtime directory under /run.
+The relay accepts only readiness challenges and exits on stdin closure or
+after 30 seconds. The host can still record normal SSH and service lifecycle
+events in its own audit logs.
+
+Each attempt uploads the executable once. For a 41 MB binary budget roughly
+66 seconds at 5 Mbit/s or 33 seconds at 10 Mbit/s before SSH overhead and
+the probe. Preflight requires MemAvailable of at least the binary size
+plus 16 MiB. This snapshot cannot guarantee memory under load or within
+a stricter service limit. The enclosing
+shell allows 150 seconds and the client waits up to 170 seconds for the
+transaction, including cleanup. A timed-out SSH channel cannot confirm
+cleanup by itself.
+
+The desktop measures three parallel TCP/UDP pairs after checking the
+listener PID. Each transport needs three successes for a median. The
+pair median uses the longer duration per round. Missing results indicate
+incomplete probes. They do not measure throughput or Internet egress.
+The client closes stdin and requires confirmation that the unit, runtime
+directory, transient fragment and listeners are absent plus a successful
+SSH exit status. A failed setup can also return a verified clean state.
+
+On cancellation, a lost reply or `Error::Cleanup`, retain the UUID and stop
+the batch. Call `cleanup_trial(target, id, port, transport)` with the
+original host pin and fresh login. It checks the service identity before
+stopping it and never takes ownership of a leftover path. Even when the
+unit has already disappeared, it checks the original TCP listener and,
+for Shadowsocks, UDP. Use `TrialTransport::Unknown` only for older receipts
+without a saved transport. In that case both listeners must be absent
+unless the original unit identifies VLESS. A remaining listener causes
+`Error::CleanupListener` and is never stopped by port. Keep the retry
+record until confirmation. Expiry alone is insufficient evidence of cleanup.
 
 ## Owner SSH access
 
@@ -81,7 +185,7 @@ ownership, service and socket checks for `owned`. The script takes a shared
 lock on the existing /opt directory, creates no lock files and uploads no
 relay files. Free space must cover all requested binaries plus 16 MiB.
 The installer repeats the local checks under an exclusive directory lock.
-Another service can still bind before startup. Both sockets must belong to
+Another service can still bind before startup. All required sockets must belong to
 the new service before installation succeeds.
 
 Firewall results describe simple active UFW rules only. Inactive or unreadable
@@ -109,14 +213,14 @@ For each lowercase UUID without hyphens, the installer owns
 `multi-user.target.wants/` directory. systemd starts a dynamic unprivileged user
 and delivers the configuration through `LoadCredential`. The client checks
 the server key before login, limits command output to 4 KiB and bounds login
-and execution to 15 and 150 seconds respectively.
+and ordinary execution to 15 and 150 seconds respectively.
 
 The installer requests an upload only for fresh staging. A retry can
 discard a marked partial upload after comparing every saved prefix with
 the new upload. An `incomplete` report identifies an intact directory
 published with a pending marker. Retry the original install to check
 the exact digests, repair missing links and start a stopped pending unit.
-The marker is removed only after both local listeners pass. Starting a
+The marker is removed only after all required listeners pass. Starting a
 pending service returns `Created`. An already active service returns
 `Unchanged` and survives a failed external probe. A stopped service
 without a marker requires manual review.
@@ -139,8 +243,8 @@ Run from the workspace root in a disposable Linux container.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --locked -p waymesh-link -p waymesh-provision --all-targets -- -D warnings
-cargo test --locked -p waymesh-link -p waymesh-provision -p waymesh-relay
+cargo clippy --locked -p waymesh-link -p waymesh-engine -p waymesh-provision -p waymesh-relay --all-targets -- -D warnings
+cargo test --locked -p waymesh-link -p waymesh-engine -p waymesh-provision -p waymesh-relay
 ```
 
 The SSH fixture uses ephemeral loopback keys and sockets. Owner key tests

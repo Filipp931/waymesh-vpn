@@ -80,18 +80,76 @@ pub async fn preflight(
     ports: &[PortRequest],
     binary_size: usize,
 ) -> Result<Preflight, Error> {
-    let request = inventory(target.address, ports, binary_size)?;
+    preflight_with_vless(target, ports, binary_size, &[]).await
+}
+
+/// Check only external TCP for the direct VLESS subset. An empty subset
+/// preserves the original Shadowsocks inventory and suggestions.
+pub async fn preflight_with_vless(
+    target: &Target,
+    ports: &[PortRequest],
+    binary_size: usize,
+    vless_ports: &[u16],
+) -> Result<Preflight, Error> {
+    let request = inventory_with_vless(target.address, ports, binary_size, vless_ports)?;
     let reply = ssh::exchange(target, request).await?;
     parse(&reply, target.address.port(), ports)
 }
 
+/// Inspect candidates for a single expiring trial. It needs one temporary
+/// executable in a private tmpfs, regardless of how many alternatives are listed.
+pub async fn preflight_trial(
+    target: &Target,
+    ports: &[PortRequest],
+    binary_size: usize,
+    vless_ports: &[u16],
+) -> Result<Preflight, Error> {
+    let request = trial_inventory(target.address, ports, binary_size, vless_ports)?;
+    let reply = ssh::exchange(target, request).await?;
+    parse(&reply, target.address.port(), ports)
+}
+
+pub(super) fn trial_inventory(
+    address: SocketAddr,
+    ports: &[PortRequest],
+    binary_size: usize,
+    vless_ports: &[u16],
+) -> Result<Request<'static>, Error> {
+    if ports
+        .iter()
+        .any(|port| port.id.is_some() || port.source.is_some())
+    {
+        return Err(Error::Input);
+    }
+    let mut request = inventory_with_vless(address, ports, binary_size, vless_ports)?;
+    request.header.replace_range(.."check".len(), "trial");
+    Ok(request)
+}
+
+#[cfg(test)]
 pub(super) fn inventory(
     address: SocketAddr,
     ports: &[PortRequest],
     binary_size: usize,
 ) -> Result<Request<'static>, Error> {
+    inventory_with_vless(address, ports, binary_size, &[])
+}
+
+pub(super) fn inventory_with_vless(
+    address: SocketAddr,
+    ports: &[PortRequest],
+    binary_size: usize,
+    vless_ports: &[u16],
+) -> Result<Request<'static>, Error> {
     validate_address(address)?;
-    if !(1..=16).contains(&ports.len()) || !(64..=128 * 1024 * 1024).contains(&binary_size) {
+    if !(1..=16).contains(&ports.len())
+        || !(64..=128 * 1024 * 1024).contains(&binary_size)
+        || vless_ports.len() > ports.len()
+        || vless_ports.iter().enumerate().any(|(i, v)| {
+            vless_ports[..i].contains(v)
+                || !ports.iter().any(|p| p.port == *v && p.source.is_none())
+        })
+    {
         return Err(Error::Input);
     }
     let mut header = Zeroizing::new(format!(
@@ -112,7 +170,9 @@ pub(super) fn inventory(
             .id
             .map(|v| v.simple().to_string())
             .unwrap_or_else(|| "-".into());
-        let source = if let Some(ip) = request.source {
+        let source = if vless_ports.contains(&request.port) {
+            "vless".to_owned()
+        } else if let Some(ip) = request.source {
             check_peer(address.ip(), ip)?;
             ip.to_string()
         } else {
@@ -252,7 +312,12 @@ pub(super) fn parse(reply: &[u8], ssh: u16, requested: &[PortRequest]) -> Result
     };
     let apt = result.apt && result.root && result.x86_64 && result.systemd && os != Os::Unsupported;
     for tool in tools {
-        let name = *TOOLS.iter().find(|t| *t == tool).ok_or(Error::Remote)?;
+        let name = TOOLS
+            .iter()
+            .copied()
+            .chain(["libstdc++.so.6", "systemd-run"])
+            .find(|t| t == tool)
+            .ok_or(Error::Remote)?;
         if result.missing.contains(&name) {
             return Err(Error::Remote);
         }

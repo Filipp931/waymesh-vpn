@@ -1,7 +1,8 @@
 # Owner relay
 
 Build on Linux x86-64 with Rust 1.96 and Debian Bookworm. The Bookworm build
-uses glibc 2.34 or newer and libgcc_s (Debian packages "libc6" and "libgcc-s1").
+uses glibc 2.34 or newer, libgcc_s and libstdc++.so.6 (Debian packages
+`libc6`, `libgcc-s1` and `libstdc++6`). BoringSSL is linked into the ELF.
 
 ```sh
 cargo build --release --locked -p waymesh-relay
@@ -9,7 +10,8 @@ waymesh-relay --check /run/credentials/waymesh-relay.service/config.json
 waymesh-relay --config /run/credentials/waymesh-relay.service/config.json
 ```
 
-Generate the private JSON file with [Waymesh link](../../crates/link/README.md).
+The same ELF accepts two private credential formats. For Shadowsocks, generate
+the JSON file with [Waymesh link](../../crates/link/README.md).
 Set `port` (1024–65535), `key` (standard padded base64) and optionally
 `method` as listed in the link guide. Keep the file outside the checkout.
 Use a dedicated unprivileged systemd user and `LoadCredential`.
@@ -17,10 +19,31 @@ The process needs IPv4 and access to
 interface enumeration via netlink. Synchronize clocks on all machines.
 
 `--check` validates the file without binding. `--config` binds TCP and UDP
-on the same IPv4 wildcard port. Restrict ingress at the VPS firewall.
+on the same IPv4 wildcard port for Shadowsocks. Restrict ingress at the VPS firewall.
 Rotate a compromised key and restart the affected relays to revoke it.
 
-## Relay roles
+For direct VLESS, use [waymesh-engine](../../crates/engine/README.md)
+`generate_pair(endpoint, listen)` with `listen` set to `0.0.0.0` and the
+same unprivileged port. Keep the client credential on the desktop. Pass only
+the server's `config_json()` to the provisioner. The server verifies the
+key pair during the dry check. TLS 1.3 protects VLESS TCP and XUDP on one
+TCP listener. No inbound UDP permission is needed. The permanent server uses
+`Egress::Relay` and awaits engine shutdown on SIGTERM. Verify both private
+challenges with `ClientConfig::probe` before using the profile.
+
+## Temporary probe listener
+
+The provisioner's transient service invokes `--probe-only PORT`. It reads
+one direct JSON configuration line (SS up to 1024 bytes, VLESS up to
+4096 bytes, plus LF) from SSH
+stdin. The configured and requested ports must agree. It emits `ready`
+after binding the required listener(s). VLESS uses `Egress::ProbesOnly`.
+Only the authenticated 32-byte readiness
+challenge can receive a reply. All forwarding and routed files are refused.
+EOF, another input byte or the 30-second serving limit ends the listener.
+The enclosing systemd service limits the entire upload and run to 120 seconds.
+
+## Shadowsocks relay roles
 
 The original file without `route` runs a direct relay. A two-hop channel
 uses two dedicated instances with distinct keys. Each leg uses one
@@ -59,7 +82,8 @@ echo at `192.0.2.1:1` terminates on the direct relay or B. Use provider egress
 rules for additional internal destinations, public NAT aliases and any
 address changes during active flows.
 
-The process limits concurrent TCP connections and UDP sessions to 512 each.
+The [VLESS limits](../../crates/engine/README.md) apply to the embedded engine.
+The Shadowsocks process limits concurrent TCP connections and UDP sessions to 512 each.
 Both the accepted TCP socket and the connection to the target use
 `TCP_NODELAY`. A request or response may span several writes. Its last
 chunk can otherwise wait for an acknowledgment while the application
@@ -72,7 +96,7 @@ without a valid reply, the next request replaces the outgoing association
 with a new socket and client ID. The incoming replay window stays intact.
 State is in memory and resets on restart.
 
-Run `cargo test --locked -p waymesh-relay -p waymesh-link` in Docker with
+Run `cargo test --locked -p waymesh-relay -p waymesh-link -p waymesh-engine` in Docker with
 external networking disabled. Only test builds can authorize a loopback
 echo fixture. The suite does not verify Internet egress or operating system
 routing.

@@ -1,6 +1,25 @@
 use super::*;
 use tokio::io::duplex;
 
+fn ss(endpoint: &ChannelEndpoint) -> &Endpoint {
+    let ChannelEndpoint::Shadowsocks(ss) = endpoint else {
+        panic!("expected Shadowsocks")
+    };
+    ss
+}
+
+fn ss_mut(endpoint: &mut ChannelEndpoint) -> &mut Endpoint {
+    let ChannelEndpoint::Shadowsocks(ss) = endpoint else {
+        panic!("expected Shadowsocks")
+    };
+    ss
+}
+
+fn vless(port: u16) -> ClientConfig {
+    let addr = (Ipv4Addr::new(192, 0, 2, 10), port).into();
+    waymesh_engine::generate_pair(addr, addr).unwrap().0
+}
+
 fn fixture() -> Request {
     Request {
         mode: PoolMode::Priority,
@@ -10,7 +29,8 @@ fn fixture() -> Request {
                 12345,
                 "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into(),
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
         ],
     }
 }
@@ -20,11 +40,12 @@ fn pool() -> Request {
     for index in 1..MAX_ENDPOINTS {
         request.endpoints.push(
             Endpoint::generate_with_method(
-                request.endpoints[0].server,
+                ss(&request.endpoints[0]).server,
                 12345 + index as u16,
                 Method::ALL[index % 3],
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
         );
     }
     request
@@ -48,16 +69,19 @@ async fn versioned_frame_requires_exact_key_for_each_method() {
     ] {
         let mut request = fixture();
         request.endpoints[0] =
-            Endpoint::generate_with_method(request.endpoints[0].server, 12345, method).unwrap();
+            Endpoint::generate_with_method(ss(&request.endpoints[0]).server, 12345, method)
+                .unwrap()
+                .into();
         let wire = encode(&request).unwrap();
         assert_eq!(wire.len(), HEADER + RECORD + len + 1);
         assert_eq!(wire[HEADER + 6], tag);
         let decoded = receive(&mut &wire[..]).await.unwrap();
-        assert_eq!(decoded.endpoints[0].method, method);
+        assert_eq!(ss(&decoded.endpoints[0]).method, method);
         assert!(
-            decoded.endpoints[0].key.expose_secret() == request.endpoints[0].key.expose_secret()
+            ss(&decoded.endpoints[0]).key.expose_secret()
+                == ss(&request.endpoints[0]).key.expose_secret()
         );
-        request.endpoints[0].method = if len == 24 {
+        ss_mut(&mut request.endpoints[0]).method = if len == 24 {
             Method::Aes256Gcm
         } else {
             Method::Aes128Gcm
@@ -77,6 +101,7 @@ async fn pool_is_ordered_bounded_and_validated_in_both_directions() {
         assert_eq!(decoded.mode, mode);
         assert_eq!(decoded.endpoints.len(), MAX_ENDPOINTS);
         for (a, b) in decoded.endpoints.iter().zip(request.endpoints) {
+            let (a, b) = (ss(a), ss(&b));
             assert_eq!(a.method, b.method);
             assert_eq!(a.server, b.server);
             assert_eq!(a.port, b.port);
@@ -91,6 +116,7 @@ async fn pool_is_ordered_bounded_and_validated_in_both_directions() {
     for (index, value) in [
         (0, 0),
         (3, b'2'),
+        (3, b'3'),
         (4, 0),
         (4, 4),
         (5, 0),
@@ -116,10 +142,70 @@ async fn pool_is_ordered_bounded_and_validated_in_both_directions() {
     request.endpoints.remove(1);
     assert!(encode(&request).is_err());
     request.endpoints.pop();
-    request.endpoints[0].server = Ipv4Addr::LOCALHOST;
+    ss_mut(&mut request.endpoints[0]).server = Ipv4Addr::LOCALHOST;
     assert!(encode(&request).is_err());
     request.endpoints.clear();
     assert!(encode(&request).is_err());
+}
+
+#[tokio::test]
+async fn vless_requires_matching_pin_canonical_json_and_a_bounded_frame() {
+    let mut request = fixture();
+    let config = vless(12345);
+    request.endpoints.push(config.clone().into());
+    assert!(encode(&request).is_err()); // same pair across protocols
+    request.endpoints.remove(0);
+    let wire = encode(&request).unwrap();
+    assert_eq!(&wire[..4], b"WMW4");
+    let len = HEADER + RECORD;
+    let start = len + 2;
+    assert_eq!(wire[len - 1], VLESS);
+    let debug = format!("{:?}", request.endpoints);
+    for private in [
+        config.uuid.to_string(),
+        config.endpoint.to_string(),
+        config.ca_pem.clone(),
+    ] {
+        assert!(!debug.contains(&private));
+    }
+    for pos in [
+        HEADER,
+        HEADER + 5,
+        len - 1,
+        start,
+        wire.len() - 2,
+        wire.len() - 1,
+    ] {
+        let mut bad = wire.clone();
+        bad[pos] ^= 0x7f;
+        assert!(receive(&mut &bad[..]).await.is_err());
+    }
+    for n in [0, 1, MAX_CONFIG + 1, usize::from(u16::MAX)] {
+        let mut bad = wire.clone();
+        bad[len..start].copy_from_slice(&(n as u16).to_be_bytes());
+        assert!(receive(&mut &bad[..]).await.is_err());
+    }
+    for prefix in [b" ".as_slice(), br#"{"direct":true,"#] {
+        let mut bad = wire.clone();
+        bad.splice(
+            start..start + usize::from(prefix.len() > 1),
+            prefix.iter().copied(),
+        );
+        let size = (bad.len() - start - 1) as u16;
+        bad[len..start].copy_from_slice(&size.to_be_bytes());
+        assert!(receive(&mut &bad[..]).await.is_err());
+    }
+    for n in [len, start, wire.len() - 2, wire.len() - 1] {
+        assert!(receive(&mut &wire[..n]).await.is_err());
+    }
+    let mut all = pool();
+    for (i, channel) in all.endpoints.iter_mut().enumerate() {
+        *channel = vless(12000 + i as u16).into();
+    }
+    let wire = encode(&all).unwrap();
+    assert!(wire.len() <= MAX_FRAME);
+    let decoded = receive(&mut &wire[..]).await.unwrap();
+    assert!(encode(&decoded).unwrap()[..] == wire[..]);
 }
 
 #[tokio::test]
@@ -183,6 +269,9 @@ async fn already_cancelled_request_cannot_send_key() {
 
 #[tokio::test]
 async fn both_hops_preserve_initial_status_outage_switch_and_cleanup_error() {
+    let mut mixed = pool();
+    mixed.endpoints[5] = vless(12350).into();
+    let expected = encode(&mixed).unwrap();
     let (owner, broker) = duplex(16);
     let (proxy, worker) = duplex(16);
     let (stop, shutdown) = oneshot::channel();
@@ -203,6 +292,7 @@ async fn both_hops_preserve_initial_status_outage_switch_and_cleanup_error() {
     };
     let session = serve(worker, |request, shutdown, ready, reports| async move {
         assert_eq!(request.endpoints.len(), MAX_ENDPOINTS);
+        assert!(encode(&request).unwrap()[..] == expected[..]);
         reports.send_replace(Some(status()));
         ready.send(()).unwrap();
         for update in [lost, backup] {
@@ -213,7 +303,7 @@ async fn both_hops_preserve_initial_status_outage_switch_and_cleanup_error() {
         Err(Error::Cleanup)
     });
     let (client, bootstrap, worker, ()) = tokio::join!(
-        control(owner, pool(), shutdown, ready, reports),
+        control(owner, mixed, shutdown, ready, reports),
         serve(broker, |e, s, r, h| control(proxy, e, s, r, h)),
         session,
         async {

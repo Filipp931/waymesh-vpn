@@ -94,6 +94,9 @@ pub async fn run(listener: Listener, route: Arc<Route>) -> io::Result<()> {
                     if target == EXIT_ADDR { continue; }
                     (target, &buf[..n])
                 };
+                if route.probe_only && (target != PROBE_ADDR || body.len() != PROBE_LEN) {
+                    continue;
+                }
                 if !sessions.contains_key(&id) || sessions[&id].is_closed() {
                     if tasks.len() >= MAX_SESSIONS { continue; }
                     let (tx, rx) = mpsc::channel(8);

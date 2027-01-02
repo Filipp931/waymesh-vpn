@@ -29,3 +29,8 @@ within five seconds. A direct relay or the exit handles `192.0.2.1:1`
 internally. The entry sends both challenges through its assigned exit.
 A successful probe establishes reachability and shared credentials. Internet
 egress, DNS, TUN capture and system routing need independent checks.
+
+For temporary listeners, `Endpoint::measure_probe` times both challenges
+independently with the same five-second budget. The TCP client closes
+its write half after sending the challenge so the server can reuse its
+listener port immediately. These timings include the encrypted handshake.

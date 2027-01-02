@@ -2,14 +2,18 @@
 #![forbid(unsafe_code)]
 
 mod access;
+pub mod change;
 mod preflight;
 mod ssh;
+mod trial;
 
 pub use access::{add_owner_key, check_access};
 pub use preflight::{
     Firewall, Os, PortReport, PortRequest, PortState, Preflight, install_dependencies, preflight,
+    preflight_trial, preflight_with_vless,
 };
 pub use ssh::Removal;
+pub use trial::{TrialReport, TrialTransport, cleanup_trial, trial, trial_vless};
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -66,28 +70,32 @@ pub enum Error {
     KeyUpdate,
     #[error("Invalid installation ID, relay port, key or Linux x86-64 executable.")]
     Input,
-    #[error("Requires root on Debian 12+ or Ubuntu 24.04+ x86-64 with systemd and iproute2.")]
+    #[error(
+        "Requires root on Debian 12+ or Ubuntu 24.04+ x86-64 with systemd, iproute2 and libstdc++6."
+    )]
     Platform,
     #[error("Another installation is in progress.")]
     Busy,
     #[error("Package installation unconfirmed. Check APT and dpkg before retrying preflight.")]
     Packages,
-    #[error("Insufficient or unknown free space under /opt.")]
+    #[error("Insufficient or unknown free space under /opt or the temporary /run directory.")]
     Space,
     #[error("Existing files, account or service conflict with this installation. Inspect the VPS.")]
     Conflict,
-    #[error("The relay port is already in use for TCP or UDP. Review the saved installation.")]
+    #[error("The required relay port is already in use. Review the saved installation.")]
     Port,
-    #[error(
-        "The host firewall needs manual review. Check inbound TCP and UDP for the selected port."
-    )]
+    #[error("Check the host firewall for inbound TCP. Shadowsocks also requires inbound UDP.")]
     Firewall,
     #[error("Incomplete upload or checksum mismatch.")]
     Transfer,
-    #[error("Could not start and verify both relay listeners. Inspect the service on the VPS.")]
+    #[error("Could not verify the required relay listeners. Inspect the service on the VPS.")]
     Service,
     #[error("Cleanup was incomplete. Inspect the affected relay unit on the VPS before retrying.")]
     Cleanup,
+    #[error(
+        "Cleanup unconfirmed. A listener still occupies the trial port. No unrelated process was stopped. Inspect the VPS and retry cleanup."
+    )]
+    CleanupListener,
     #[error("SSH command did not finish normally. Verify the installation state before retrying.")]
     Remote,
     #[error("SSH timed out. Verify the installation state before retrying.")]
@@ -100,7 +108,7 @@ pub async fn discover(address: SocketAddr) -> Result<String, Error> {
     ssh::discover(address).await
 }
 
-/// Start the relay and check its local TCP and UDP sockets. The caller must
+/// Start the relay and check its local sockets (TCP only for VLESS). The caller must
 /// separately verify reachability and authentication from outside the VPS.
 pub async fn install(
     target: &Target,
@@ -165,8 +173,39 @@ enum Script {
     Access,
     OwnerKey,
     Relay,
+    Trial,
+    Change,
     Preflight,
     Packages,
+}
+
+// Exact input bytes are hashed and delivered over stdin. Only validated
+// metadata goes into the installer or change request header.
+struct Listener {
+    port: u16,
+    role: RelayRole,
+    vless_uuid: Option<Uuid>,
+}
+
+impl Listener {
+    fn parse(config: &[u8]) -> Result<Self, Error> {
+        if config.len() <= 1024
+            && let Ok(plan) = waymesh_link::relay_plan(config)
+        {
+            return Ok(Self {
+                port: plan.listener.addr().port(),
+                role: plan.role,
+                vless_uuid: None,
+            });
+        }
+        let server =
+            waymesh_engine::ServerConfig::from_relay_json(config).map_err(|_| Error::Input)?;
+        Ok(Self {
+            port: server.listen.port(),
+            role: RelayRole::Direct,
+            vless_uuid: Some(server.uuid),
+        })
+    }
 }
 
 impl Script {
@@ -175,6 +214,8 @@ impl Script {
             Self::Access => return "exec /usr/bin/id -u".to_owned(),
             Self::OwnerKey => return include_str!("owner_key.py").replace("\r\n", "\n"),
             Self::Relay => include_str!("install.sh"),
+            Self::Trial => include_str!("trial.sh"),
+            Self::Change => include_str!("change.sh"),
             Self::Preflight => include_str!("preflight.sh"),
             Self::Packages => include_str!("packages.sh"),
         };
@@ -191,21 +232,16 @@ impl<'a> Request<'a> {
         binary: &'a [u8],
     ) -> Result<Self, Error> {
         let config = config.expose_secret().as_bytes();
-        if id.is_nil()
-            || port < 1024
-            || port == ssh.port()
-            || config.len() > 1024
-            || !(64..=128 * 1024 * 1024).contains(&binary.len())
-            || !binary.starts_with(b"\x7fELF\x02\x01\x01")
-            || binary[18..20] != [62, 0]
-        {
+        if id.is_nil() || port < 1024 || port == ssh.port() || !valid_binary(binary) {
             return Err(Error::Input);
         }
-        let plan = waymesh_link::relay_plan(config).map_err(|_| Error::Input)?;
-        if plan.listener.addr().port() != port {
+        let plan = Listener::parse(config)?;
+        // A bearer UUID must never be reused as public installation metadata.
+        if plan.port != port || plan.vless_uuid == Some(id) {
             return Err(Error::Input);
         }
         let source = match plan.role {
+            RelayRole::Direct if plan.vless_uuid.is_some() => "vless".to_owned(),
             RelayRole::Direct => "-".to_owned(),
             RelayRole::Entry { upstream } => {
                 let ip = upstream.addr().host().parse().map_err(|_| Error::Input)?;
@@ -251,6 +287,12 @@ impl<'a> Request<'a> {
             config: &[],
         })
     }
+}
+
+fn valid_binary(binary: &[u8]) -> bool {
+    (64..=128 * 1024 * 1024).contains(&binary.len())
+        && binary.starts_with(b"\x7fELF\x02\x01\x01")
+        && binary[18..20] == [62, 0]
 }
 
 fn check_peer(host: IpAddr, peer: Ipv4Addr) -> Result<(), Error> {

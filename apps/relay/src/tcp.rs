@@ -110,7 +110,7 @@ pub(super) async fn forward_with(
     connect_target: impl AsyncFnOnce(SocketAddr) -> io::Result<TcpStream>,
 ) -> io::Result<()> {
     let target = timeout(HANDSHAKE, destination(&mut stream, &route.role)).await??;
-    if target != PROBE_ADDR && !route.policy.allows(target) {
+    if target != PROBE_ADDR && (route.probe_only || !route.policy.allows(target)) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     if matches!(route.role, RelayRole::Exit { .. }) {
@@ -128,7 +128,13 @@ pub(super) async fn forward_with(
         timeout(HANDSHAKE, async {
             let mut nonce = [0; PROBE_LEN];
             stream.read_exact(&mut nonce).await?;
-            stream.write_all(&nonce).await
+            stream.write_all(&nonce).await?;
+            if route.probe_only {
+                // The probing client closes first. Keep TIME_WAIT on its
+                // ephemeral port so deployment can reuse this listener.
+                let _ = stream.read(&mut [0]).await;
+            }
+            Ok::<_, io::Error>(())
         })
         .await??;
     } else {

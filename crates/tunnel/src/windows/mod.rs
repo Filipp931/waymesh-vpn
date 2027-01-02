@@ -4,6 +4,7 @@ mod routes;
 
 use crate::{
     Error, PoolMode, PoolStatus,
+    packets::{self, Bridge, Switch},
     plan::{Plan, Session, TUN_IP},
     pool::{self, Pool, Samples},
     proxy::{Probes, Proxy},
@@ -20,10 +21,11 @@ use tokio::{
     time::{sleep, timeout},
 };
 use uuid::Uuid;
-use waymesh_link::{Endpoint, PROBE_ADDR, PROBE_LEN};
+use waymesh_engine::ChannelEndpoint;
+use waymesh_link::{PROBE_ADDR, PROBE_LEN};
 
 pub(super) async fn run(
-    endpoints: Vec<Endpoint>,
+    endpoints: Vec<ChannelEndpoint>,
     mode: PoolMode,
     mut shutdown: oneshot::Receiver<()>,
     ready: oneshot::Sender<()>,
@@ -34,7 +36,6 @@ pub(super) async fn run(
         tun,
         luid,
         plan,
-        probes,
         initial,
     } = tokio::select! {
         biased;
@@ -45,32 +46,63 @@ pub(super) async fn run(
         return Ok(());
     }
 
-    let data = tun.run();
-    tokio::pin!(data);
-    let mut session = Session::arm(routes::System::new(), plan, luid)?;
-    let control = pool.supervise(
-        || pool::measure(&endpoints),
-        initial,
-        ready,
-        status,
-        || session.maintain(),
-        |index, retry| probes.verify(index, retry, echo),
-    );
-    let result = pool::drive(shutdown, control, &mut data).await;
-    session.close()?;
-    result
+    // Both branches keep the same adapter and transaction through changes
+    // and outages. The driver handle must outlive session.close().
+    match tun {
+        Device::Classic(tun, probes) => {
+            let data = tun.run();
+            tokio::pin!(data);
+            let mut session = Session::arm(routes::System::new(), plan, luid)?;
+            let control = pool.supervise(
+                || pool::measure(&endpoints),
+                initial,
+                ready,
+                status,
+                || session.maintain(),
+                |index, retry| probes.verify(index, retry, echo),
+            );
+            let result = pool::drive(shutdown, control, &mut data).await;
+            session.close()?;
+            result
+        }
+        Device::Packets(mut tun, bridge, probes) => {
+            let mut session = Session::arm(routes::System::new(), plan, luid)?;
+            let mut maintain = || session.maintain();
+            let channels = &endpoints;
+            // This future owns the only switch sender. Cancellation signals
+            // the packet pump to retire its current attachment before rollback.
+            let control = async move {
+                pool.supervise(
+                    || pool::measure(channels),
+                    initial,
+                    ready,
+                    status,
+                    &mut maintain,
+                    |index, retry| probes.verify(index, retry, echo),
+                )
+                .await
+            };
+            let result = bridge.drive(channels, &mut tun, shutdown, control).await;
+            session.close()?;
+            result
+        }
+    }
 }
 
-struct Prepared<'a> {
-    tun: Tun,
+enum Device {
+    Classic(Box<Tun>, Probes<UdpSocket>),
+    Packets(tun::AsyncDevice, Bridge, Probes<UdpSocket, Switch>),
+}
+
+struct Prepared {
+    tun: Device,
     luid: u64,
     plan: Plan,
-    probes: Probes<'a, UdpSocket>,
     initial: Samples,
 }
 
-async fn prepare<'a>(endpoints: &'a [Endpoint], pool: &Pool) -> Result<Prepared<'a>, Error> {
-    let locked_driver = driver::lock()?;
+async fn prepare(endpoints: &[ChannelEndpoint], pool: &Pool) -> Result<Prepared, Error> {
+    let (locked_driver, dll) = driver::lock()?;
     let plan = routes::survey(endpoints)?;
     let initial = pool::measure(endpoints).await;
     let first = pool
@@ -82,21 +114,59 @@ async fn prepare<'a>(endpoints: &'a [Endpoint], pool: &Pool) -> Result<Prepared<
     if routes::find(&name).is_some() {
         return Err(Error::Conflict);
     }
-    let proxy = Proxy::new(endpoints, first).await?;
-    let balancer = proxy.handle();
-    let mut builder = TunBuilder::new(balancer.context(), balancer);
-    builder.mode(Mode::TcpAndUdp);
-    builder.udp_capacity(1024);
-    builder.name(&name);
-    builder.address(
-        format!("{TUN_IP}/30")
-            .parse()
-            .map_err(|_| Error::Interface)?,
-    );
-    // No destination. tun would otherwise install a default route itself.
-    let tun = builder.build().await.map_err(|_| Error::Interface)?;
+    let classic: Option<Vec<_>> = endpoints
+        .iter()
+        .map(|endpoint| match endpoint {
+            ChannelEndpoint::Shadowsocks(ss) => Some(ss.clone()),
+            ChannelEndpoint::Vless(_) => None,
+        })
+        .collect();
+    let bind = async || UdpSocket::bind((TUN_IP, 0)).await;
+    // No destination. Otherwise tun would install a default route itself.
+    let (tun, luid) = if let Some(ss) = classic {
+        let proxy = Proxy::new(&ss, first).await?;
+        let balancer = proxy.handle();
+        let mut builder = TunBuilder::new(balancer.context(), balancer);
+        builder.mode(Mode::TcpAndUdp);
+        builder.udp_capacity(1024);
+        builder.name(&name);
+        builder.address(
+            format!("{TUN_IP}/30")
+                .parse()
+                .map_err(|_| Error::Interface)?,
+        );
+        let tun = builder.build().await.map_err(|_| Error::Interface)?;
+        let luid = preferred(&name).await?;
+        (
+            Device::Classic(Box::new(tun), proxy.bind_probes(bind).await?),
+            luid,
+        )
+    } else {
+        let mut config = tun::Configuration::default();
+        config
+            .tun_name(&name)
+            .address(TUN_IP)
+            .netmask((255, 255, 255, 252))
+            .layer(tun::Layer::L3)
+            .up()
+            .platform_config(|windows| windows.wintun_file(dll));
+        let tun = tun::create_as_async(&config).map_err(|_| Error::Interface)?;
+        let luid = preferred(&name).await?;
+        let (switch, bridge) = packets::bridge();
+        let probes = Probes::bind(endpoints.len(), switch, bind).await?;
+        (Device::Packets(tun, bridge, probes), luid)
+    };
     drop(locked_driver);
-    let luid = routes::find(&name).ok_or(Error::Interface)?;
+    Ok(Prepared {
+        tun,
+        luid,
+        plan,
+        initial,
+    })
+}
+
+async fn preferred(name: &str) -> Result<u64, Error> {
+    let luid = routes::find(name).ok_or(Error::Interface)?;
     timeout(Duration::from_secs(5), async {
         while !routes::preferred(luid) {
             sleep(Duration::from_millis(50)).await;
@@ -104,16 +174,7 @@ async fn prepare<'a>(endpoints: &'a [Endpoint], pool: &Pool) -> Result<Prepared<
     })
     .await
     .map_err(|_| Error::Interface)?;
-    let probes = proxy
-        .bind_probes(async || UdpSocket::bind((TUN_IP, 0)).await)
-        .await?;
-    Ok(Prepared {
-        tun,
-        luid,
-        plan,
-        probes,
-        initial,
-    })
+    Ok(luid)
 }
 
 fn nonce() -> [u8; PROBE_LEN] {

@@ -23,6 +23,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTUP_TOOLCHAIN: "1.96.0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "3"
+  CMAKE_BUILD_PARALLEL_LEVEL: "3"
 
 jobs:
   rust:
@@ -32,9 +36,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2025, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    env:
-      AWS_LC_SYS_PREBUILT_NASM: ${{ matrix.os == 'windows-2025' && '1' || '0' }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,22 +47,42 @@ jobs:
       - name: Install Rust
         if: runner.os != 'Linux'
         run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --component clippy --no-self-update
-      - name: Install native build tools for protobuf-src on macOS
+      - name: Prepare Windows native dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/ci/setup-windows.ps1
+      - name: Prepare macOS native dependencies
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: brew install autoconf automake libtool
+        run: |
+          brew install autoconf automake libtool nasm
+          df -h .
+          rustc -vV | grep -Fx 'host: x86_64-apple-darwin'
+          cmake --version
+          nasm -v
+          xcrun clang --version
+          libclang="$(dirname "$(xcrun --find clang)")/../lib"
+          test -f "$libclang/libclang.dylib"
+          echo "LIBCLANG_PATH=$libclang" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=13.0" >> "$GITHUB_ENV"
+      - name: Fetch locked dependencies
+        if: runner.os != 'Linux'
+        run: cargo fetch --locked
       - name: Lint
         if: runner.os != 'Linux'
-        run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --frozen --all-targets --all-features -- -D warnings
       - name: Test
         if: runner.os != 'Linux'
-        run: cargo test --workspace --locked --all-features
+        run: cargo test --workspace --frozen --all-features
+      - name: Verify the native Windows dependency notices
+        if: runner.os == 'Windows'
+        run: python scripts/ci/notices.py vpn x86_64-pc-windows-msvc target/notices
 
   sail:
     name: Sail library on Linux (amd64)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,7 +93,7 @@ jobs:
   browser:
     name: Console in Chromium
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -94,7 +116,7 @@ jobs:
   docker:
     name: Linux image
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 120
     outputs:
       relay-id: ${{ steps.upload.outputs.artifact-id }}
       relay-sha256: ${{ steps.relay.outputs.sha256 }}
@@ -127,7 +149,7 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [rust, browser, docker]
     runs-on: windows-2025
-    timeout-minutes: 40
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -140,6 +162,9 @@ jobs:
           digest-mismatch: error
       - name: Install Rust
         run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --no-self-update
+      - name: Prepare Windows native dependencies
+        shell: pwsh
+        run: ./scripts/ci/setup-windows.ps1
       - name: Embed and verify the relay and signed Wintun DLL
         shell: pwsh
         env:

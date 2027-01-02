@@ -2,7 +2,7 @@
 //! No relay, init process, firewall or listener is started.
 use crate::{
     Firewall, Os, PortRequest, PortState, Preflight, Request, Uuid, preflight,
-    tests::{binary, configuration, ssh_address},
+    tests::{binary, configuration, ssh_address, vless_config},
 };
 use std::{
     fs,
@@ -11,6 +11,9 @@ use std::{
     process::{Command, Stdio},
 };
 use waymesh_link::{Endpoint, Method};
+
+mod change;
+mod trial;
 
 struct Tree(PathBuf);
 
@@ -22,10 +25,14 @@ impl Tree {
             "opt",
             "etc/systemd/system/multi-user.target.wants",
             "run/systemd/system",
+            "proc",
+            "usr/lib/x86_64-linux-gnu",
         ] {
             fs::create_dir_all(path.join(subdir)).unwrap();
         }
         fs::write(path.join("fixture"), []).unwrap();
+        fs::write(path.join("proc/meminfo"), "MemAvailable: 65536 kB\n").unwrap();
+        fs::write(path.join("usr/lib/x86_64-linux-gnu/libstdc++.so.6"), []).unwrap();
         fs::write(
             path.join("etc/os-release"),
             "ID=ubuntu\nVERSION_ID=\"24.04\"\n",
@@ -114,6 +121,125 @@ fn requested(port: u16) -> PortRequest {
         port,
         source: None,
     }
+}
+
+#[test]
+fn missing_runtime_is_reported_without_requesting_packages_or_blocking_removal() {
+    let tree = Tree::new();
+    let id = Uuid::new_v4();
+    let image = binary();
+    let config = vless_config(9001);
+    let req = Request::install(id, ssh_address(22), 9001, &config, &image).unwrap();
+    let library = tree.0.join("usr/lib/x86_64-linux-gnu/libstdc++.so.6");
+    fs::remove_file(&library).unwrap();
+    let report = tree.inspect(&[requested(9001)]);
+    assert_eq!(report.missing, ["libstdc++.so.6"]);
+    assert!(report.packages.is_empty());
+    tree.send(&req, 40);
+    fs::write(&library, []).unwrap();
+    tree.send(&req, 0);
+    fs::remove_file(library).unwrap();
+    tree.send(&Request::remove(id).unwrap(), 0);
+    tree.empty();
+}
+
+#[test]
+fn vless_does_not_skip_default_drops_or_mixed_firewall_rules() {
+    let tree = Tree::new();
+    let image = binary();
+    let id = Uuid::new_v4();
+    let vless = vless_config(9001);
+    let ss = configuration(9001);
+    let install = |config| Request::install(id, ssh_address(22), 9001, config, &image).unwrap();
+    for (name, udp, blocked) in [
+        (
+            "nft-rules",
+            "hook input priority filter\nudp dport 9001 drop",
+            "hook input priority filter\npolicy drop",
+        ),
+        (
+            "iptables-rules",
+            "-A INPUT -p udp -m udp --dport 9001 -j DROP",
+            "-A INPUT ! -p udp -j DROP",
+        ),
+    ] {
+        let file = tree.0.join(name);
+        fs::write(&file, udp).unwrap();
+        tree.send(&install(&ss), 44);
+        tree.send(&install(&vless), 0);
+        tree.send(&Request::remove(id).unwrap(), 0);
+        fs::write(&file, blocked).unwrap();
+        tree.send(&install(&vless), 44);
+        fs::remove_file(file).unwrap();
+        tree.empty();
+    }
+}
+
+#[test]
+fn vless_external_tcp_only_checks_firewall_pid_and_exclusive_managed_port() {
+    let tree = Tree::new();
+    let id = Uuid::new_v4();
+    let port = PortRequest {
+        id: Some(id),
+        ..requested(9001)
+    };
+    let query = |ports: &[PortRequest]| {
+        let req = preflight::inventory_with_vless(ssh_address(22), ports, 1024, &[9001]).unwrap();
+        preflight::parse(tree.send(&req, 0).as_bytes(), 22, ports).unwrap()
+    };
+    fs::write(tree.0.join("other-udp"), []).unwrap();
+    fs::write(
+        tree.0.join("sockets"),
+        "udp UNCONN 0 0 0.0.0.0:20000 0.0.0.0:*\n",
+    )
+    .unwrap();
+    fs::write(
+        tree.0.join("ufw-rules"),
+        concat!(
+            "Status: active\n9001/tcp ALLOW Anywhere\n9001/udp DENY Anywhere\n",
+            "9002/tcp ALLOW Anywhere\n20000/tcp ALLOW Anywhere\n"
+        ),
+    )
+    .unwrap();
+    let report = query(&[port]);
+    assert_eq!(report.ports[0].state, PortState::Free);
+    assert_eq!(report.ports[0].firewall, Firewall::Allowed);
+    assert_eq!(report.suggested[0].port, 20000);
+    assert_eq!(report.suggested[0].firewall, Firewall::Allowed);
+    let mixed = query(&[port, requested(9002)]);
+    assert_eq!(mixed.ports[1].firewall, Firewall::Restricted);
+    assert_eq!(mixed.suggested[0].port, 20001);
+    let config = vless_config(9001);
+    let image = binary();
+    let install = || Request::install(id, ssh_address(22), 9001, &config, &image).unwrap();
+    fs::write(tree.0.join("occupied"), []).unwrap();
+    assert_eq!(query(&[port]).ports[0].state, PortState::Tcp);
+    tree.send(&install(), 43);
+    fs::remove_file(tree.0.join("occupied")).unwrap();
+    assert_eq!(tree.send(&install(), 0), "upload\ncreated\n");
+    assert_eq!(tree.send(&install().verification(), 0), "unchanged\n");
+    assert_eq!(query(&[port]).ports[0].state, PortState::Owned);
+    assert_eq!(
+        query(&[requested(9001)]).ports[0].state,
+        PortState::Conflict
+    );
+    assert_eq!(tree.inspect(&[port]).ports[0].state, PortState::Unhealthy);
+    for flag in ["stale-pid", "other-tcp", "extra-udp"] {
+        fs::write(tree.0.join(flag), []).unwrap();
+        tree.send(&install().verification(), 46);
+        assert_eq!(query(&[port]).ports[0].state, PortState::Unhealthy);
+        fs::remove_file(tree.0.join(flag)).unwrap();
+    }
+    tree.send(&Request::remove(id).unwrap(), 0);
+    tree.empty();
+    fs::write(
+        tree.0.join("ufw-rules"),
+        "Status: active\n9001/udp ALLOW Anywhere\n",
+    )
+    .unwrap();
+    assert_eq!(query(&[port]).ports[0].firewall, Firewall::Restricted);
+    tree.send(&install(), 44);
+    tree.empty();
 }
 
 #[test]

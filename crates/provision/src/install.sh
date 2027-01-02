@@ -1,20 +1,24 @@
 read -r action id port size config_size binary_sum config_sum source extra || exit 45
 [[ $id =~ ^[0-9a-f]{32}$ && -z $extra ]] || exit 45
 if [[ $action == install || $action == verify ]]; then
+    max_config=1024
+    if [[ $source == vless ]]; then transport=vless; source=-; max_config=4096; fi
     [[ $port =~ ^[1-9][0-9]{3,4}$ && $size =~ ^[1-9][0-9]{1,8}$ &&
        $config_size =~ ^[1-9][0-9]{0,3}$ && $binary_sum =~ ^[0-9a-f]{64}$ &&
        $config_sum =~ ^[0-9a-f]{64}$ &&
        ( $source == - || $source =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ) ]] || exit 45
-    (( port >= 1024 && port <= 65535 && size <= 134217728 && config_size <= 1024 )) || exit 45
+    (( port >= 1024 && port <= 65535 && size >= 64 && size <= 134217728 && config_size <= max_config )) || exit 45
 elif [[ $action != remove || -n $port ]]; then
     exit 45
 fi
 
 scope
 platform || exit 40
+[[ $action == remove ]] || relay_runtime || exit 40
 # Directory flock has no persistent lock file. Serialize checks across ports.
 exec 9<"$opt"
 flock -n 9 || exit 41
+if changing; then exit 42; fi
 
 erase_files() {
     local file
@@ -134,38 +138,8 @@ done
 reservations "$dir" || exit 42
 [[ -z ${reserved[$port]:-} ]] || exit 43
 (( resume )) || enough_space "$size" || exit 49
-listeners=$(ss -H -antu "sport = :$port") || exit 40
-[[ -z $listeners ]] || exit 43
+unused_port || exit "$?"
 
-check_firewall() {
-    local rules proto
-    if command -v ufw >/dev/null; then
-        rules=$(ufw status) || return 1
-        if grep -q '^Status: active' <<< "$rules"; then
-            for proto in tcp udp; do
-                ufw_allows "$proto" || return 1
-            done
-            return 0
-        elif ! grep -q '^Status: inactive' <<< "$rules"; then
-            return 1
-        fi
-    fi
-    if systemctl is-active --quiet firewalld; then
-        firewall-cmd --query-port="$port/tcp" >/dev/null &&
-            firewall-cmd --query-port="$port/udp" >/dev/null
-        return
-    fi
-    if command -v nft >/dev/null; then
-        rules=$(nft list ruleset) || return 1
-        if grep -Eq 'hook (input|ingress)' <<< "$rules" &&
-            grep -Ewq 'drop|reject' <<< "$rules"; then return 1; fi
-    fi
-    if command -v iptables-save >/dev/null; then
-        rules=$(iptables-save -t filter) || return 1
-        if grep -Eq '^:INPUT DROP|^-A INPUT .* -j (DROP|REJECT)' <<< "$rules"; then return 1; fi
-    fi
-    return 0
-}
 check_firewall || exit 44
 
 # A hard interruption during upload leaves a private staging tree. Only
@@ -239,7 +213,7 @@ systemctl daemon-reload || exit 46
 owned || exit 42
 started=1
 systemctl start "$unit" || exit 46
-# Type=exec reports successful exec before both bind calls have finished.
+# Type=exec reports successful exec before the listener is ready.
 deadline=$((SECONDS + 5))
 until ready; do
     (( SECONDS < deadline )) && systemctl is-active --quiet "$unit" || exit 46

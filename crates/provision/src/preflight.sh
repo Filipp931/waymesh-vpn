@@ -1,18 +1,23 @@
 # Read-only. No uploads, temporary files, port binds or remote probes.
 read -r action ssh size count extra || exit 45
-[[ $action == check && $ssh =~ ^[1-9][0-9]{0,4}$ && $size =~ ^[1-9][0-9]{1,8}$ &&
+[[ ( $action == check || $action == trial ) && $ssh =~ ^[1-9][0-9]{0,4}$ && $size =~ ^[1-9][0-9]{1,8}$ &&
    $count =~ ^[1-9][0-9]?$ && -z $extra ]] || exit 45
-(( ssh <= 65535 && size <= 134217728 && count <= 16 )) || exit 45
-declare -A ids=() sources=() tcp=() udp=()
+(( ssh <= 65535 && size >= 64 && size <= 134217728 && count <= 16 )) || exit 45
+declare -A ids=() sources=() transports=() tcp=() udp=()
+suggest=vless
 ports=()
 for ((i=0; i<count; i++)); do
     read -r id port source extra || exit 45
+    transport=ss
+    if [[ $source == vless ]]; then transport=vless; source=-; else suggest=ss; fi
+    [[ $action != trial || ( $id == - && $source == - ) ]] || exit 45
     [[ ( $id == - || $id =~ ^[0-9a-f]{32}$ ) && $port =~ ^[1-9][0-9]{3,4}$ &&
        ( $source == - || $source =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ) && -z $extra ]] || exit 45
     (( port >= 1024 && port <= 65535 )) || exit 45
     [[ -z ${ids[$port]:-} ]] || exit 45
     ids[$port]=$id
     sources[$port]=$source
+    transports[$port]=$transport
     ports+=("$port")
 done
 
@@ -20,6 +25,8 @@ os=$(os_release) || os=unsupported
 arch=0 systemd=0 admin=0 space=0 paths=0 busy=0 apt=0 indexes=0
 missing=()
 for tool in "${required[@]}"; do available "$tool" || missing+=("$tool"); done
+relay_runtime || missing+=("libstdc++.so.6")
+if [[ $action == trial ]] && ! available systemd-run; then missing+=("systemd-run"); fi
 if [[ $EUID == 0 ]]; then admin=1; fi
 if available uname && [[ $(uname -sm) == 'Linux x86_64' ]]; then arch=1; fi
 if available systemctl && [[ -d $root/run/systemd/system ]] &&
@@ -32,7 +39,11 @@ if available stat && parents; then
         exec 9<"$opt"
         flock -sn 9 || busy=1
     fi
-    if enough_space "$((size * count))"; then space=1; fi
+    if [[ $action == trial ]]; then
+        if trial_paths; then
+            if trial_space "$size"; then space=1; fi
+        else paths=0; fi
+    elif enough_space "$((size * count))"; then space=1; fi
 fi
 printf 'check %s %d %d %d %d %d %d %d %d' "$os" "$arch" "$systemd" "$admin" "$space" "$paths" "$busy" "$apt" "$indexes"
 if (( ${#missing[@]} )); then printf ' %s' "${missing[@]}"; fi
@@ -66,7 +77,7 @@ if (( admin )) && available ufw; then rules=$(ufw status) || rules=''; fi
 report() {
     local firewall=unknown
     if [[ $rules == 'Status: active'* ]]; then
-        if ufw_allows tcp && ufw_allows udp; then firewall=allowed; else firewall=restricted; fi
+        if ufw_ready; then firewall=allowed; else firewall=restricted; fi
     fi
     printf '%d %s %s\n' "$port" "$1" "$firewall"
 }
@@ -76,7 +87,7 @@ inspect() {
     if [[ $id != - ]]; then
         if (( !systemd || ${#missing[@]} )); then report unknown; return; fi
         scope
-        if present "$receipt"; then report conflict; return; fi
+        if present "$receipt" || changing; then report conflict; return; fi
         if present "$dir" || present "$link" || present "$boot"; then
             if ! intact || [[ $(<"$dir/port") != "$port" ]]; then report conflict
             elif present "$dir/pending" && compatible; then report incomplete
@@ -92,6 +103,8 @@ inspect() {
         done
     fi
     if [[ -n ${reserved[$port]:-} ]]; then report conflict
+    elif [[ $transport == vless ]]; then
+        if [[ -n ${tcp[$port]:-} ]]; then report tcp; else report free; fi
     elif [[ -n ${tcp[$port]:-} && -n ${udp[$port]:-} ]]; then report tcp_udp
     elif [[ -n ${tcp[$port]:-} ]]; then report tcp
     elif [[ -n ${udp[$port]:-} ]]; then report udp
@@ -100,13 +113,15 @@ inspect() {
 for port in "${ports[@]}"; do
     id=${ids[$port]}
     source=${sources[$port]}
+    transport=${transports[$port]}
     inspect
 done
 # Never inherit a narrow source rule across unrelated requests.
 if (( count > 1 )); then source=-; fi
+transport=$suggest
 for ((port=20000; known && port<=20127 && count>0; port++)); do
     [[ $port != "$ssh" && -z ${ids[$port]:-} && -z ${reserved[$port]:-} &&
-       -z ${tcp[$port]:-} && -z ${udp[$port]:-} ]] || continue
+       -z ${tcp[$port]:-} && ( $transport == vless || -z ${udp[$port]:-} ) ]] || continue
     report free
     count=$((count - 1))
 done

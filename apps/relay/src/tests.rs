@@ -16,6 +16,81 @@ use waymesh_link::{Endpoint, Method, RelayRole};
 
 mod chain;
 
+#[test]
+fn temporary_relay_requires_one_bounded_direct_configuration_and_matching_port() {
+    let key = format!("{}AQE=", "AQEB".repeat(10));
+    let direct = format!(r#"{{"port":9001,"key":"{key}"}}"#);
+    let exit =
+        format!(r#"{{"port":9001,"key":"{key}","route":{{"exit":{{"source":"100.63.0.1"}}}}}}"#);
+    assert!(relay_plan(exit.as_bytes()).is_ok());
+    assert!(probe_config(format!("{exit}\n").as_bytes(), 9001).is_err());
+    assert!(probe_config(direct.as_bytes(), 9001).is_err());
+    let line = format!("{direct}\n");
+    assert!(probe_config(line.as_bytes(), 9001).is_ok());
+    assert!(probe_config(line.as_bytes(), 9002).is_err());
+    assert!(probe_config(format!("{}{line}", " ".repeat(1024)).as_bytes(), 9001).is_err());
+}
+
+#[tokio::test]
+async fn only_authenticated_probes_and_immediate_rebind_for_all_methods() {
+    use waymesh_link::{PROBE_ADDR, PROBE_LEN};
+
+    timeout(Duration::from_secs(10), async {
+        for method in Method::ALL {
+            let (endpoint, relay) = fixture(method).await;
+            let target = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+            let addr = target.local_addr().unwrap();
+            let mut route = Route::probes();
+            // Even a destination normally allowed by the policy is refused.
+            Arc::get_mut(&mut route).unwrap().policy.fixture = Some(addr);
+            assert!(route.policy.allows(addr));
+            let client = Context::new_shared(ServerType::Local);
+            let config = endpoint.server_config().unwrap();
+            let mut tcp = ProxyClientStream::connect(client.clone(), &config, addr)
+                .await
+                .unwrap();
+            tcp.write_all(b"test").await.unwrap();
+            let (incoming, _) = relay.tcp.accept().await.unwrap();
+            let error = forward(incoming, route.clone()).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            drop(tcp);
+
+            let task = tokio::spawn(relay.serve(route));
+            let udp = ProxySocket::connect(client, &config).await.unwrap();
+            let mut control = UdpSocketControlData::default();
+            control.client_session_id = getrandom::u64().unwrap();
+            let body = [1; PROBE_LEN];
+            udp.send_with_ctrl(&Address::SocketAddress(addr), &control, &body)
+                .await
+                .unwrap();
+            control.packet_id += 1;
+            let probe = Address::SocketAddress(PROBE_ADDR);
+            udp.send_with_ctrl(&probe, &control, &body).await.unwrap();
+            let mut received = vec![0; 65536];
+            let (n, from, _, _) = udp.recv_with_ctrl(&mut received).await.unwrap();
+            assert_eq!(from, probe);
+            assert_eq!(received[..n], body);
+            assert_eq!(
+                target.try_recv_from(&mut received).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            for _ in 0..3 {
+                let (tcp, udp) = endpoint.measure_probe().await.unwrap();
+                assert!(tcp.is_some() && udp.is_some());
+            }
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            let deployed = Relay::bind(&config).await.unwrap();
+            let permanent =
+                tokio::spawn(deployed.serve(Route::new(RelayRole::Direct, Egress::default())));
+            endpoint.probe().await.unwrap();
+            permanent.abort();
+        }
+    })
+    .await
+    .unwrap();
+}
+
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const MAX_PORT_ATTEMPTS: usize = 128;
 

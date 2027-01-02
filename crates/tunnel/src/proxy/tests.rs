@@ -14,8 +14,9 @@ async fn supervisor_with_the_pinned_proxy_can_run_on_a_tokio_worker() {
     let endpoints = endpoints::<1>();
     let probes = reserved(&endpoints).await;
     let mut pool = Pool::new(PoolMode::Priority);
+    let channels = endpoints.clone().map(Into::into);
     let control = pool.supervise(
-        || crate::pool::measure(&endpoints),
+        || crate::pool::measure(&channels),
         [None; MAX_ENDPOINTS],
         tokio::sync::oneshot::channel().0,
         tokio::sync::watch::channel(None).0,
@@ -31,7 +32,7 @@ fn endpoints<const N: usize>() -> [Endpoint; N] {
     })
 }
 
-async fn reserved(endpoints: &[Endpoint]) -> Probes<'_, usize> {
+async fn reserved(endpoints: &[Endpoint]) -> Probes<usize> {
     let proxy = Proxy::new(endpoints, 0).await.unwrap();
     let mut next = 0;
     let probes = proxy

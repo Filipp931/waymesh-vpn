@@ -7,13 +7,17 @@ use tokio::{
     sync::{oneshot, watch},
     time::{sleep, timeout},
 };
+use waymesh_engine::{ChannelEndpoint, ClientConfig};
 use waymesh_link::{Endpoint, Method};
-use waymesh_tunnel::{MAX_ENDPOINTS, PoolMode, PoolStatus, validate_pool};
+use waymesh_tunnel::{MAX_ENDPOINTS, PoolMode, PoolStatus, validate_channels};
 use zeroize::Zeroizing;
 
-const MAGIC: &[u8; 4] = b"WMW3";
+const MAGIC: &[u8; 4] = b"WMW4";
 const HEADER: usize = 6;
 const RECORD: usize = 7;
+const VLESS: u8 = 4;
+const MAX_CONFIG: usize = 4096;
+const MAX_FRAME: usize = HEADER + MAX_ENDPOINTS * (RECORD + 2 + MAX_CONFIG) + 1;
 const END: u8 = 0xfe;
 const READY: u8 = 1;
 const STOP: u8 = 2;
@@ -39,18 +43,16 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 const UPDATE: u8 = FIRST_FAILURE + FAILURES.len() as u8;
 
 pub(super) struct Request {
-    pub endpoints: Vec<Endpoint>,
+    pub endpoints: Vec<ChannelEndpoint>,
     pub mode: PoolMode,
 }
 
 pub(super) type Reports = watch::Sender<Option<PoolStatus>>;
 
 fn encode(request: &Request) -> Result<Zeroizing<Vec<u8>>, Error> {
-    validate_pool(&request.endpoints).map_err(|_| Error::Pipe)?;
+    validate_channels(&request.endpoints).map_err(|_| Error::Pipe)?;
     // Reserve all space before copying credentials to avoid reallocating keys.
-    let mut bytes = Zeroizing::new(Vec::with_capacity(
-        HEADER + MAX_ENDPOINTS * (RECORD + 44) + 1,
-    ));
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_FRAME));
     bytes.extend_from_slice(MAGIC);
     bytes.push(match request.mode {
         PoolMode::Quality => 1,
@@ -59,14 +61,31 @@ fn encode(request: &Request) -> Result<Zeroizing<Vec<u8>>, Error> {
     });
     bytes.push(request.endpoints.len() as u8);
     for endpoint in &request.endpoints {
-        bytes.extend_from_slice(&endpoint.server.octets());
-        bytes.extend_from_slice(&endpoint.port.to_be_bytes());
-        bytes.push(match endpoint.method {
-            Method::Aes256Gcm => 1,
-            Method::Aes128Gcm => 2,
-            Method::ChaCha20Poly1305 => 3,
-        });
-        bytes.extend_from_slice(endpoint.key.expose_secret().as_bytes());
+        let std::net::SocketAddr::V4(addr) = endpoint.address() else {
+            return Err(Error::Pipe);
+        };
+        bytes.extend_from_slice(&addr.ip().octets());
+        bytes.extend_from_slice(&addr.port().to_be_bytes());
+        match endpoint {
+            ChannelEndpoint::Shadowsocks(ss) => {
+                bytes.push(match ss.method {
+                    Method::Aes256Gcm => 1,
+                    Method::Aes128Gcm => 2,
+                    Method::ChaCha20Poly1305 => 3,
+                });
+                bytes.extend_from_slice(ss.key.expose_secret().as_bytes());
+            }
+            ChannelEndpoint::Vless(vless) => {
+                let config = vless.config_json().map_err(|_| Error::Pipe)?;
+                let json = config.expose_secret().as_bytes();
+                if json.len() > MAX_CONFIG {
+                    return Err(Error::Pipe);
+                }
+                bytes.push(VLESS);
+                bytes.extend_from_slice(&(json.len() as u16).to_be_bytes());
+                bytes.extend_from_slice(json);
+            }
+        }
     }
     bytes.push(END);
     Ok(bytes)
@@ -93,6 +112,29 @@ async fn receive(pipe: &mut (impl AsyncRead + Unpin)) -> Result<Request, Error> 
         pipe.read_exact(&mut bytes).await.map_err(|_| Error::Pipe)?;
         let ip = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
         let port = u16::from_be_bytes([bytes[4], bytes[5]]);
+        if bytes[6] == VLESS {
+            let len = usize::from(pipe.read_u16().await.map_err(|_| Error::Pipe)?);
+            if !(1..=MAX_CONFIG).contains(&len) {
+                return Err(Error::Pipe);
+            }
+            let mut json = Zeroizing::new(vec![0; len]);
+            pipe.read_exact(&mut json).await.map_err(|_| Error::Pipe)?;
+            let config = ClientConfig::from_json(&json).map_err(|_| Error::Pipe)?;
+            // Both processes run the same pinned binary. Reject positional
+            // arrays, alternate encodings and divergence from the route pin.
+            if config.endpoint != (ip, port).into()
+                || config
+                    .config_json()
+                    .map_err(|_| Error::Pipe)?
+                    .expose_secret()
+                    .as_bytes()
+                    != &json[..]
+            {
+                return Err(Error::Pipe);
+            }
+            endpoints.push(config.into());
+            continue;
+        }
         let method = match bytes[6] {
             1 => Method::Aes256Gcm,
             2 => Method::Aes128Gcm,
@@ -103,13 +145,16 @@ async fn receive(pipe: &mut (impl AsyncRead + Unpin)) -> Result<Request, Error> 
         let mut key = Zeroizing::new(vec![0; method.encoded_key_len()]);
         pipe.read_exact(&mut key).await.map_err(|_| Error::Pipe)?;
         let key = str::from_utf8(&key).map_err(|_| Error::Pipe)?;
-        endpoints
-            .push(Endpoint::with_method(ip, port, key.into(), method).map_err(|_| Error::Pipe)?);
+        endpoints.push(
+            Endpoint::with_method(ip, port, key.into(), method)
+                .map_err(|_| Error::Pipe)?
+                .into(),
+        );
     }
     if !matches!(pipe.read_u8().await, Ok(END)) {
         return Err(Error::Pipe);
     }
-    validate_pool(&endpoints).map_err(|_| Error::Pipe)?;
+    validate_channels(&endpoints).map_err(|_| Error::Pipe)?;
     Ok(Request { endpoints, mode })
 }
 

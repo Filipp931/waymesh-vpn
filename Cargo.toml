@@ -20,3 +20,13 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = "1"
+waymesh-engine = { path = "crates/engine" }
+sail = { git = "https://github.com/peakpassvpn/sail.git", rev = "2aa6b8adc80b75f126764710d99eb61ae703a4e9", default-features = false, features = ["all-endpoints"] }
+sail-netstack = { git = "https://github.com/peakpassvpn/sail.git", rev = "2aa6b8adc80b75f126764710d99eb61ae703a4e9" }
+
+# The pinned Sail release requires its BoringSSL and QUIC forks at the root.
+[patch.crates-io]
+btls = { git = "https://github.com/peakpassvpn/btls.git", rev = "48dd9b96d6dd785c9bdba7a61a8710b62f506f77" }
+btls-sys = { git = "https://github.com/peakpassvpn/btls.git", rev = "48dd9b96d6dd785c9bdba7a61a8710b62f506f77" }
+quinn = { git = "https://github.com/peakpassvpn/quinn.git", rev = "911c6613921da195596910a570269406ca2c6e85" }
+quinn-proto = { git = "https://github.com/peakpassvpn/quinn.git", rev = "911c6613921da195596910a570269406ca2c6e85" }

@@ -12,7 +12,7 @@ use crate::{Credential, Error, InstallStatus, Request, Script, Target};
 const HANDSHAKE: Duration = Duration::from_secs(15);
 const TRANSACTION: Duration = Duration::from_secs(150);
 
-enum HostKey {
+pub(super) enum HostKey {
     Discover(Option<oneshot::Sender<String>>),
     Confirmed(String),
 }
@@ -47,6 +47,10 @@ async fn connect(address: SocketAddr, key: HostKey) -> Result<client::Handle<Hos
     // A non-interactive package operation can be quiet for the entire SSH
     // command. Authentication still has its own shorter deadline.
     config.inactivity_timeout = Some(TRANSACTION);
+    // Keep an authenticated channel live during quiet service startup or
+    // collection. Absolute transaction deadlines still bound every request.
+    config.keepalive_interval = Some(Duration::from_secs(25));
+    config.keepalive_max = 6;
     config.max_channels = 1;
     config.channel_buffer_size = 8;
     client::connect(Arc::new(config), address, key)
@@ -112,10 +116,30 @@ async fn login(target: &Target) -> Result<client::Handle<HostKey>, Error> {
     Ok(session)
 }
 
-async fn authenticate(target: &Target) -> Result<client::Handle<HostKey>, Error> {
+pub(super) async fn authenticate(target: &Target) -> Result<client::Handle<HostKey>, Error> {
     timeout(HANDSHAKE, login(target))
         .await
         .map_err(|_| Error::Timeout)?
+}
+
+// An aborted caller cannot await a disconnect. Request one on drop as well
+// as on normal completion. Remote expiry is independent of this best effort.
+pub(super) struct Session(pub(super) Arc<client::Handle<HostKey>>);
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Dropping russh's handle alone may leave the channel alive.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let session = self.0.clone();
+            runtime.spawn(async move {
+                let _ = timeout(
+                    Duration::from_secs(2),
+                    session.disconnect(Disconnect::ByApplication, "", ""),
+                )
+                .await;
+            });
+        }
+    }
 }
 
 /// A pinned, authenticated session for one removal. Dropping it before
@@ -175,8 +199,9 @@ pub(super) fn command(script: Script) -> String {
 exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C SSH_CONNECTION="$SSH_CONNECTION" /usr/bin/timeout -k 2 20 /usr/bin/python3 -I -S -B -c '{body}'"#
         );
     }
+    let seconds = if script == Script::Trial { 150 } else { 120 };
     format!(
-        "exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /usr/bin/timeout -k 15 120 /bin/bash -c '{body}'"
+        "exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /usr/bin/timeout -k 15 {seconds} /bin/bash -c '{body}'"
     )
 }
 
@@ -258,17 +283,23 @@ async fn execute(
         (Some(0), b"upload\ncreated\n") if install && sent == Some(true) => Ok(output),
         (Some(0), b"resumed\n") if install => Ok(output),
         (Some(0), b"unchanged\n") if request.script == Script::Relay => Ok(output),
-        (Some(40), _) => Err(Error::Platform),
-        (Some(41), _) => Err(Error::Busy),
-        (Some(42), _) => Err(Error::Conflict),
-        (Some(43), _) => Err(Error::Port),
-        (Some(44), _) => Err(Error::Firewall),
-        (Some(45), _) => Err(Error::Transfer),
-        (Some(46), _) => Err(Error::Service),
-        (Some(47), _) => Err(Error::Cleanup),
-        (Some(48), _) => Err(Error::Packages),
-        (Some(49), _) => Err(Error::Space),
-        (Some(124 | 137), _) => Err(Error::Timeout),
-        _ => Err(Error::Remote),
+        _ => Err(status_error(status)),
+    }
+}
+
+pub(super) fn status_error(status: Option<u32>) -> Error {
+    match status {
+        Some(40) => Error::Platform,
+        Some(41) => Error::Busy,
+        Some(42) => Error::Conflict,
+        Some(43) => Error::Port,
+        Some(44) => Error::Firewall,
+        Some(45) => Error::Transfer,
+        Some(46) => Error::Service,
+        Some(47) => Error::Cleanup,
+        Some(48) => Error::Packages,
+        Some(49) => Error::Space,
+        Some(124 | 137) => Error::Timeout,
+        _ => Error::Remote,
     }
 }

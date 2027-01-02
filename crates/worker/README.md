@@ -21,8 +21,10 @@ A normal desktop or `serve` launch pins the image and its directory chain.
 `available()` reports whether that launch can request elevation. It does
 not predict UAC approval, driver availability or route compatibility.
 
-1. `run(endpoint, shutdown, ready)` and
-   `run_pool(endpoints, mode, shutdown, ready, status)` request Windows consent with
+1. `run_channels(endpoints, mode, shutdown, ready, status)` accepts one to six
+   ordered `waymesh_engine::ChannelEndpoint` values. The Shadowsocks wrappers
+   `run(endpoint, shutdown, ready)` and `run_pool(endpoints, mode, shutdown, ready, status)`
+   share the same path. Each connection requests Windows consent with
    [ShellExecuteExW](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw).
    The bootstrap starts with System32 as its working directory. Cancelling
    while the dialog is open closes the session pipe. The Windows prompt may
@@ -42,11 +44,16 @@ not predict UAC approval, driver availability or route compatibility.
    process image and matching SHA-256. Remote connections are disabled and
    clients request anonymous impersonation level. Local Administrators and
    the original console process are trusted.
-4. Both authenticated hops use `WMW3`. A six-byte header holds the version,
+4. Both authenticated hops use `WMW4`. Stale versions including WMW3 fail
+   closed. A six-byte header holds the version,
    selection mode and count. Each of 1–6 ordered records contains a numeric
-   IPv4, port, method code and exactly 24 or 44 padded base64 characters
-   according to the method. A final marker closes the request (313 bytes
-   maximum). Both peers check the whole list, including duplicate endpoints,
+   IPv4, port and method code. Shadowsocks methods 1–3 carry exactly 24 or
+   44 padded base64 characters according to the method. VLESS code 4 carries
+   a two-byte big-endian length and up to 4096 bytes of canonical
+   [private client JSON](../engine/README.md). Check the length before
+   allocating and require the exact same endpoint in the JSON and header.
+   A final marker closes the request (24,637 bytes maximum).
+   Both peers check the whole list, including cross-protocol duplicate endpoints,
    desktop address exclusions and keys. Credentials stay off the command
    line, environment, disk configuration and logs.
    Readiness requires a valid initial report after authenticated TCP and
@@ -87,7 +94,8 @@ cargo clippy --locked --offline -p waymesh-worker --all-targets -- -D warnings
 cargo clippy --locked --offline -p waymesh-worker --target x86_64-pc-windows-gnu --all-targets -- -D warnings
 ```
 
-Tests inject in-memory streams and fake sessions. Cross-compilation checks
+Tests inject in-memory streams and fake sessions, including mixed pools,
+oversized frames, route mismatches and stale versions. Cross-compilation checks
 Windows bindings only. UAC approval and cancellation, OS pipe permissions,
 staging conflicts, real driver startup and shutdown after parent loss require
 separate validation on a disposable Windows machine.

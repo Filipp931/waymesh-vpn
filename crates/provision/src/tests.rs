@@ -37,6 +37,66 @@ pub(super) fn configuration(port: u16) -> SecretString {
         .unwrap()
 }
 
+pub(super) fn vless_config(port: u16) -> SecretString {
+    let (_, relay) = waymesh_engine::generate_pair(
+        (Ipv4Addr::LOCALHOST, port).into(),
+        (Ipv4Addr::UNSPECIFIED, port).into(),
+    )
+    .unwrap();
+    relay.config_json().unwrap()
+}
+
+#[test]
+fn vless_before_login_requires_only_the_exact_managed_server_document() {
+    let image = binary();
+    let id = Uuid::new_v4();
+    let config = vless_config(9001);
+    let request = Request::install(id, ssh_address(22), 9001, &config, &image).unwrap();
+    assert!(request.config == config.expose_secret().as_bytes());
+    let relay = waymesh_engine::ServerConfig::from_json(request.config).unwrap();
+    assert!(Request::install(relay.uuid, ssh_address(22), 9001, &config, &image).is_err());
+    let command = ssh::command(Script::Relay);
+    for secret in [
+        relay.key_pem.expose_secret(),
+        &relay.uuid.to_string(),
+        &relay.certificate_pem,
+    ] {
+        assert!(!command.contains(secret) && !request.header.contains(secret));
+    }
+    let addr = (Ipv4Addr::LOCALHOST, 9001).into();
+    let (client, local) = waymesh_engine::generate_pair(addr, addr).unwrap();
+    let extra = config
+        .expose_secret()
+        .replacen('{', r#"{"route":"direct","#, 1);
+    for bad in [
+        local.config_json().unwrap(),
+        client.config_json().unwrap(),
+        vless_config(9002),
+        extra.into(),
+        format!("{:4097}", config.expose_secret()).into(),
+    ] {
+        assert!(Request::install(id, ssh_address(22), 9001, &bad, &image).is_err());
+    }
+    let port = PortRequest {
+        id: None,
+        port: 9001,
+        source: None,
+    };
+    for invalid in [&[9002][..], &[9001, 9001]] {
+        assert!(
+            preflight::inventory_with_vless(ssh_address(22), &[port], image.len(), invalid)
+                .is_err()
+        );
+    }
+    let exit = PortRequest {
+        source: Some(Ipv4Addr::new(100, 128, 0, 1)),
+        ..port
+    };
+    assert!(
+        preflight::inventory_with_vless(ssh_address(22), &[exit], image.len(), &[9001]).is_err()
+    );
+}
+
 #[test]
 fn rejects_bad_inputs_before_ssh() {
     for address in [

@@ -1,8 +1,12 @@
 //! One Windows TUN adapter and its network changes, scoped to a worker.
 
+use std::{collections::BTreeSet, net::SocketAddr};
 use tokio::sync::{oneshot, watch};
+use waymesh_engine::ChannelEndpoint;
 use waymesh_link::Endpoint;
 
+#[cfg(any(windows, all(test, target_os = "linux")))]
+mod packets;
 #[cfg(any(test, windows))]
 mod plan;
 #[cfg(any(test, windows))]
@@ -35,16 +39,32 @@ pub struct PoolStatus {
 }
 
 pub fn validate_pool(endpoints: &[Endpoint]) -> Result<(), Error> {
+    validate_pairs(endpoints, |ss| {
+        ss.validate().map_err(|_| Error::Relay)?;
+        Ok((ss.server, ss.port).into())
+    })
+}
+
+pub fn validate_channels(endpoints: &[ChannelEndpoint]) -> Result<(), Error> {
+    validate_pairs(endpoints, |endpoint| {
+        endpoint.validate().map_err(|_| Error::Relay)?;
+        Ok(endpoint.address())
+    })
+}
+
+fn validate_pairs<T>(
+    endpoints: &[T],
+    address: impl Fn(&T) -> Result<SocketAddr, Error>,
+) -> Result<(), Error> {
     if !(1..=MAX_ENDPOINTS).contains(&endpoints.len()) {
         return Err(Error::Conflict);
     }
-    for (index, endpoint) in endpoints.iter().enumerate() {
-        endpoint.validate().map_err(|_| Error::Relay)?;
-        if !waymesh_link::desktop::supports_server(endpoint.server)
-            || endpoints[..index]
-                .iter()
-                .any(|other| other.server == endpoint.server && other.port == endpoint.port)
-        {
+    let mut seen = BTreeSet::new();
+    for endpoint in endpoints {
+        let SocketAddr::V4(addr) = address(endpoint)? else {
+            return Err(Error::Conflict);
+        };
+        if !waymesh_link::desktop::supports_server(*addr.ip()) || !seen.insert(addr) {
             return Err(Error::Conflict);
         }
     }
@@ -100,9 +120,28 @@ pub async fn run_pool(
     ready: oneshot::Sender<()>,
     status: watch::Sender<Option<PoolStatus>>,
 ) -> Result<(), Error> {
+    run_channels(
+        endpoints.into_iter().map(Into::into).collect(),
+        mode,
+        shutdown,
+        ready,
+        status,
+    )
+    .await
+}
+
+/// Accept an ordered, potentially mixed pool. Readiness is contingent on
+/// authenticated TCP and UDP over the installed adapter and a route recheck.
+pub async fn run_channels(
+    endpoints: Vec<ChannelEndpoint>,
+    mode: PoolMode,
+    shutdown: oneshot::Receiver<()>,
+    ready: oneshot::Sender<()>,
+    status: watch::Sender<Option<PoolStatus>>,
+) -> Result<(), Error> {
     #[cfg(windows)]
     {
-        validate_pool(&endpoints)?;
+        validate_channels(&endpoints)?;
         windows::run(endpoints, mode, shutdown, ready, status).await
     }
     #[cfg(not(windows))]

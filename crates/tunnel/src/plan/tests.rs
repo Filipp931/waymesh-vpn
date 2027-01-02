@@ -1,5 +1,7 @@
 use super::*;
+use crate::validate_pool;
 use std::cell::RefCell;
+use waymesh_link::Endpoint;
 
 const SERVER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 9);
 const BACKUP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 10);
@@ -17,12 +19,13 @@ const LAN: Route = Route {
     ..DEFAULT
 };
 
-fn channels() -> [Endpoint; 3] {
+fn channels() -> [ChannelEndpoint; 3] {
     [
         Endpoint::generate(BACKUP, 9000).unwrap(),
         Endpoint::generate(SERVER, 8443).unwrap(),
         Endpoint::generate(SERVER, 8444).unwrap(),
     ]
+    .map(Into::into)
 }
 
 fn plan() -> Plan {
@@ -105,7 +108,7 @@ fn rejects_stacked_defaults_public_routes_existing_bypasses_and_virtual_uplink()
         Ipv4Addr::new(192, 0, 2, 1),
     ] {
         let mut endpoints = channels();
-        endpoints[1].server = invalid;
+        endpoints[1] = Endpoint::generate(invalid, 8443).unwrap().into();
         assert!(Plan::survey(&endpoints, &[DEFAULT], true).is_err());
     }
 }
@@ -144,21 +147,26 @@ fn filter_ranges_protect_both_public_halves_and_exclude_only_relays_and_local_sp
 #[test]
 fn guard_never_combines_port_sets_or_opens_another_protocol() {
     let mut endpoints = channels().to_vec();
-    for port in [1024, 8446, u16::MAX] {
-        endpoints.push(Endpoint::generate(SERVER, port).unwrap());
+    endpoints.push(Endpoint::generate(SERVER, 1024).unwrap().into());
+    for pair in [(SERVER, 8446), (Ipv4Addr::new(203, 0, 113, 11), u16::MAX)] {
+        let addr = pair.into();
+        endpoints.push(waymesh_engine::generate_pair(addr, addr).unwrap().0.into());
     }
     let plan = Plan::survey(&endpoints, &[DEFAULT], true).unwrap();
-    assert_eq!(plan.relays.len(), 2);
+    assert_eq!(plan.relays.len(), 3);
     for (&ip, ports) in &plan.relays {
-        let gaps = blocked_ports(ports);
-        for port in 0..=u16::MAX {
-            let blocked = gaps
-                .iter()
-                .any(|&(first, last)| (first..=last).contains(&port));
-            let selected = endpoints
-                .iter()
-                .any(|endpoint| endpoint.server == ip && endpoint.port == port);
-            assert_ne!(blocked, selected);
+        let gaps: Vec<_> = ports.blocked().collect();
+        for protocol in [6, 17] {
+            for port in 0..=u16::MAX {
+                let blocked = gaps
+                    .iter()
+                    .any(|&(p, first, last)| protocol == p && (first..=last).contains(&port));
+                let selected = endpoints.iter().any(|endpoint| {
+                    endpoint.address() == (ip, port).into()
+                        && (protocol == 6 || matches!(endpoint, ChannelEndpoint::Shadowsocks(_)))
+                });
+                assert_ne!(blocked, selected);
+            }
         }
     }
     for protocol in 0..=u8::MAX {
@@ -167,6 +175,33 @@ fn guard_never_combines_port_sets_or_opens_another_protocol() {
             .any(|&(first, last)| (first..=last).contains(&protocol));
         assert_eq!(blocked, !matches!(protocol, 6 | 17));
     }
+}
+
+#[test]
+fn vless_must_share_the_same_desktop_rules_and_have_a_unique_pair() {
+    let addr = (SERVER, 8443).into();
+    let mut client = waymesh_engine::generate_pair(addr, addr).unwrap().0;
+    let mut endpoints = channels().to_vec();
+    for host in [
+        SERVER,
+        DEFAULT.via,
+        DNS,
+        TUN_IP,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::new(192, 0, 2, 1),
+    ] {
+        client.endpoint = (host, 8443).into();
+        endpoints.push(client.clone().into());
+        assert!(matches!(
+            Plan::survey(&endpoints, &[DEFAULT], true),
+            Err(Error::Conflict)
+        ));
+        endpoints.pop();
+    }
+    client.endpoint = (SERVER, 8445).into();
+    client.ca_pem.clear();
+    endpoints.push(client.into());
+    assert_eq!(validate_channels(&endpoints), Err(Error::Relay));
 }
 
 #[derive(Default)]

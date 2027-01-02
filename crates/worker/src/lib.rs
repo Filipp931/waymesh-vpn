@@ -2,6 +2,7 @@
 
 use std::process::ExitCode;
 use tokio::sync::{oneshot, watch};
+use waymesh_engine::ChannelEndpoint;
 use waymesh_link::Endpoint;
 use waymesh_tunnel::{PoolMode, PoolStatus};
 
@@ -136,7 +137,26 @@ pub async fn run_pool(
     ready: oneshot::Sender<()>,
     status: watch::Sender<Option<PoolStatus>>,
 ) -> Result<(), Error> {
-    waymesh_tunnel::validate_pool(&endpoints).map_err(|_| Error::Conflict)?;
+    run_channels(
+        endpoints.into_iter().map(Into::into).collect(),
+        mode,
+        shutdown,
+        ready,
+        status,
+    )
+    .await
+}
+
+/// The complete immutable pool follows both authenticated IPC hops. No
+/// subsequent switch can add a relay or change transport permissions.
+pub async fn run_channels(
+    endpoints: Vec<ChannelEndpoint>,
+    mode: PoolMode,
+    shutdown: oneshot::Receiver<()>,
+    ready: oneshot::Sender<()>,
+    status: watch::Sender<Option<PoolStatus>>,
+) -> Result<(), Error> {
+    waymesh_tunnel::validate_channels(&endpoints).map_err(|_| Error::Conflict)?;
     #[cfg(all(windows, target_arch = "x86_64"))]
     if available() {
         return win::launch(

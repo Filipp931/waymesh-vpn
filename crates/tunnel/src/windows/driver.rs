@@ -36,7 +36,7 @@ fn program_files() -> Result<PathBuf, Error> {
     }
 }
 
-pub(super) fn lock() -> Result<File, Error> {
+pub(super) fn lock() -> Result<(File, PathBuf), Error> {
     if !cfg!(target_arch = "x86_64") {
         return Err(Error::Unsupported);
     }
@@ -60,7 +60,8 @@ pub(super) fn lock() -> Result<File, Error> {
         io::copy(&mut file, &mut hash)?;
         Ok((format!("{:x}", hash.finalize()) == PIN).then_some(file))
     };
-    // Keep FILE_SHARE_READ only through TunBuilder::build. The pinned tun
+    // Keep FILE_SHARE_READ only through adapter creation. The pinned tun
     // feature also checks Authenticode, signer and the loaded file identity.
-    check().ok().flatten().ok_or(Error::Driver)
+    let file = check().ok().flatten().ok_or(Error::Driver)?;
+    Ok((file, dll))
 }

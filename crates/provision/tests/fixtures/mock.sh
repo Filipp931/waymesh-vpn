@@ -5,6 +5,12 @@ uname() {
     if [[ -f wrong-arch ]]; then echo 'Linux aarch64'; else echo 'Linux x86_64'; fi
 }
 getent() { return 2; }
+findmnt() {
+    [[ $* == "-n -o VFS-OPTIONS -T $root/opt" ]] || return 1
+    if [[ -e noexec ]]; then echo rw,nosuid,nodev,noexec
+    elif [[ -e readonly ]]; then echo ro,relatime
+    else echo rw,relatime; fi
+}
 available() {
     [[ ! -e missing-$1 ]] && command -v "$1" >/dev/null
 }
@@ -31,6 +37,10 @@ apt-get() {
 }
 stat() {
     # Tests may run as an unprivileged user. Keep real mode and link count.
+    if [[ $1 == -f && $3 == %T ]]; then
+        if [[ -f persistent ]]; then echo ext4; else echo tmpfs; fi
+        return
+    fi
     if [[ $1 == -f && -f low-disk ]]; then echo '1 4096'; return; fi
     case $2 in
         %u) echo 0 ;;
@@ -38,26 +48,40 @@ stat() {
         *) command stat "$@" ;;
     esac
 }
-nft() { :; }
-iptables-save() { :; }
+nft() { if [[ -e nft-rules ]]; then cat nft-rules; fi; }
+iptables-save() { if [[ -e iptables-rules ]]; then cat iptables-rules; fi; }
 ufw() {
     [[ $* == status ]] || return 1
     if [[ -f ufw-rules ]]; then cat ufw-rules; return; fi
     if [[ -e blocked ]]; then echo 'Status: active'; else echo 'Status: inactive'; fi
 }
 ss() {
-    if [[ $2 == -antu ]]; then
-        if [[ -e occupied ]]; then echo 'tcp LISTEN 0 128 0.0.0.0:9001 0.0.0.0:*'; fi
-        if [[ -e sockets ]]; then cat sockets; fi
+    if [[ $2 == -ltnu || $2 == -ltn ]]; then
+        if [[ -e residual ]]; then echo 'tcp LISTEN'; fi
+        if [[ $2 == -ltnu && -e other-udp ]]; then echo 'udp UNCONN'; fi
+    elif [[ $2 == -antu || $2 == -ant || $2 == -anu ]]; then
+        if [[ $2 != -anu && -e occupied ]]; then echo 'tcp LISTEN 0 128 0.0.0.0:9001 0.0.0.0:*'; fi
+        if [[ $2 != -ant && -e other-udp ]]; then echo 'udp UNCONN 0 0 0.0.0.0:9001 0.0.0.0:*'; fi
+        if [[ $2 == -antu && -e sockets ]]; then cat sockets; fi
     elif [[ -e $unit.started ]]; then
         echo "tcp LISTEN 0 128 0.0.0.0:$port 0.0.0.0:* users:((\"relay\",pid=123,fd=5))"
-        echo "udp UNCONN 0 0 0.0.0.0:$port 0.0.0.0:* users:((\"relay\",pid=123,fd=6))"
-        if [[ -e competing ]]; then
+        if [[ $unit == waymesh-trial-*.service ]]; then
+            mode=$transport
+        elif grep -q '"certificate_pem"' "$dir/config.json"; then mode=vless
+        else mode=ss; fi
+        if [[ $mode == ss || -e extra-udp ]]; then
+            echo "udp UNCONN 0 0 0.0.0.0:$port 0.0.0.0:* users:((\"relay\",pid=123,fd=6))"
+        fi
+        if [[ -e competing || -e other-udp ]]; then
             echo "udp UNCONN 0 0 0.0.0.0:$port 0.0.0.0:* users:((\"foreign\",pid=456,fd=6))"
+        fi
+        if [[ -e other-tcp ]]; then
+            echo "tcp LISTEN 0 0 0.0.0.0:$port 0.0.0.0:* users:((\"foreign\",pid=456,fd=6))"
         fi
     fi
 }
 systemctl() {
+    if [[ ${2:-} == waymesh-trial-*.service ]]; then trial_manager "$@"; return; fi
     case $1 in
         show)
             if [[ $2 == --property=Version ]]; then
@@ -76,6 +100,13 @@ systemctl() {
             esac ;;
         is-active) [[ $3 == "$unit" && -e $unit.started ]] ;;
         daemon-reload) return 0 ;;
+        restart)
+            [[ $2 == "$unit" ]] || return 1
+            rm -f -- "$unit.started"
+            echo "$port" >> restarts
+            if [[ -f fail-once ]]; then rm -- fail-once; return 1; fi
+            [[ ! -f fail ]] || return 1
+            digest "$dir/config.json" > "$unit.started" ;;
         start)
             [[ $2 == "$unit" && ! -f fail ]] || return 1
             touch "$unit.started" ;;

@@ -8,7 +8,7 @@ use std::{
     ptr::{null, null_mut},
 };
 use uuid::Uuid;
-use waymesh_link::Endpoint;
+use waymesh_engine::ChannelEndpoint;
 use windows_sys::Win32::{
     Foundation::ERROR_NOT_FOUND,
     NetworkManagement::{
@@ -151,8 +151,12 @@ fn snapshot() -> Result<Vec<Route>, Error> {
     }
 }
 
-pub(super) fn survey(endpoints: &[Endpoint]) -> Result<Plan, Error> {
-    let uplink = best(endpoints.first().ok_or(Error::Conflict)?.server)?;
+pub(super) fn survey(endpoints: &[ChannelEndpoint]) -> Result<Plan, Error> {
+    let std::net::SocketAddr::V4(first) = endpoints.first().ok_or(Error::Conflict)?.address()
+    else {
+        return Err(Error::Conflict);
+    };
+    let uplink = best(*first.ip())?;
     let table = snapshot()?;
     let plan = Plan::survey(endpoints, &table, hardware(uplink.luid)?)?;
     if uplink != plan.uplink {
@@ -210,7 +214,7 @@ impl Network for System {
             row.UseAutomaticMetric = 0;
             row.Metric = 1;
             row.SitePrefixLength = 0;
-            row.NlMtu = 1400;
+            row.NlMtu = crate::packets::MTU.into();
             check(SetIpInterfaceEntry(&mut row))?;
             check(ConvertInterfaceLuidToGuid(&row.InterfaceLuid, &mut guid))?;
             check(SetInterfaceDnsSettings(guid, &settings))

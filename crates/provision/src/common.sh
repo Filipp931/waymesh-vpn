@@ -7,6 +7,25 @@ root=
 opt=$root/opt
 units=$root/etc/systemd/system
 wants=$units/multi-user.target.wants
+transport=ss
+
+# The Bookworm ELF links BoringSSL into the binary but needs the C++ ABI.
+# Check the distro library paths without running an uploaded executable.
+relay_runtime() {
+    local file
+    for file in "$root"/{usr/lib,lib}/x86_64-linux-gnu/libstdc++.so.6; do
+        if [[ -f $file && -r $file ]]; then return 0; fi
+    done
+    return 1
+}
+
+# These are external sockets. VLESS carries both challenges over TCP.
+unused_port() {
+    local options=-antu listeners
+    if [[ $transport == vless ]]; then options=-ant; fi
+    listeners=$(ss -H "$options" "sport = :$port") || return 40
+    [[ -z $listeners ]] || return 43
+}
 
 scope() {
     name=waymesh-relay-$id
@@ -61,14 +80,42 @@ platform() {
 }
 enough_space() {
     local free block
-    read -r free block < <(stat -f -c '%a %S' "$opt") || return 1
+    read -r free block < <(stat -f -c '%a %S' "${2:-$opt}") || return 1
     [[ $free =~ ^[0-9]+$ && $block =~ ^[1-9][0-9]*$ ]] &&
         (( free * block >= $1 + 16777216 ))
 }
+# A trial stages one executable in its own bounded tmpfs. The host's /opt
+# must allow execution, even though its contents are hidden from the unit.
+trial_paths() {
+    local options
+    available mkdir && available findmnt && safe_parent "$root/run" &&
+        [[ $(stat -f -c %T "$root/run") == tmpfs ]] &&
+        options=$(findmnt -n -o VFS-OPTIONS -T "$opt") &&
+        [[ ,$options, == *,rw,* && ,$options, != *,noexec,* ]]
+}
+trial_space() {
+    local label kib units
+    read -r label kib units < <(grep '^MemAvailable:' "$root/proc/meminfo") &&
+        [[ $kib =~ ^[0-9]+$ && $units == kB ]] && (( kib * 1024 >= $1 + 16777216 ))
+}
 # Account for stopped installations without exposing their identities.
 declare -A reserved=()
+changing() {
+    local journal
+    for journal in "$opt/.waymesh.change.$id."*; do
+        if present "$journal"; then return 0; fi
+    done
+    return 1
+}
 reservations() {
     local other used
+    # Reserve both ports even across a hard interruption between renames.
+    for other in "$opt"/.waymesh.change.*; do
+        present "$other" || continue
+        [[ $other =~ /\.waymesh\.change\.[a-f0-9]{32}\.([1-9][0-9]{3,4})\.([1-9][0-9]{3,4})\.[a-f0-9]{64}\.(stage|trial|commit)$ ]] || return 1
+        reserved[${BASH_REMATCH[1]}]=1
+        reserved[${BASH_REMATCH[2]}]=1
+    done
     for other in "$opt"/waymesh-relay-*; do
         [[ $other =~ /waymesh-relay-[a-f0-9]{32}$ && ! -L $other && -d $other &&
            ! -L $other/port && -f $other/port ]] || continue
@@ -140,7 +187,7 @@ regular() {
 intent() {
     printf 'waymesh-install-v1 %s %s %s %s\n' "$id" "$1" "$2" "$3"
 }
-intact() {
+installation_files() {
     local file mode count expected=......
     [[ ! -L $dir && -d $dir && $(stat -c '%u:%g:%a' "$dir") == 0:0:755 ]] || return 1
     if present "$dir/pending"; then
@@ -158,8 +205,10 @@ intact() {
     done
     valid_port "$dir/port" &&
         printf 'waymesh-v1 %s\n' "$id" | cmp -s - "$dir/owner" &&
-        unit_text | cmp -s - "$fragment" &&
-        manifest "$dir" | cmp -s - "$dir/manifest" || return 1
+        unit_text | cmp -s - "$fragment"
+}
+intact() {
+    installation_files && manifest "$dir" | cmp -s - "$dir/manifest" || return 1
     if present "$dir/pending"; then
         intent "$(<"$dir/port")" "$(digest "$dir/relay")" "$(digest "$dir/config.json")" |
             cmp -s - "$dir/pending" || return 1
@@ -176,20 +225,25 @@ compatible() {
     [[ $(property LoadState) == not-found ]] || { our_link "$link" && loaded; }
 }
 ready() {
-    local pid sockets proto state rx tx local_addr peer users tcp=0 udp=0
+    local pid sockets proto state rx tx local_addr peer users tcp=0 udp=0 need_udp=1
+    if [[ $transport == vless ]]; then need_udp=0; fi
     systemctl is-active --quiet "$unit" || return 1
     pid=$(property MainPID) || return 1
     [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
     sockets=$(ss -H -ltnup "sport = :$port") || return 1
     while read -r proto state rx tx local_addr peer users; do
+        # Ignore an unrelated UDP owner for a TCP-only listener, but never
+        # count an SS process as VLESS or accept a shared TCP socket.
+        if [[ $need_udp == 0 && $proto == udp && $users != *",pid=$pid,"* ]]; then continue; fi
         [[ $local_addr == "0.0.0.0:$port" && $users == *",pid=$pid,"* ]] || return 1
+        [[ ${users#*,pid=} != *",pid="* ]] || return 1
         case "$proto $state" in
             'tcp LISTEN') (( ++tcp )) ;;
             'udp UNCONN') (( ++udp )) ;;
             *) return 1 ;;
         esac
     done <<< "$sockets"
-    (( tcp == 1 && udp == 1 )) && [[ $(property MainPID) == "$pid" ]]
+    (( tcp == 1 && udp == need_udp )) && [[ $(property MainPID) == "$pid" ]]
 }
 # Never change a firewall. Recognize simple allow rules, and defer complicated
 # rulesets to the operator. Cloud firewall verification requires an outside probe.
@@ -204,4 +258,44 @@ ufw_allows() {
         fi
     done <<< "$rules"
     return 1
+}
+ufw_ready() {
+    ufw_allows tcp && { [[ $transport == vless ]] || ufw_allows udp; }
+}
+check_firewall() {
+    local rules
+    if command -v ufw >/dev/null; then
+        rules=$(ufw status) || return 1
+        if grep -q '^Status: active' <<< "$rules"; then
+            ufw_ready
+            return
+        elif ! grep -q '^Status: inactive' <<< "$rules"; then
+            return 1
+        fi
+    fi
+    if systemctl is-active --quiet firewalld; then
+        firewall-cmd --query-port="$port/tcp" >/dev/null &&
+            { [[ $transport == vless ]] || firewall-cmd --query-port="$port/udp" >/dev/null; }
+        return
+    fi
+    if command -v nft >/dev/null; then
+        rules=$(nft list ruleset) || return 1
+        if [[ $transport == vless ]]; then
+            # Ignore only simple, unambiguous UDP rules. Mixed and default
+            # drops still need manual review.
+            rules=$(grep -Ev '^[[:space:]]*udp dport [0-9]+ (drop|reject)$' <<< "$rules") ||
+                [[ $? == 1 ]] || return 1
+        fi
+        if grep -Eq 'hook (input|ingress)' <<< "$rules" &&
+            grep -Ewq 'drop|reject' <<< "$rules"; then return 1; fi
+    fi
+    if command -v iptables-save >/dev/null; then
+        rules=$(iptables-save -t filter) || return 1
+        if [[ $transport == vless ]]; then
+            rules=$(grep -Ev '^-A INPUT -p udp( -m udp)?( --dport [0-9]+)? -j (DROP|REJECT)$' <<< "$rules") ||
+                [[ $? == 1 ]] || return 1
+        fi
+        if grep -Eq '^:INPUT DROP|^-A INPUT .* -j (DROP|REJECT)' <<< "$rules"; then return 1; fi
+    fi
+    return 0
 }

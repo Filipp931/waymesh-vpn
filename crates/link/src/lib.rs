@@ -3,7 +3,7 @@
 
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::prelude::*;
@@ -378,11 +378,31 @@ impl Endpoint {
         let config = self.server_config()?;
         let ctx = Context::new_shared(ServerType::Local);
         timeout(Duration::from_secs(5), async {
-            tokio::try_join!(probe_tcp(ctx.clone(), &config), probe_udp(ctx, &config))?;
+            tokio::try_join!(
+                probe_tcp(ctx.clone(), &config, false),
+                probe_udp(ctx, &config)
+            )?;
             Ok(())
         })
         .await
         .map_err(|_| Error::Timeout)?
+    }
+
+    /// Time each authenticated exchange independently. Unlike the readiness
+    /// gate, the other transport continues after a failure, up to five seconds.
+    pub async fn measure_probe(&self) -> Result<(Option<Duration>, Option<Duration>), Error> {
+        async fn measure(probe: impl Future<Output = Result<(), Error>>) -> Option<Duration> {
+            let start = Instant::now();
+            timeout(Duration::from_secs(5), probe).await.ok()?.ok()?;
+            Some(start.elapsed())
+        }
+
+        let config = self.server_config()?;
+        let ctx = Context::new_shared(ServerType::Local);
+        Ok(tokio::join!(
+            measure(probe_tcp(ctx.clone(), &config, true)),
+            measure(probe_udp(ctx, &config))
+        ))
     }
 }
 
@@ -392,12 +412,20 @@ fn challenge() -> Result<[u8; PROBE_LEN], Error> {
     Ok(nonce)
 }
 
-async fn probe_tcp(ctx: SharedContext, config: &ServerConfig) -> Result<(), Error> {
+async fn probe_tcp(
+    ctx: SharedContext,
+    config: &ServerConfig,
+    close_write: bool,
+) -> Result<(), Error> {
     let nonce = challenge()?;
     let mut stream = ProxyClientStream::connect(ctx, config, probe_address())
         .await
         .map_err(|_| Error::Tcp)?;
     stream.write_all(&nonce).await.map_err(|_| Error::Tcp)?;
+    if close_write {
+        // The trial listener must be reusable as soon as the test ends.
+        stream.shutdown().await.map_err(|_| Error::Tcp)?;
+    }
     let mut received = [0; PROBE_LEN];
     stream
         .read_exact(&mut received)

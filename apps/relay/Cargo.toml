@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+waymesh-engine.workspace = true
 getrandom = "0.4"
 shadowsocks = { version = "=1.25.0", default-features = false, features = ["aead-cipher-2022"] }
 shadowsocks-service = { version = "=1.25.0", default-features = false, features = ["aead-cipher-2022"] }
@@ -15,3 +16,6 @@ zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.31", features = ["net"] }
+
+[dev-dependencies]
+secrecy.workspace = true

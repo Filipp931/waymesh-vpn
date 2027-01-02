@@ -1,10 +1,11 @@
-use crate::{Error, validate_pool};
+use crate::{Error, validate_channels};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::Ipv4Addr,
 };
+use waymesh_engine::ChannelEndpoint;
+use waymesh_link::desktop::LOCAL;
 pub(crate) use waymesh_link::desktop::{DNS, TUN_IP};
-use waymesh_link::{Endpoint, desktop::LOCAL};
 
 pub(crate) const LEASE: u32 = 60;
 
@@ -65,22 +66,49 @@ pub(crate) struct Route {
 
 pub(crate) struct Plan {
     pub uplink: Route,
-    pub relays: BTreeMap<Ipv4Addr, BTreeSet<u16>>,
+    pub relays: BTreeMap<Ipv4Addr, RelayPorts>,
+}
+
+#[derive(Default, Debug, Eq, PartialEq)]
+pub(crate) struct RelayPorts {
+    tcp: BTreeSet<u16>,
+    udp: BTreeSet<u16>,
+}
+
+impl RelayPorts {
+    pub fn blocked(&self) -> impl Iterator<Item = (u8, u16, u16)> {
+        [(6, &self.tcp), (17, &self.udp)]
+            .into_iter()
+            .flat_map(|(protocol, ports)| {
+                blocked_ports(ports)
+                    .into_iter()
+                    .map(move |(low, high)| (protocol, low, high))
+            })
+    }
 }
 
 impl Plan {
-    pub fn survey(endpoints: &[Endpoint], routes: &[Route], physical: bool) -> Result<Self, Error> {
-        validate_pool(endpoints)?;
+    pub fn survey(
+        endpoints: &[ChannelEndpoint],
+        routes: &[Route],
+        physical: bool,
+    ) -> Result<Self, Error> {
+        validate_channels(endpoints)?;
         let uplink = Self::default_route(routes, physical)?;
-        let mut relays = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut relays = BTreeMap::<_, RelayPorts>::new();
         for endpoint in endpoints {
-            if endpoint.server == uplink.via {
+            let std::net::SocketAddr::V4(addr) = endpoint.address() else {
+                return Err(Error::Conflict);
+            };
+            if *addr.ip() == uplink.via {
                 return Err(Error::Conflict);
             }
-            relays
-                .entry(endpoint.server)
-                .or_default()
-                .insert(endpoint.port);
+            let ports = relays.entry(*addr.ip()).or_default();
+            ports.tcp.insert(addr.port());
+            // VLESS carries XUDP in the same authenticated TCP stream.
+            if matches!(endpoint, ChannelEndpoint::Shadowsocks(_)) {
+                ports.udp.insert(addr.port());
+            }
         }
         Ok(Self { uplink, relays })
     }

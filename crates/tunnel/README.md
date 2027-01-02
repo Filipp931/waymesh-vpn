@@ -1,11 +1,14 @@
 # Windows tunnel
 
-`waymesh_tunnel::run_pool(endpoints, mode, shutdown, ready, status)` owns one
+`waymesh_tunnel::run_channels(endpoints, mode, shutdown, ready, status)` owns one
 Wintun adapter and the temporary routing and filtering state for one to six
-distinct IPv4 and port pairs. Each pair can use a separate key and cipher.
-`run(endpoint, shutdown, ready)` is the single-relay wrapper. TCP and
-UDP use the Rust `shadowsocks-service` 1.25.0 TUN engine and
-the [method selected for the endpoint](../link/README.md). The process starts no third-party VPN executable.
+distinct IPv4 and port pairs. Each `waymesh_engine::ChannelEndpoint` selects
+Shadowsocks 2022 or VLESS over TLS 1.3 and XUDP. Both can coexist in one pool.
+`run_pool` and `run` retain the original Shadowsocks APIs. Pools with only
+Shadowsocks retain the Rust `shadowsocks-service` 1.25.0 TUN engine and
+the [method selected for the endpoint](../link/README.md). Pools with any
+VLESS channel use the [embedded Sail library](../engine/README.md) for all
+packet traffic. Neither branch starts a third-party VPN executable.
 Other operating systems return `Error::Unsupported`.
 
 ## Worker and driver
@@ -22,8 +25,9 @@ Other operating systems return `Error::Unsupported`.
   checks canonical paths, locks the file against writes and deletion, then
   checks its size and digest. The `tun` feature `verify_binary_signature`
   enables WinTrust, signer and loaded-file checks in `wintun-bindings`.
-  This matters because the pinned `tun` implementation starts resolution at
-  the working directory. Recheck that behavior before changing versions.
+  The Sail branch passes the absolute path under the checked working directory
+  to `tun`. The Shadowsocks builder starts resolution at that directory.
+  Recheck that behavior before changing versions.
 
 [Official signed Wintun release](https://www.wintun.net/) and
 [0.14.1 archive](https://www.wintun.net/builds/wintun-0.14.1.zip)
@@ -50,8 +54,11 @@ full license before redistribution. This crate contains no driver binary.
 2. Create a fresh Wintun interface at `198.18.237.1/30`. Add a
    [dynamic Windows Filtering Platform session](https://learn.microsoft.com/en-us/windows/win32/api/fwpmtypes/ns-fwpmtypes-fwpm_session0)
    before inserting routes. One transaction blocks off-tunnel public IPv4
-   transport and confines each relay IP to its own selected TCP and UDP ports
-   on the original interface. The guard blocks the complement of each set
+   transport and confines each relay IP to the original interface and its
+   selected ports for each protocol. Each Shadowsocks port allows TCP and UDP.
+   Each VLESS port allows TCP only. XUDP shares the TLS listener, even when
+   a Shadowsocks port exists on that same IP.
+   The guard blocks the complement of each set
    using [inclusive ranges](https://learn.microsoft.com/en-us/windows/win32/api/fwptypes/ns-fwptypes-fwp_range0)
    and [integer conditions](https://learn.microsoft.com/en-us/windows-hardware/drivers/network/filtering-condition-data-types).
    **Disconnect before SSH, provisioning or other management on a selected VPS.**
@@ -98,7 +105,7 @@ installed driver package.
 ## Live channel selection
 
 The [selector](src/pool.rs) waits ten seconds between healthy rounds.
-Each `Endpoint::probe` has a five-second deadline for both encrypted echoes.
+Each direct probe uses a five-second deadline for both encrypted echoes.
 Each selected candidate has one eight-second deadline for selection and
 verification through Wintun. Normally the first attempt has up to four
 seconds. On error or timeout, try a spare UDP source from the same channel
@@ -108,7 +115,8 @@ during a prolonged outage. Each attempt opens a new TCP connection and
 requires both TCP and UDP to echo their own new random challenges. Late
 replies cannot confirm a later attempt.
 When every channel fails **after readiness**, the worker retains the adapter,
-filters, routes and a nonempty proxy configuration. It retries after 2, 4,
+filters and routes. The only possible data path is still an approved
+encrypted channel. It retries after 2, 4,
 8, 16 and then 30 seconds between rounds. Recovery needs no new consent.
 
 | Mode | Selection while the current channel works |
@@ -116,6 +124,30 @@ filters, routes and a nonempty proxy configuration. It retries after 2, 4,
 | Quality | Lowest combined probe time. Change after the same candidate wins by at least 20 ms and 20% for three consecutive rounds. |
 | Priority | First healthy channel in request order. Return to an earlier channel after three consecutive wins. |
 | RoundRobin | Rotate to the next healthy channel on the first round at least 60 seconds after the last confirmed selection. |
+
+### VLESS and mixed pools
+
+The [packet bridge](src/packets.rs) receives selection requests by index
+into the validated, ordered pool. Each attachment has a single fixed outbound
+and bounded queues of 256 IP packets in each direction. The client owns no OS
+routes, DNS or adapters. The Windows worker pumps whole IPv4 packets between
+the adapter and the embedded stack. Health checks still traverse Wintun.
+Traffic can reach a directly authenticated candidate during verification.
+
+An ordinary successful round keeps the attachment. On a change, or a retry
+after a failed round, the worker stops pumping and awaits detachment and
+shutdown before attaching the new stack. **Existing TCP connections and UDP
+associations can break**, including on switches between two VLESS relays.
+The host retains its WFP transaction and leased routes throughout.
+Missing or failed attachments cannot send directly. There is no direct
+outbound or external fallback in the embedded configuration. If clean
+retirement of a stack cannot be confirmed, the worker refuses further
+selections. After readiness it reports an outage and keeps renewing the
+guarded routes until disconnect or a failed host check. During disconnect
+the worker awaits engine shutdown before removing host state. An unconfirmed
+stop reports a cleanup error.
+
+### Shadowsocks-only pools
 
 [Proxy](src/proxy.rs) keeps exactly one server in the shared
 `PingBalancer`. In version 1.25.0, an empty balancer can connect directly
@@ -126,9 +158,11 @@ combine channel bandwidth or guarantee distribution per connection.
 Only candidates that passed both direct probes are installed. During their
 TUN check they can already receive new flows.
 
-The pinned engine caches UDP associations by source address and port for
+### Probe sockets
+
+The pinned Shadowsocks engine caches UDP associations by source address and port for
 up to five idle minutes. Rebinding a previously used port could test a
-different relay. Before activating routes the worker binds 13 UDP probe
+different relay. In both paths, before activating routes the worker binds 13 UDP probe
 sockets per channel to the TUN address and holds them until teardown
 (78 sockets at six channels). A partial reservation aborts setup.
 Keep the successful socket for the next round. If a direct probe fails,
@@ -190,7 +224,7 @@ does not establish where a machine is located.
    addition to UAC. Version both authenticated pipe hops together. Bound the
    frame size before allocation and validate mode, version, digest, ranges,
    freshness and protected addresses again in the worker. Reject partial,
-   stale, conflicting or unknown frames before activation. WMW3 currently
+   stale, conflicting or unknown frames before activation. WMW4 currently
    carries only the full-tunnel request.
 2. Keep the relay host routes and two Wintun defaults. An ACL
    and [outgoing interface selection](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options)
@@ -237,7 +271,10 @@ associations can reuse one socket for multiple destinations
 
 Tests use synthetic routes, virtual time and a fake network. Linux and
 Windows tests also replace the real pinned balancer entry and inspect both
-protocol handles. They never load Wintun or edit machine settings.
+protocol handles. Loopback packet tests exercise TCP and UDP through the
+real Sail packet stack, a stopped VLESS primary and a standby, and switches
+between VLESS and the original Shadowsocks server library on each method.
+They never load Wintun or edit machine settings.
 A separate disposable Windows machine
 is required to validate installation, real TCP and UDP, DNS selection,
 IPv6 blocking, LAN access, driver teardown and crash recovery. Check

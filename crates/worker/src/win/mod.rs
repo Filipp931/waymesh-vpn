@@ -296,9 +296,15 @@ async fn worker(install: bool, pid: u32, id: Uuid) -> Result<(), Error> {
             if install {
                 bootstrap(image, request, closed, ready, reports).await
             } else {
-                waymesh_tunnel::run_pool(request.endpoints, request.mode, closed, ready, reports)
-                    .await
-                    .map_err(tunnel_error)
+                waymesh_tunnel::run_channels(
+                    request.endpoints,
+                    request.mode,
+                    closed,
+                    ready,
+                    reports,
+                )
+                .await
+                .map_err(tunnel_error)
             }
         };
         tokio::pin!(task);

@@ -1,8 +1,9 @@
-# BuildKit inputs for the workspace checks, relay and console. Sail is separate.
+# BuildKit inputs for the workspace checks, relay and console.
 **
 !Cargo.toml
 !Cargo.lock
 !scripts/ci/notices.py
+!scripts/ci/licenses/protoc-bin-vendored-3.3.0.txt
 !apps/relay/Cargo.toml
 !apps/relay/src/egress.rs
 !apps/relay/src/main.rs
@@ -10,6 +11,7 @@
 !apps/relay/src/tests.rs
 !apps/relay/src/tests/chain.rs
 !apps/relay/src/udp.rs
+!apps/relay/tests/vless.rs
 !apps/vpn/Cargo.toml
 !apps/vpn/build.rs
 !apps/vpn/src/api.rs
@@ -26,6 +28,9 @@
 !apps/vpn/src/pro/tests.rs
 !apps/vpn/src/routes.rs
 !apps/vpn/src/vps.rs
+!apps/vpn/src/vps/channel.rs
+!apps/vpn/src/vps/change.rs
+!apps/vpn/src/vps/change/tests.rs
 !apps/vpn/src/vps/inspect.rs
 !apps/vpn/src/vps/inventory.rs
 !apps/vpn/src/vps/plans.rs
@@ -33,10 +38,14 @@
 !apps/vpn/src/vps/tests.rs
 !apps/vpn/src/vps/tests/chain.rs
 !apps/vpn/src/vps/tests/resume.rs
+!apps/vpn/src/vps/tests/vless.rs
+!apps/vpn/src/vps/trial.rs
+!apps/vpn/src/vps/trial/tests.rs
 !apps/vpn/src/vps/worker.rs
 !apps/vpn/src/vps/worker/tests.rs
 !apps/vpn/tests/console.rs
 !apps/vpn/ui/geo.js
+!apps/vpn/ui/channel-lab.js
 !apps/vpn/ui/index.html
 !apps/vpn/ui/invite.js
 !apps/vpn/ui/outage.js
@@ -62,6 +71,13 @@
 !crates/distribution/src/https/tests.rs
 !crates/distribution/src/lib.rs
 !crates/distribution/tests/handover.rs
+!crates/engine/Cargo.toml
+!crates/engine/src/lib.rs
+!crates/engine/src/channel.rs
+!crates/engine/src/config.rs
+!crates/engine/src/egress.rs
+!crates/engine/src/tests.rs
+!crates/engine/tests/loopback.rs
 !crates/geo/Cargo.toml
 !crates/geo/src/lib.rs
 !crates/geo/src/registry.rs
@@ -86,6 +102,9 @@
 !crates/provision/Cargo.toml
 !crates/provision/src/access.rs
 !crates/provision/src/access/tests.rs
+!crates/provision/src/change.rs
+!crates/provision/src/change.sh
+!crates/provision/src/change/tests.rs
 !crates/provision/src/common.sh
 !crates/provision/src/install.sh
 !crates/provision/src/lib.rs
@@ -96,7 +115,13 @@
 !crates/provision/src/ssh.rs
 !crates/provision/src/tests.rs
 !crates/provision/src/tests/transactions.rs
+!crates/provision/src/tests/transactions/trial.rs
+!crates/provision/src/tests/transactions/change.rs
+!crates/provision/src/trial.rs
+!crates/provision/src/trial.sh
+!crates/provision/src/trial/tests.rs
 !crates/provision/tests/fixtures/mock.sh
+!crates/provision/tests/fixtures/trial.sh
 !crates/replication/Cargo.toml
 !crates/replication/OWNER.md
 !crates/replication/README.md
@@ -120,6 +145,8 @@
 !crates/replication/tests/survivors.rs
 !crates/tunnel/Cargo.toml
 !crates/tunnel/src/lib.rs
+!crates/tunnel/src/packets.rs
+!crates/tunnel/src/packets/tests.rs
 !crates/tunnel/src/plan.rs
 !crates/tunnel/src/plan/tests.rs
 !crates/tunnel/src/pool.rs

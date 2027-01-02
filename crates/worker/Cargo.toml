@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+waymesh-engine.workspace = true
 waymesh-link = { path = "../link" }
 waymesh-tunnel = { path = "../tunnel" }
 tokio.workspace = true

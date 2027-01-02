@@ -6,7 +6,7 @@ use tokio::{
     task::JoinSet,
     time::{Instant, MissedTickBehavior, interval_at, sleep},
 };
-use waymesh_link::Endpoint;
+use waymesh_engine::ChannelEndpoint;
 
 const ROTATION: Duration = Duration::from_secs(60);
 const STREAK: u8 = 3;
@@ -31,7 +31,7 @@ pub(crate) async fn drive(
 
 /// Endpoint::probe authenticates fresh TCP and UDP challenges concurrently
 /// under one five-second deadline. One silent server cannot serialize a round.
-pub(crate) async fn measure(endpoints: &[Endpoint]) -> Samples {
+pub(crate) async fn measure(endpoints: &[ChannelEndpoint]) -> Samples {
     let mut tasks = JoinSet::new();
     for (index, endpoint) in endpoints.iter().cloned().enumerate() {
         tasks.spawn(async move {

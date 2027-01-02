@@ -1,7 +1,7 @@
 //! Temporary block rules attached to a dynamic WFP session.
 use crate::{
     Error,
-    plan::{BLOCK_PROTOCOLS, Plan, blocked_ports},
+    plan::{BLOCK_PROTOCOLS, Plan},
 };
 use std::ptr::{null, null_mut};
 use windows_sys::{
@@ -62,6 +62,7 @@ impl Filters {
             };
             filters.block_range(
                 outside,
+                None,
                 FWPM_CONDITION_IP_REMOTE_ADDRESS,
                 value(start),
                 value(end),
@@ -95,17 +96,32 @@ impl Filters {
                 };
                 filters.block_range(
                     host,
+                    None,
                     FWPM_CONDITION_IP_PROTOCOL,
                     protocol(low),
                     protocol(high),
                 )?;
             }
-            for (low, high) in blocked_ports(ports) {
+            for (protocol, low, high) in ports.blocked() {
+                let protocol = FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT8,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { uint8: protocol },
+                    },
+                };
                 let port = |uint16| FWP_VALUE0 {
                     r#type: FWP_UINT16,
                     Anonymous: FWP_VALUE0_0 { uint16 },
                 };
-                filters.block_range(host, FWPM_CONDITION_IP_REMOTE_PORT, port(low), port(high))?;
+                filters.block_range(
+                    host,
+                    Some(protocol),
+                    FWPM_CONDITION_IP_REMOTE_PORT,
+                    port(low),
+                    port(high),
+                )?;
             }
         }
         // DNS client fallback can query a LAN resolver in parallel.
@@ -167,6 +183,7 @@ impl Filters {
     fn block_range(
         &self,
         scope: FWPM_FILTER_CONDITION0,
+        protocol: Option<FWPM_FILTER_CONDITION0>,
         field: GUID,
         low: FWP_VALUE0,
         high: FWP_VALUE0,
@@ -185,7 +202,13 @@ impl Filters {
                 },
             },
         };
-        self.block(FWPM_LAYER_OUTBOUND_TRANSPORT_V4, &mut [scope, condition])
+        match protocol {
+            Some(protocol) => self.block(
+                FWPM_LAYER_OUTBOUND_TRANSPORT_V4,
+                &mut [scope, protocol, condition],
+            ),
+            None => self.block(FWPM_LAYER_OUTBOUND_TRANSPORT_V4, &mut [scope, condition]),
+        }
     }
 
     fn block(&self, layer: GUID, conditions: &mut [FWPM_FILTER_CONDITION0]) -> Result<(), Error> {

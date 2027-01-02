@@ -6,12 +6,14 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+waymesh-engine.workspace = true
 waymesh-geo = { path = "../geo" }
 waymesh-link = { path = "../link" }
 tokio.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+sail-netstack.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
@@ -20,7 +22,7 @@ shadowsocks-service = { version = "=1.25.0", default-features = false, features 
 [target.'cfg(windows)'.dependencies]
 sha2 = "0.10"
 shadowsocks-service = { version = "=1.25.0", default-features = false, features = ["local-tun", "aead-cipher-2022", "security-replay-attack-detect"] }
-tun = { version = "=0.8.17", features = ["verify_binary_signature"] }
+tun = { version = "=0.8.17", features = ["async", "verify_binary_signature"] }
 uuid.workspace = true
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
